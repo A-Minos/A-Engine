@@ -1,0 +1,99 @@
+# A-Engine
+
+A-Engine 是一个 Rust 编写的 TETR.IO Season 2 Tetra League（All-Mini+）规则引擎。你可以用它枚举一手棋的所有落点、找出对应的按键路径，也可以按时间戳重放输入，模拟从方块出生到双方攻击结算的过程。
+
+原生程序和浏览器中的 WebAssembly 模块共用同一套规则。运行时依赖仅有 `serde` 和 `smallvec`。
+
+## 快速开始
+
+将 A-Engine 放在你的 Rust 项目旁边，在项目的 `Cargo.toml` 中添加：
+
+```toml
+[dependencies]
+a-engine = { path = "../A-Engine" }
+```
+
+### 从落点找按键
+
+下面的例子从空场开局，找出一个贴左墙的落点，打印每次操作后的方块姿态，再结算这一手。
+
+```rust
+use a_engine::{Game, Time, input_path};
+
+fn main() {
+    let mut game = Game::new(42);
+    let mv = game
+        .legal_moves()
+        .into_iter()
+        .find(|mv| {
+            let cells = mv.placement().state.cells();
+            !mv.uses_hold() && cells.iter().any(|&(x, _)| x == 0)
+        })
+        .expect("空场可达左墙");
+
+    let path = input_path(&game, mv).unwrap();
+    for (key, state) in path.keys.iter().zip(&path.states) {
+        println!("{key:?} → {:?}", state.cells());
+    }
+
+    game.apply_move(mv, Time::from_logic_frame(1)).unwrap();
+}
+```
+
+棋盘宽 10 格、高 40 格，左下角为 `(0, 0)`。`Game::legal_moves()` 同时考虑当前块和可用的 Hold 分支。在 All-Mini+ 下，同样的四个格子可能因最后一次旋转得到不同的 Spin 判定，进而影响攻击和 B2B。引擎会保留这些不同的走法。
+
+`input_path` 按离散动作数求最短路径：横移一格、软降一行、旋转一次各算一步。`keys` 和 `states` 一一对应，包含实际用到的 Hold 和最后的硬降。若关心按住方向键多久能到墙，或某个时刻能否完成锁定，请用实时模拟。
+
+### 按时间戳模拟输入
+
+`RealtimeGame` 接收按下和松开事件。下面在第一个逻辑帧按下硬降，并读取锁定结果。
+
+```rust
+use a_engine::Time;
+use a_engine::realtime::{Handling, InputEvent, InputKey, KeyEdge, RealtimeGame, RuntimeEvent};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut game = RealtimeGame::new(42, Handling::default())?;
+    let events = game.input(InputEvent {
+        at: Time::from_logic_frame(1),
+        key: InputKey::HardDrop,
+        edge: KeyEdge::Down,
+    })?;
+
+    for event in events {
+        if let RuntimeEvent::Locked { placement, .. } = event {
+            let state = placement.state;
+            println!("{:?} 锁定在 {:?}", state.piece, state.cells());
+        }
+    }
+    Ok(())
+}
+```
+
+一个逻辑帧为 1/60 秒（50 tick），一个回放子帧为 5 tick。同一时间戳的输入按调用顺序处理。空闲帧也要调用 `advance_to` 推进重力和锁定计时，并处理它返回的事件。
+
+`Handling` 可配置 DAS、ARR、DCD 和 SDF。当前支持的初始输入设置为 `irs = Off`、`ihs = Off`，并要求 `may_20g = false`。浏览器接入时，由应用提供 WASM 绑定、键盘映射和棋盘渲染。
+
+## 其他入口
+
+| 用途 | 接口 |
+| --- | --- |
+| 分析指定棋盘上的单个块 | `placements(&board, piece)` 枚举从出生位置可达的落点 |
+| 为 AI 提供玩家可见信息 | `Game::public_state_v2()` 返回公开盘面、预览队列、袋信息和待接收垃圾 |
+| 模拟双人对局 | `Match` 按双方时钟结算攻击、抵消、垃圾入场和胜负 |
+
+## 验证
+
+```sh
+cargo test --locked
+cargo test --locked --release --features slow-movegen-regression --test movegen_regression
+cargo build --locked --target wasm32-unknown-unknown
+```
+
+常规测试包含 [31 个实时规则场景](tests/realtime_rules.rs)，逐一核对官方客户端记录的 374 个子帧检查点。可选的[落点回归测试](tests/movegen_regression.rs)覆盖 3,000 个地形和全部 7 种方块，比较优化前后的落点集合。
+
+## 来源与许可
+
+A-Engine 源自 Teronya-Mino-AI 的 `crates/engine`（提交 `d4c86214a3cc723b92f7551d6433ce5a11e16456`）。规则依据见 [引擎源码](src/lib.rs)、[SRS+ 踢墙表](src/kicks.rs)和[攻击结算](src/attack.rs)。
+
+A-Minos 对其有权授权的内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。允许商业使用、修改和分发，授权范围排除 Anthropic 及第 2 条定义的相关方。再分发时须保留版权声明、许可声明和第 2 条，衍生作品也须遵守该条款。

@@ -1,0 +1,1691 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::attack::Spin;
+use crate::game::{Game, GameSnapshotError, GameSnapshotV1, MoveError, PlaceResult};
+use crate::movegen::Placement;
+use crate::movement::{fall, hard_drop, rotate, shift};
+use crate::rules::{
+    GARBAGE_TRAVEL, GarbageInteraction, ZeroPassthrough, ZeroPassthroughSnapshotError,
+    ZeroPassthroughSnapshotV1,
+};
+use crate::time::Time;
+
+pub const REALTIME_RULES_VERSION: u8 = 2;
+const LOCK_DELAY_FRAMES: f64 = 30.0;
+const MAX_LOCK_RESETS: u8 = 15;
+
+fn legacy_rules_version() -> u8 {
+    1
+}
+
+fn default_gravity() -> f64 {
+    0.02
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKey {
+    MoveLeft,
+    MoveRight,
+    SoftDrop,
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    Hold,
+    HardDrop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyEdge {
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputEvent {
+    pub at: Time,
+    pub edge: KeyEdge,
+    pub key: InputKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IgeEvent {
+    Interaction {
+        at: Time,
+        interaction: GarbageInteraction,
+    },
+    InteractionConfirm {
+        at: Time,
+        iid: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialActionMode {
+    Off,
+    Tap,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handling {
+    pub arr: f32,
+    pub das: f32,
+    pub dcd: f32,
+    pub sdf: f32,
+    pub safelock: bool,
+    pub cancel: bool,
+    pub may_20g: bool,
+    pub irs: InitialActionMode,
+    pub ihs: InitialActionMode,
+}
+
+impl Default for Handling {
+    fn default() -> Self {
+        Self {
+            arr: 2.0,
+            das: 10.0,
+            dcd: 0.0,
+            sdf: 6.0,
+            safelock: true,
+            cancel: true,
+            may_20g: false,
+            irs: InitialActionMode::Off,
+            ihs: InitialActionMode::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyChargeSnapshotV2 {
+    pub held: bool,
+    pub das: Option<f64>,
+    pub arr: Option<f64>,
+    #[serde(default, rename = "das_ticks", skip_serializing_if = "Option::is_none")]
+    pub legacy_das_ticks: Option<u64>,
+    #[serde(default, rename = "arr_ticks", skip_serializing_if = "Option::is_none")]
+    pub legacy_arr_ticks: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InactiveGarbageSnapshotV1 {
+    pub iid: u32,
+    pub lines: u32,
+    pub confirmed_at: Option<Time>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealtimeSnapshotV2 {
+    #[serde(default = "legacy_rules_version")]
+    pub rules_version: u8,
+    pub falling_y: Option<f64>,
+    #[serde(default = "default_gravity")]
+    pub gravity: f64,
+    #[serde(default)]
+    pub total_rotations: u64,
+    pub game: GameSnapshotV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<Vec<[u8; 10]>>,
+    pub handling: Handling,
+    pub now: Time,
+    pub spin: Spin,
+    pub left: KeyChargeSnapshotV2,
+    pub right: KeyChargeSnapshotV2,
+    pub last_horizontal: Option<InputKey>,
+    /// Read-only legacy accumulator; V1 cannot recover the official fractional height.
+    #[serde(
+        default,
+        rename = "fall_units",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_fall_units: Option<u64>,
+    pub soft_drop_held: bool,
+    pub grounded: bool,
+    pub locking: Option<f64>,
+    #[serde(
+        default,
+        rename = "lock_ticks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_lock_ticks: Option<u64>,
+    pub lock_resets: u8,
+    pub rotation_resets: u8,
+    pub hit_wall: bool,
+    pub safe_lock_steps: u8,
+    pub lowest_y: i8,
+    pub zero_passthrough: ZeroPassthroughSnapshotV1,
+    pub inactive_garbage: Vec<InactiveGarbageSnapshotV1>,
+    pub latest_confirmed_iid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    IncompatibleRulesVersion(u8),
+    InvalidHandling(HandlingError),
+    InvalidGame(GameSnapshotError),
+    InvalidZeroPassthrough(ZeroPassthroughSnapshotError),
+    GameClockAhead,
+    InvalidAccumulator,
+    InvalidLastHorizontal,
+    InvalidGroundedState,
+    InvalidInactiveGarbage,
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompatibleRulesVersion(version) => write!(
+                formatter,
+                "realtime rules version {version} is incompatible with version {REALTIME_RULES_VERSION}; legacy integer snapshots cannot resume under fractional-height rules"
+            ),
+            Self::InvalidHandling(error) => write!(formatter, "invalid handling: {error}"),
+            Self::InvalidGame(error) => write!(formatter, "invalid game snapshot: {error}"),
+            Self::InvalidZeroPassthrough(error) => {
+                write!(formatter, "invalid zero-passthrough ledger: {error}")
+            }
+            Self::GameClockAhead => formatter.write_str("game lock clock exceeds runtime clock"),
+            Self::InvalidAccumulator => formatter.write_str("runtime accumulator is out of range"),
+            Self::InvalidLastHorizontal => {
+                formatter.write_str("last horizontal key must be left or right")
+            }
+            Self::InvalidGroundedState => {
+                formatter.write_str("grounded flag disagrees with active pose")
+            }
+            Self::InvalidInactiveGarbage => {
+                formatter.write_str("inactive garbage ids must be new, ordered interactions")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlingError {
+    NonFinite,
+    OutOfRange,
+    NotQuantized,
+    UnsupportedInitialActions,
+}
+
+impl fmt::Display for HandlingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NonFinite => "handling values must be finite",
+            Self::OutOfRange => "handling values are outside Tetra League bounds",
+            Self::NotQuantized => {
+                "ARR, DAS, and DCD require 0.1-frame increments; SDF must be an integer"
+            }
+            Self::UnsupportedInitialActions => {
+                "20G, IRS, and IHS are not supported by this realtime runtime"
+            }
+        })
+    }
+}
+
+impl std::error::Error for HandlingError {}
+
+#[derive(Clone, Debug)]
+pub enum RuntimeEvent {
+    Locked {
+        at: Time,
+        placement: Placement,
+        used_hold: bool,
+        result: PlaceResult,
+        interactions: Vec<GarbageInteraction>,
+    },
+    InteractionReceived {
+        at: Time,
+        iid: u32,
+        lines: u32,
+    },
+    InteractionConfirmed {
+        at: Time,
+        iid: u32,
+        lines: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealtimeError {
+    InvalidHandling(HandlingError),
+    TimeReversed { previous: Time, now: Time },
+    Move(MoveError),
+    NoCanonicalMove,
+    UnknownInteraction(u32),
+    InvalidInteraction,
+}
+
+impl fmt::Display for RealtimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandling(error) => write!(formatter, "invalid handling: {error}"),
+            Self::TimeReversed { previous, now } => {
+                write!(
+                    formatter,
+                    "runtime time moved backwards from {previous:?} to {now:?}"
+                )
+            }
+            Self::Move(error) => write!(formatter, "canonical move failed: {error:?}"),
+            Self::NoCanonicalMove => formatter.write_str("active pose is not a legal lock"),
+            Self::InvalidInteraction => {
+                formatter.write_str("garbage interaction requires non-zero iid and lines")
+            }
+            Self::UnknownInteraction(iid) => {
+                write!(
+                    formatter,
+                    "interaction_confirm references unknown iid {iid}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RealtimeError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HorizontalDirection {
+    Left,
+    Right,
+}
+
+impl HorizontalDirection {
+    const fn dx(self) -> i8 {
+        match self {
+            Self::Left => -1,
+            Self::Right => 1,
+        }
+    }
+
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct KeyCharge {
+    held: bool,
+    das: f64,
+    arr: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HandlingFrames {
+    arr: f64,
+    das: f64,
+    dcd: f64,
+    sdf: u64,
+}
+
+impl HandlingFrames {
+    fn from_handling(handling: Handling) -> Self {
+        let frames = |value: f32| f64::from((value * 10.0).round()) / 10.0;
+        Self {
+            arr: frames(handling.arr),
+            das: frames(handling.das),
+            dcd: frames(handling.dcd),
+            sdf: handling.sdf.round() as u64,
+        }
+    }
+}
+
+pub struct RealtimeGame {
+    game: Game,
+    handling: Handling,
+    timing: HandlingFrames,
+    now: Time,
+    spin: Spin,
+    left: KeyCharge,
+    right: KeyCharge,
+    last_horizontal: Option<HorizontalDirection>,
+    falling_y: f64,
+    gravity: f64,
+    total_rotations: u64,
+    soft_drop_held: bool,
+    grounded: bool,
+    locking: f64,
+    lock_resets: u8,
+    rotation_resets: u8,
+    hit_wall: bool,
+    safe_lock_steps: u8,
+    lowest_y: i8,
+    zero_passthrough: ZeroPassthrough,
+    inactive_garbage: Vec<InactiveGarbageSnapshotV1>,
+    latest_confirmed_iid: u32,
+}
+impl RealtimeGame {
+    pub fn new(seed: u64, handling: Handling) -> Result<Self, RealtimeError> {
+        validate_handling(handling).map_err(RealtimeError::InvalidHandling)?;
+        let mut game = Game::new(seed);
+        game.enable_tint();
+        let lowest_y = game.active().y;
+        Ok(Self {
+            game,
+            handling,
+            timing: HandlingFrames::from_handling(handling),
+            now: Time::ZERO,
+            spin: Spin::None,
+            left: KeyCharge::default(),
+            right: KeyCharge::default(),
+            last_horizontal: None,
+            falling_y: 17.96,
+            gravity: default_gravity(),
+            total_rotations: 0,
+            soft_drop_held: false,
+            grounded: false,
+            locking: 0.0,
+            lock_resets: 0,
+            rotation_resets: 0,
+            hit_wall: false,
+            safe_lock_steps: 0,
+            lowest_y,
+            zero_passthrough: ZeroPassthrough::default(),
+            inactive_garbage: Vec::new(),
+            latest_confirmed_iid: 0,
+        })
+    }
+
+    pub fn advance_to(&mut self, now: Time) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+        if now < self.now {
+            return Err(RealtimeError::TimeReversed {
+                previous: self.now,
+                now,
+            });
+        }
+        if self.game.is_dead() {
+            self.now = now;
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        while self.now < now {
+            let frame_end = (self.now.logic_frame_floor() + 1) * 50;
+            let end = Time::from_ticks(frame_end.min(now.ticks()));
+            events.extend(self.advance_segment(end)?);
+            if self.game.is_dead() {
+                self.now = now;
+            }
+        }
+        Ok(events)
+    }
+
+    fn advance_segment(&mut self, end: Time) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+        let subframe_end = if end.ticks().is_multiple_of(50) {
+            1.0
+        } else {
+            (end.ticks() % 50) as f64 / 50.0
+        };
+        let frames = subframe_end - (self.now.ticks() % 50) as f64 / 50.0;
+        self.process_shift(frames);
+        let locked = self.process_gravity(frames);
+        self.now = end;
+        self.grounded = self.is_grounded();
+        if locked && !self.game.is_dead() {
+            Ok(vec![self.lock_active(end, true)?])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn input(&mut self, event: InputEvent) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+        let mut events = self.advance_to(event.at)?;
+        if self.game.is_dead() {
+            return Ok(events);
+        }
+        if let Some(direction) = match event.key {
+            InputKey::MoveLeft => Some(HorizontalDirection::Left),
+            InputKey::MoveRight => Some(HorizontalDirection::Right),
+            _ => None,
+        } {
+            match event.edge {
+                KeyEdge::Down => self.press_horizontal(direction),
+                KeyEdge::Up => self.release_horizontal(direction),
+            }
+            return Ok(events);
+        }
+        if event.key == InputKey::SoftDrop {
+            self.soft_drop_held = event.edge == KeyEdge::Down;
+            return Ok(events);
+        }
+        if event.edge == KeyEdge::Down && event.key == InputKey::Hold {
+            if self.game.hold_active() {
+                self.spin = Spin::None;
+                self.reset_piece_timing();
+            }
+            return Ok(events);
+        }
+        if event.edge == KeyEdge::Down {
+            let target_rotation = match event.key {
+                InputKey::RotateCw => Some((self.game.active().rot + 1) % 4),
+                InputKey::RotateCcw => Some((self.game.active().rot + 3) % 4),
+                InputKey::Rotate180 => Some((self.game.active().rot + 2) % 4),
+                _ => None,
+            };
+            if let Some(target) = target_rotation {
+                if let Some(rotation) = rotate(self.game.board(), self.game.active(), target) {
+                    let dy = self.game.active().y - rotation.state.y;
+                    self.falling_y = if rotation.test > 1 && self.total_rotations <= 30 {
+                        self.falling_y.floor() + 0.1 + f64::from(dy)
+                    } else {
+                        self.falling_y + f64::from(dy)
+                    };
+                    self.game.active = rotation.state;
+                    self.spin = rotation.spin;
+                    self.after_successful_rotation();
+                    self.apply_dcd();
+                }
+                return Ok(events);
+            }
+        }
+        if event.edge != KeyEdge::Down {
+            return Ok(events);
+        }
+        if event.key != InputKey::HardDrop {
+            return Ok(events);
+        }
+        if self.safe_lock_steps > 0 {
+            return Ok(events);
+        }
+        events.push(self.lock_active(event.at, false)?);
+        Ok(events)
+    }
+
+    pub fn receive_ige(&mut self, event: IgeEvent) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+        let at = match event {
+            IgeEvent::Interaction { at, .. } | IgeEvent::InteractionConfirm { at, .. } => at,
+        };
+        let mut events = self.advance_to(at)?;
+        if self.game.is_dead() {
+            return Ok(events);
+        }
+        match event {
+            IgeEvent::Interaction { interaction, .. } => {
+                if interaction.iid == 0 || interaction.lines == 0 {
+                    return Err(RealtimeError::InvalidInteraction);
+                }
+                let Some(lines) = self.zero_passthrough.incoming_once(interaction) else {
+                    return Ok(events);
+                };
+                self.inactive_garbage.push(InactiveGarbageSnapshotV1 {
+                    iid: interaction.iid,
+                    lines,
+                    confirmed_at: None,
+                });
+                events.push(RuntimeEvent::InteractionReceived {
+                    at,
+                    iid: interaction.iid,
+                    lines,
+                });
+            }
+            IgeEvent::InteractionConfirm { iid, .. } => {
+                let Some(index) = self
+                    .inactive_garbage
+                    .iter()
+                    .position(|packet| packet.iid == iid)
+                else {
+                    if iid <= self.latest_confirmed_iid {
+                        return Ok(events);
+                    }
+                    return Err(RealtimeError::UnknownInteraction(iid));
+                };
+                if self.inactive_garbage[index].confirmed_at.is_some() {
+                    return Ok(events);
+                }
+                let lines = self.inactive_garbage[index].lines;
+                self.inactive_garbage[index].confirmed_at = Some(at);
+                self.latest_confirmed_iid = self.latest_confirmed_iid.max(iid);
+                while self
+                    .inactive_garbage
+                    .first()
+                    .is_some_and(|packet| packet.confirmed_at.is_some())
+                {
+                    let packet = self.inactive_garbage.remove(0);
+                    if packet.lines > 0 {
+                        self.game.receive_at(
+                            &[packet.lines],
+                            packet.confirmed_at.expect("checked confirmed") + GARBAGE_TRAVEL,
+                        );
+                    }
+                }
+                events.push(RuntimeEvent::InteractionConfirmed { at, iid, lines });
+            }
+        }
+        Ok(events)
+    }
+    fn press_horizontal(&mut self, direction: HorizontalDirection) {
+        let charge = match direction {
+            HorizontalDirection::Left => &mut self.left,
+            HorizontalDirection::Right => &mut self.right,
+        };
+        *charge = KeyCharge {
+            held: true,
+            das: 0.0,
+            arr: self.timing.arr,
+        };
+        self.last_horizontal = Some(direction);
+        self.shift_once(direction);
+    }
+
+    fn release_horizontal(&mut self, direction: HorizontalDirection) {
+        match direction {
+            HorizontalDirection::Left => {
+                self.left.held = false;
+                self.left.das = 0.0;
+                if self.handling.cancel {
+                    self.right.arr = self.timing.arr;
+                    self.right.das = 0.0;
+                }
+            }
+            HorizontalDirection::Right => {
+                self.right.held = false;
+                self.right.das = 0.0;
+                if self.handling.cancel {
+                    self.left.arr = self.timing.arr;
+                    self.left.das = 0.0;
+                }
+            }
+        }
+        if self.last_horizontal == Some(direction) {
+            let opposite = direction.opposite();
+            let opposite_held = match opposite {
+                HorizontalDirection::Left => self.left.held,
+                HorizontalDirection::Right => self.right.held,
+            };
+            if opposite_held {
+                self.last_horizontal = Some(opposite);
+            }
+        }
+    }
+
+    fn process_shift(&mut self, frames: f64) {
+        let Some(direction) = self.last_horizontal else {
+            return;
+        };
+        let timing = self.timing;
+        let charge = match direction {
+            HorizontalDirection::Left => &mut self.left,
+            HorizontalDirection::Right => &mut self.right,
+        };
+        if !charge.held || frames == 0.0 {
+            return;
+        }
+
+        let remaining = (frames - (timing.das - charge.das).max(0.0)).max(0.0);
+        charge.das = (charge.das + frames).min(timing.das);
+        if charge.das < timing.das {
+            return;
+        }
+        charge.arr += remaining;
+        if charge.arr < timing.arr {
+            return;
+        }
+        let shifts = if timing.arr == 0.0 {
+            10
+        } else {
+            (charge.arr / timing.arr).floor() as u64
+        };
+        charge.arr -= timing.arr * shifts as f64;
+
+        for _ in 0..shifts {
+            self.shift_once(direction);
+        }
+    }
+
+    fn shift_once(&mut self, direction: HorizontalDirection) -> bool {
+        let Some(active) = shift(self.game.board(), self.game.active(), direction.dx()) else {
+            self.hit_wall = true;
+            return false;
+        };
+        self.game.active = active;
+        self.spin = Spin::None;
+        self.hit_wall = false;
+        self.lock_resets = (self.lock_resets + 1).min(31);
+        if self.gravity >= 20.0 {
+            while self.internal_fall(1.0) {}
+        }
+        if self.lock_resets < MAX_LOCK_RESETS {
+            self.locking = 0.0;
+        }
+        self.grounded = self.is_grounded();
+        true
+    }
+
+    fn process_gravity(&mut self, frames: f64) -> bool {
+        self.safe_lock_steps = self.safe_lock_steps.saturating_sub(1);
+        let mut distance = self.gravity * frames;
+        if self.soft_drop_held {
+            distance = if self.timing.sdf == 41 {
+                400.0 * frames
+            } else {
+                (distance * self.timing.sdf as f64).max(0.05 * self.timing.sdf as f64)
+            };
+        }
+        let force_lock = self.lock_resets >= MAX_LOCK_RESETS && self.is_grounded();
+        if force_lock {
+            distance = 20.0;
+        }
+        if self.rotation_resets > 30 {
+            distance += 0.5 * frames * f64::from(self.rotation_resets - 30);
+        }
+        while distance > 0.0 {
+            let step = distance.min(1.0);
+            let old_y = self.game.active().y;
+            if !self.internal_fall(step) {
+                self.locking += frames;
+                return self.locking > LOCK_DELAY_FRAMES
+                    || force_lock
+                    || self.lock_resets >= MAX_LOCK_RESETS;
+            }
+            if self.game.active().y != old_y {
+                self.spin = Spin::None;
+            }
+            distance -= step;
+        }
+        false
+    }
+
+    fn height_origin(&self) -> f64 {
+        if self.game.active().piece == crate::Piece::I {
+            37.0
+        } else {
+            38.0
+        }
+    }
+
+    fn internal_fall(&mut self, distance: f64) -> bool {
+        let mut y = ((self.falling_y + distance) * 1_000_000.0 + 0.5).floor() / 1_000_000.0;
+        if y.fract() == 0.0 {
+            y += 0.000001;
+        }
+        let mut probe = self.falling_y + 1.0;
+        if probe.fract() == 0.0 {
+            probe -= 0.000002;
+        }
+        let project = |y: f64| crate::PieceState {
+            y: (self.height_origin() - y.ceil()) as i8,
+            ..self.game.active()
+        };
+        let active = project(y);
+        if self.game.board().collides_active(&active)
+            || self.game.board().collides_active(&project(probe))
+        {
+            return false;
+        }
+        let historic_y = self.height_origin() - f64::from(self.lowest_y);
+        if y > historic_y {
+            self.lowest_y = active.y;
+            self.lock_resets = 0;
+            self.rotation_resets = 0;
+        }
+        self.falling_y = y;
+        self.game.active = active;
+        true
+    }
+    fn is_grounded(&self) -> bool {
+        fall(self.game.board(), self.game.active()).is_none()
+    }
+
+    fn after_successful_rotation(&mut self) {
+        self.lock_resets = (self.lock_resets + 1).min(31);
+        self.rotation_resets = (self.rotation_resets + 1).min(63);
+        self.total_rotations += 1;
+        if self.lock_resets < MAX_LOCK_RESETS {
+            self.locking = 0.0;
+        }
+        self.grounded = self.is_grounded();
+    }
+
+    fn lock_active(&mut self, at: Time, natural: bool) -> Result<RuntimeEvent, RealtimeError> {
+        while self.internal_fall(1.0) {}
+        let state = self.game.active();
+        let placement = Placement {
+            state,
+            spin: self.spin,
+            steps: 1,
+        };
+        let canonical = self
+            .game
+            .resolve_move(placement, false)
+            .ok_or(RealtimeError::NoCanonicalMove)?;
+        let used_hold = self.game.hold_used();
+        let result = self
+            .game
+            .apply_move(canonical, at)
+            .map_err(RealtimeError::Move)?;
+        let interactions = result
+            .outcome
+            .packets
+            .iter()
+            .filter_map(|&lines| self.zero_passthrough.outgoing(lines))
+            .collect();
+        self.spin = Spin::None;
+        self.reset_piece_timing();
+        if natural && self.handling.safelock {
+            self.safe_lock_steps = 7;
+        }
+        Ok(RuntimeEvent::Locked {
+            at,
+            placement,
+            used_hold,
+            result,
+            interactions,
+        })
+    }
+
+    fn apply_dcd(&mut self) {
+        if !self.hit_wall || self.timing.dcd == 0.0 {
+            return;
+        }
+        let reduced = self.timing.das - self.timing.dcd;
+        for charge in [&mut self.left, &mut self.right] {
+            charge.das = charge.das.min(reduced);
+            charge.arr = self.timing.arr;
+        }
+    }
+
+    fn reset_piece_timing(&mut self) {
+        self.apply_dcd();
+        self.falling_y = self.height_origin() - f64::from(self.game.active().y) - 0.04;
+        self.total_rotations = 0;
+        self.grounded = self.is_grounded();
+        self.locking = 0.0;
+        self.lock_resets = 0;
+        self.rotation_resets = 0;
+        self.hit_wall = false;
+        self.lowest_y = self.game.active().y;
+        if !self.game.is_dead() && self.gravity >= 20.0 {
+            while self.internal_fall(1.0) {}
+            self.grounded = self.is_grounded();
+        }
+    }
+
+    pub fn snapshot(&self) -> RealtimeSnapshotV2 {
+        RealtimeSnapshotV2 {
+            rules_version: REALTIME_RULES_VERSION,
+            falling_y: Some(self.falling_y),
+            gravity: self.gravity,
+            total_rotations: self.total_rotations,
+            game: self.game.canonical_snapshot_v1(),
+            tint: self.game.board().tint.as_deref().map(|tint| {
+                (0..40)
+                    .map(|y| std::array::from_fn(|x| tint[x][y]))
+                    .collect()
+            }),
+            handling: self.handling,
+            now: self.now,
+            spin: self.spin,
+            left: KeyChargeSnapshotV2 {
+                held: self.left.held,
+                das: Some(self.left.das),
+                arr: Some(self.left.arr),
+                legacy_das_ticks: None,
+                legacy_arr_ticks: None,
+            },
+            right: KeyChargeSnapshotV2 {
+                held: self.right.held,
+                das: Some(self.right.das),
+                arr: Some(self.right.arr),
+                legacy_das_ticks: None,
+                legacy_arr_ticks: None,
+            },
+            last_horizontal: self.last_horizontal.map(|direction| match direction {
+                HorizontalDirection::Left => InputKey::MoveLeft,
+                HorizontalDirection::Right => InputKey::MoveRight,
+            }),
+            legacy_fall_units: None,
+            soft_drop_held: self.soft_drop_held,
+            grounded: self.grounded,
+            locking: Some(self.locking),
+            legacy_lock_ticks: None,
+            lock_resets: self.lock_resets,
+            rotation_resets: self.rotation_resets,
+            hit_wall: self.hit_wall,
+            safe_lock_steps: self.safe_lock_steps,
+            lowest_y: self.lowest_y,
+            zero_passthrough: self.zero_passthrough.snapshot_v1(),
+            inactive_garbage: self.inactive_garbage.clone(),
+            latest_confirmed_iid: self.latest_confirmed_iid,
+        }
+    }
+
+    pub fn restore(snapshot: RealtimeSnapshotV2) -> Result<Self, SnapshotError> {
+        if snapshot.rules_version != REALTIME_RULES_VERSION {
+            return Err(SnapshotError::IncompatibleRulesVersion(
+                snapshot.rules_version,
+            ));
+        }
+        let falling_y = snapshot
+            .falling_y
+            .ok_or(SnapshotError::InvalidAccumulator)?;
+        let locking = snapshot.locking.ok_or(SnapshotError::InvalidAccumulator)?;
+        validate_handling(snapshot.handling).map_err(SnapshotError::InvalidHandling)?;
+        let tint = snapshot.tint.clone();
+        if snapshot.game.observable.time > snapshot.now.ticks() {
+            return Err(SnapshotError::GameClockAhead);
+        }
+        let dead = snapshot.game.observable.dead;
+        let timing = HandlingFrames::from_handling(snapshot.handling);
+        let charge = |charge: KeyChargeSnapshotV2| -> Result<KeyCharge, SnapshotError> {
+            let das = charge.das.ok_or(SnapshotError::InvalidAccumulator)?;
+            let arr = charge.arr.ok_or(SnapshotError::InvalidAccumulator)?;
+            if !das.is_finite()
+                || !arr.is_finite()
+                || charge.legacy_das_ticks.is_some()
+                || charge.legacy_arr_ticks.is_some()
+                || (!dead && (das > timing.das || (timing.arr != 0.0 && arr > timing.arr)))
+            {
+                return Err(SnapshotError::InvalidAccumulator);
+            }
+            Ok(KeyCharge {
+                held: charge.held,
+                das,
+                arr,
+            })
+        };
+        let left = charge(snapshot.left)?;
+        let right = charge(snapshot.right)?;
+        if !dead
+            && (!falling_y.is_finite()
+                || !snapshot.gravity.is_finite()
+                || snapshot.gravity < 0.0
+                || snapshot.legacy_fall_units.is_some()
+                || snapshot.legacy_lock_ticks.is_some()
+                || !(0.0..=LOCK_DELAY_FRAMES).contains(&locking)
+                || snapshot.lock_resets > 31
+                || snapshot.rotation_resets > 63
+                || (if snapshot.game.observable.active.piece == crate::Piece::I {
+                    37.0
+                } else {
+                    38.0
+                }) - falling_y.ceil()
+                    != f64::from(snapshot.game.observable.active.y)
+                || snapshot.safe_lock_steps > 7)
+        {
+            return Err(SnapshotError::InvalidAccumulator);
+        }
+        let last_horizontal = match snapshot.last_horizontal {
+            None => None,
+            Some(InputKey::MoveLeft) => Some(HorizontalDirection::Left),
+            Some(InputKey::MoveRight) => Some(HorizontalDirection::Right),
+            Some(_) => return Err(SnapshotError::InvalidLastHorizontal),
+        };
+        let zero_snapshot = &snapshot.zero_passthrough;
+        let inactive_valid = snapshot.latest_confirmed_iid <= zero_snapshot.latest_incoming_iid
+            && snapshot.inactive_garbage.iter().all(|packet| {
+                packet.iid > 0
+                    && packet.iid <= zero_snapshot.latest_incoming_iid
+                    && packet
+                        .confirmed_at
+                        .is_none_or(|confirmed_at| confirmed_at <= snapshot.now)
+            })
+            && snapshot
+                .inactive_garbage
+                .windows(2)
+                .all(|packets| packets[0].iid < packets[1].iid);
+        if !inactive_valid {
+            return Err(SnapshotError::InvalidInactiveGarbage);
+        }
+        let zero_passthrough = ZeroPassthrough::from_snapshot_v1(snapshot.zero_passthrough.clone())
+            .map_err(SnapshotError::InvalidZeroPassthrough)?;
+        let mut game =
+            Game::from_canonical_snapshot_v1(snapshot.game).map_err(SnapshotError::InvalidGame)?;
+        game.restore_tint(tint);
+        let runtime = Self {
+            game,
+            handling: snapshot.handling,
+            timing,
+            now: snapshot.now,
+            spin: snapshot.spin,
+            left,
+            right,
+            last_horizontal,
+            falling_y,
+            gravity: snapshot.gravity,
+            total_rotations: snapshot.total_rotations,
+            soft_drop_held: snapshot.soft_drop_held,
+            grounded: snapshot.grounded,
+            locking,
+            lock_resets: snapshot.lock_resets,
+            rotation_resets: snapshot.rotation_resets,
+            hit_wall: snapshot.hit_wall,
+            safe_lock_steps: snapshot.safe_lock_steps,
+            lowest_y: snapshot.lowest_y,
+            zero_passthrough,
+            inactive_garbage: snapshot.inactive_garbage,
+            latest_confirmed_iid: snapshot.latest_confirmed_iid,
+        };
+        if !runtime.game.is_dead() && runtime.grounded != runtime.is_grounded() {
+            return Err(SnapshotError::InvalidGroundedState);
+        }
+        Ok(runtime)
+    }
+
+    pub fn game(&self) -> &Game {
+        &self.game
+    }
+
+    pub fn now(&self) -> Time {
+        self.now
+    }
+
+    pub fn ghost(&self) -> crate::PieceState {
+        hard_drop(self.game.board(), self.game.active())
+    }
+
+    pub fn pending_total(&self) -> u32 {
+        self.game.pending_total()
+            + self
+                .inactive_garbage
+                .iter()
+                .map(|packet| packet.lines)
+                .sum::<u32>()
+    }
+
+    pub fn handling(&self) -> Handling {
+        self.handling
+    }
+}
+
+fn validate_handling(handling: Handling) -> Result<(), HandlingError> {
+    let values = [handling.arr, handling.das, handling.dcd, handling.sdf];
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(HandlingError::NonFinite);
+    }
+    if handling.arr < 0.0
+        || handling.arr > 5.0
+        || handling.das < 1.0
+        || handling.das > 20.0
+        || handling.dcd < 0.0
+        || handling.dcd > 20.0
+        || handling.sdf < 5.0
+        || handling.sdf > 41.0
+    {
+        return Err(HandlingError::OutOfRange);
+    }
+    if [handling.arr, handling.das, handling.dcd]
+        .iter()
+        .any(|value| (value * 10.0).fract() != 0.0)
+        || handling.sdf.fract() != 0.0
+    {
+        return Err(HandlingError::NotQuantized);
+    }
+    if handling.may_20g
+        || handling.irs != InitialActionMode::Off
+        || handling.ihs != InitialActionMode::Off
+    {
+        return Err(HandlingError::UnsupportedInitialActions);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_drop_locks_canonical_move_at_input_time() {
+        let mut runtime = RealtimeGame::new(7, Handling::default()).expect("valid handling");
+        let at = Time::from_frame_subframe(12, 3);
+
+        let events = runtime
+            .input(InputEvent {
+                at,
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .expect("hard drop");
+
+        assert!(
+            matches!(events.as_slice(), [RuntimeEvent::Locked { at: locked_at, .. }] if *locked_at == at)
+        );
+        assert_eq!(runtime.game().pieces_placed(), 1);
+        assert_eq!(runtime.game().time(), at);
+    }
+
+    #[test]
+    fn unsupported_initial_action_settings_fail_closed() {
+        for handling in [
+            Handling {
+                irs: InitialActionMode::Tap,
+                ..Handling::default()
+            },
+            Handling {
+                ihs: InitialActionMode::Hold,
+                ..Handling::default()
+            },
+            Handling {
+                may_20g: true,
+                ..Handling::default()
+            },
+        ] {
+            assert!(matches!(
+                RealtimeGame::new(7, handling),
+                Err(RealtimeError::InvalidHandling(
+                    HandlingError::UnsupportedInitialActions
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn handling_rejects_values_the_official_client_would_clamp() {
+        for handling in [
+            Handling {
+                arr: 5.1,
+                ..Handling::default()
+            },
+            Handling {
+                das: 0.9,
+                ..Handling::default()
+            },
+            Handling {
+                das: 20.1,
+                ..Handling::default()
+            },
+            Handling {
+                dcd: 20.1,
+                ..Handling::default()
+            },
+        ] {
+            assert!(matches!(
+                RealtimeGame::new(7, handling),
+                Err(RealtimeError::InvalidHandling(HandlingError::OutOfRange))
+            ));
+        }
+        RealtimeGame::new(
+            7,
+            Handling {
+                arr: 5.0,
+                das: 20.0,
+                dcd: 20.0,
+                ..Handling::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn frame_aligned_advances_preserve_the_frame_loop() {
+        let handling = Handling {
+            sdf: 41.0,
+            ..Handling::default()
+        };
+        let mut coarse = RealtimeGame::new(71, handling).unwrap();
+        let mut fine = RealtimeGame::new(71, handling).unwrap();
+        for runtime in [&mut coarse, &mut fine] {
+            runtime
+                .input(InputEvent {
+                    at: Time::ZERO,
+                    edge: KeyEdge::Down,
+                    key: InputKey::SoftDrop,
+                })
+                .unwrap();
+        }
+        coarse.advance_to(Time::from_ticks(800)).unwrap();
+        for tick in (50..=800).step_by(50) {
+            fine.advance_to(Time::from_ticks(tick)).unwrap();
+        }
+        assert_eq!(coarse.snapshot(), fine.snapshot());
+    }
+
+    #[test]
+    fn safelock_counts_fall_calls_not_logic_frames() {
+        let mut runtime = RealtimeGame::new(
+            72,
+            Handling {
+                sdf: 41.0,
+                ..Handling::default()
+            },
+        )
+        .unwrap();
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::SoftDrop,
+            })
+            .unwrap();
+        let locked_at = (1..=4_000)
+            .find_map(|tick| {
+                runtime
+                    .advance_to(Time::from_ticks(tick))
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|event| match event {
+                        RuntimeEvent::Locked { at, .. } => Some(at),
+                        _ => None,
+                    })
+            })
+            .expect("natural lock");
+        assert_eq!(runtime.snapshot().safe_lock_steps, 7);
+
+        let next = Time::from_ticks(locked_at.ticks() + 1);
+        runtime.advance_to(next).unwrap();
+        assert_eq!(runtime.snapshot().safe_lock_steps, 6);
+        runtime
+            .input(InputEvent {
+                at: next,
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .unwrap();
+        assert_eq!(runtime.snapshot().safe_lock_steps, 6);
+        assert_eq!(runtime.game().pieces_placed(), 1);
+        for offset in 2..=7 {
+            runtime
+                .advance_to(Time::from_ticks(locked_at.ticks() + offset))
+                .unwrap();
+        }
+        assert_eq!(runtime.snapshot().safe_lock_steps, 0);
+        runtime
+            .input(InputEvent {
+                at: runtime.now(),
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .unwrap();
+        assert_eq!(runtime.game().pieces_placed(), 2);
+    }
+
+    #[test]
+    fn locked_piece_colors_survive_snapshot_roundtrip() {
+        let mut runtime = RealtimeGame::new(70, Handling::default()).expect("valid handling");
+        let color = runtime.game().current().index() as u8 + 1;
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .expect("hard drop");
+
+        let tint = runtime
+            .game()
+            .board()
+            .tint
+            .as_deref()
+            .expect("display tint");
+        for (column, tint_column) in runtime.game().board().cols.iter().zip(tint) {
+            for (y, &cell_tint) in tint_column.iter().enumerate() {
+                if *column >> y & 1 == 1 {
+                    assert_eq!(cell_tint, color);
+                }
+            }
+        }
+
+        let encoded = serde_json::to_string(&runtime.snapshot()).expect("serialize snapshot");
+        let snapshot = serde_json::from_str(&encoded).expect("deserialize snapshot");
+        let restored = RealtimeGame::restore(snapshot).expect("restore snapshot");
+        assert_eq!(restored.game().board().tint, runtime.game().board().tint);
+
+        let mut legacy = runtime.snapshot();
+        legacy.tint = None;
+        let restored = RealtimeGame::restore(legacy).expect("restore legacy snapshot");
+        let tint = restored
+            .game()
+            .board()
+            .tint
+            .as_deref()
+            .expect("fallback tint");
+        for (column, tint_column) in restored.game().board().cols.iter().zip(tint) {
+            for (y, &cell_tint) in tint_column.iter().enumerate() {
+                if *column >> y & 1 == 1 {
+                    assert_eq!(cell_tint, 10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_field_names_and_missing_cosmetics_restore() {
+        let runtime = RealtimeGame::new(73, Handling::default()).unwrap();
+        let mut legacy = serde_json::to_value(runtime.snapshot()).unwrap();
+        let root = legacy.as_object_mut().unwrap();
+        root.remove("tint");
+        let game = root.get("game").unwrap().as_object().unwrap();
+        assert!(game.contains_key("bag"));
+        assert!(game.contains_key("bag_first"));
+        assert!(!game.contains_key("bag_remaining"));
+        assert!(!game.contains_key("bag_first_bag"));
+        assert!(!game.contains_key("refill_budget"));
+        assert!(!game.contains_key("hole_source_canonical"));
+        let snapshot = serde_json::from_value(legacy.clone()).expect("legacy snapshot");
+        RealtimeGame::restore(snapshot).expect("legacy restore");
+
+        let game = legacy
+            .as_object_mut()
+            .unwrap()
+            .get_mut("game")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        let bag = game.remove("bag").unwrap();
+        game.insert("bag_remaining".to_owned(), bag);
+        let first = game.remove("bag_first").unwrap();
+        game.insert("bag_first_bag".to_owned(), first);
+        game.insert("refill_budget".to_owned(), serde_json::Value::Null);
+        game.insert(
+            "hole_source_canonical".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        let snapshot = serde_json::from_value(legacy.clone()).expect("modern snapshot aliases");
+        RealtimeGame::restore(snapshot).expect("modern restore");
+
+        let fields = legacy.as_object_mut().unwrap();
+        for name in [
+            "rules_version",
+            "falling_y",
+            "locking",
+            "gravity",
+            "total_rotations",
+        ] {
+            fields.remove(name);
+        }
+        fields.insert("fall_units".to_owned(), serde_json::json!(2_499));
+        fields.insert("lock_ticks".to_owned(), serde_json::json!(0));
+        for name in ["left", "right"] {
+            let charge = fields.get_mut(name).unwrap().as_object_mut().unwrap();
+            charge.remove("das");
+            charge.remove("arr");
+            charge.insert("das_ticks".to_owned(), serde_json::json!(0));
+            charge.insert("arr_ticks".to_owned(), serde_json::json!(0));
+        }
+        let snapshot: RealtimeSnapshotV2 =
+            serde_json::from_value(legacy).expect("legacy archives remain readable");
+        assert_eq!(snapshot.rules_version, 1);
+        let error = RealtimeGame::restore(snapshot).err().unwrap();
+        assert_eq!(error, SnapshotError::IncompatibleRulesVersion(1));
+        assert!(
+            error
+                .to_string()
+                .contains("rules version 1 is incompatible")
+        );
+    }
+
+    #[test]
+    fn sdf_40_keeps_intermediate_rows_while_41_is_instant() {
+        let soft_drop_once = |sdf| {
+            let mut runtime = RealtimeGame::new(
+                7,
+                Handling {
+                    sdf,
+                    ..Handling::default()
+                },
+            )
+            .expect("valid handling");
+            let spawn_y = runtime.game().active().y;
+            runtime
+                .input(InputEvent {
+                    at: Time::ZERO,
+                    edge: KeyEdge::Down,
+                    key: InputKey::SoftDrop,
+                })
+                .expect("hold soft drop");
+            runtime
+                .advance_to(Time::from_ticks(25))
+                .expect("advance one SDF 40 row");
+            (spawn_y, runtime.game().active().y, runtime.ghost().y)
+        };
+
+        let (spawn_y, controllable_y, floor_y) = soft_drop_once(40.0);
+        assert_eq!(controllable_y, spawn_y - 2);
+        assert!(controllable_y > floor_y);
+
+        let (_, instant_y, instant_floor_y) = soft_drop_once(41.0);
+        assert_eq!(instant_y, instant_floor_y);
+    }
+    #[test]
+    fn same_timestamp_inputs_keep_caller_order() {
+        let mut runtime = RealtimeGame::new(8, Handling::default()).expect("valid handling");
+        let at = Time::from_frame_subframe(1, 0);
+
+        runtime
+            .input(InputEvent {
+                at,
+                edge: KeyEdge::Down,
+                key: InputKey::MoveLeft,
+            })
+            .expect("left");
+        assert_eq!(runtime.game().active().x, 2);
+
+        runtime
+            .input(InputEvent {
+                at,
+                edge: KeyEdge::Down,
+                key: InputKey::MoveRight,
+            })
+            .expect("right");
+        assert_eq!(runtime.game().active().x, 3);
+    }
+
+    #[test]
+    fn held_direction_repeats_after_das_at_arr_cadence() {
+        let handling = Handling {
+            das: 2.0,
+            arr: 1.0,
+            ..Handling::default()
+        };
+        let mut runtime = RealtimeGame::new(9, handling).expect("valid handling");
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::MoveLeft,
+            })
+            .expect("initial shift");
+        assert_eq!(runtime.game().active().x, 2);
+
+        runtime
+            .advance_to(Time::from_logic_frame(1))
+            .expect("before DAS");
+        assert_eq!(runtime.game().active().x, 2);
+        runtime
+            .advance_to(Time::from_logic_frame(2))
+            .expect("DAS threshold");
+        assert_eq!(runtime.game().active().x, 1);
+        runtime
+            .advance_to(Time::from_logic_frame(3))
+            .expect("ARR repeat");
+        assert_eq!(runtime.game().active().x, 0);
+    }
+
+    #[test]
+    fn dcd_only_reduces_charge_after_a_wall_hit() {
+        let handling = Handling {
+            das: 2.0,
+            arr: 1.0,
+            dcd: 1.0,
+            ..Handling::default()
+        };
+        let mut runtime = RealtimeGame::new(10, handling).expect("valid handling");
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::MoveLeft,
+            })
+            .expect("press left");
+        runtime
+            .advance_to(Time::from_logic_frame(1))
+            .expect("partial DAS");
+        runtime
+            .input(InputEvent {
+                at: Time::from_logic_frame(1),
+                edge: KeyEdge::Down,
+                key: InputKey::RotateCw,
+            })
+            .expect("open-space rotation");
+
+        assert_eq!(runtime.snapshot().left.das, Some(1.0));
+        assert_eq!(runtime.snapshot().left.arr, Some(1.0));
+    }
+
+    #[test]
+    fn spawn_fraction_crosses_one_row_after_two_frames() {
+        let mut runtime = RealtimeGame::new(10, Handling::default()).expect("valid handling");
+        let spawn_y = runtime.game().active().y;
+
+        runtime
+            .advance_to(Time::from_logic_frame(1))
+            .expect("before gravity threshold");
+        assert_eq!(runtime.game().active().y, spawn_y);
+        runtime
+            .advance_to(Time::from_logic_frame(2))
+            .expect("gravity threshold");
+        assert_eq!(runtime.game().active().y, spawn_y - 1);
+    }
+
+    #[test]
+    fn held_soft_drop_uses_configured_sdf_without_network_roundtrip() {
+        let handling = Handling {
+            sdf: 5.0,
+            ..Handling::default()
+        };
+        let mut runtime = RealtimeGame::new(11, handling).expect("valid handling");
+        let spawn_y = runtime.game().active().y;
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::SoftDrop,
+            })
+            .expect("press soft drop");
+        runtime
+            .advance_to(Time::from_logic_frame(1))
+            .expect("first local frame");
+        assert_eq!(runtime.game().active().y, spawn_y - 1);
+        runtime
+            .advance_to(Time::from_logic_frame(5))
+            .expect("five local frames");
+        assert_eq!(runtime.game().active().y, spawn_y - 2);
+    }
+
+    #[test]
+    fn soft_drop_minimum_distance_is_per_positive_fall() {
+        let handling = Handling {
+            sdf: 5.0,
+            ..Handling::default()
+        };
+        let mut whole = RealtimeGame::new(11, handling).expect("whole runtime");
+        let mut sliced = RealtimeGame::new(11, handling).expect("sliced runtime");
+        for runtime in [&mut whole, &mut sliced] {
+            runtime
+                .input(InputEvent {
+                    at: Time::ZERO,
+                    edge: KeyEdge::Down,
+                    key: InputKey::SoftDrop,
+                })
+                .expect("press soft drop");
+        }
+        whole
+            .advance_to(Time::from_logic_frame(4))
+            .expect("whole advance");
+        for subframe in 1..=40 {
+            sliced
+                .advance_to(Time::from_ticks(subframe * 5))
+                .expect("subframe advance");
+        }
+
+        assert_eq!(whole.falling_y, 18.96);
+        assert_eq!(sliced.falling_y, 27.96);
+    }
+
+    #[test]
+    fn rotation_input_uses_shared_srs_primitive() {
+        let mut runtime = RealtimeGame::new(12, Handling::default()).expect("valid handling");
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::RotateCw,
+            })
+            .expect("rotate");
+        assert_eq!(runtime.game().active().rot, 1);
+
+        runtime
+            .input(InputEvent {
+                at: Time::from_frame_subframe(1, 0),
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .expect("lock rotated piece");
+        assert_eq!(runtime.game().pieces_placed(), 1);
+    }
+
+    #[test]
+    fn hold_swaps_immediately_and_only_once_per_piece() {
+        let mut runtime = RealtimeGame::new(13, Handling::default()).expect("valid handling");
+        let first = runtime.game().current();
+        let second = runtime.game().queue()[1];
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::Hold,
+            })
+            .expect("first hold");
+        assert_eq!(runtime.game().hold(), Some(first));
+        assert_eq!(runtime.game().current(), second);
+
+        runtime
+            .input(InputEvent {
+                at: Time::from_frame_subframe(0, 1),
+                edge: KeyEdge::Down,
+                key: InputKey::Hold,
+            })
+            .expect("second hold is ignored");
+        assert_eq!(runtime.game().hold(), Some(first));
+        assert_eq!(runtime.game().current(), second);
+    }
+
+    #[test]
+    fn grounded_piece_naturally_locks_after_thirty_frames() {
+        let handling = Handling {
+            sdf: 41.0,
+            ..Handling::default()
+        };
+        let mut runtime = RealtimeGame::new(14, handling).expect("valid handling");
+        runtime
+            .input(InputEvent {
+                at: Time::ZERO,
+                edge: KeyEdge::Down,
+                key: InputKey::SoftDrop,
+            })
+            .expect("press soft drop");
+        runtime
+            .advance_to(Time::from_logic_frame(1))
+            .expect("reach floor");
+        runtime
+            .input(InputEvent {
+                at: Time::from_logic_frame(1),
+                edge: KeyEdge::Up,
+                key: InputKey::SoftDrop,
+            })
+            .expect("release soft drop");
+
+        let early = runtime
+            .advance_to(Time::from_logic_frame(30))
+            .expect("29 grounded frames");
+        assert!(early.is_empty());
+        let locked = runtime
+            .advance_to(Time::from_logic_frame(31))
+            .expect("30 grounded frames");
+        assert!(matches!(locked.as_slice(), [RuntimeEvent::Locked { .. }]));
+        assert_eq!(runtime.game().pieces_placed(), 1);
+        let repeated = runtime
+            .input(InputEvent {
+                at: Time::from_logic_frame(31),
+                edge: KeyEdge::Down,
+                key: InputKey::HardDrop,
+            })
+            .expect("same-frame hard drop is safely ignored");
+        assert!(repeated.is_empty());
+        assert_eq!(runtime.game().pieces_placed(), 1);
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_held_keys_and_timing_accumulators() {
+        let handling = Handling {
+            das: 2.0,
+            arr: 1.0,
+            sdf: 5.0,
+            ..Handling::default()
+        };
+        let mut original = RealtimeGame::new(15, handling).expect("valid handling");
+        for key in [InputKey::MoveLeft, InputKey::SoftDrop] {
+            original
+                .input(InputEvent {
+                    at: Time::ZERO,
+                    edge: KeyEdge::Down,
+                    key,
+                })
+                .expect("press key");
+        }
+        original
+            .advance_to(Time::from_logic_frame(1))
+            .expect("partial charges");
+
+        let snapshot = original.snapshot();
+        let mut restored = RealtimeGame::restore(snapshot.clone()).expect("valid snapshot");
+        assert_eq!(restored.snapshot(), snapshot);
+
+        for frame in 2..=4 {
+            original
+                .advance_to(Time::from_logic_frame(frame))
+                .expect("original advance");
+            restored
+                .advance_to(Time::from_logic_frame(frame))
+                .expect("restored advance");
+            assert_eq!(restored.snapshot(), original.snapshot());
+        }
+    }
+
+    #[test]
+    fn dead_runtime_snapshot_remains_restorable_after_clock_advances() {
+        let mut runtime = RealtimeGame::new(17, Handling::default()).expect("valid handling");
+        *runtime.game.test_state().dead = true;
+        runtime
+            .advance_to(Time::from_logic_frame(2_000))
+            .expect("dead runtime clock advances");
+
+        let snapshot = runtime.snapshot();
+        let restored = RealtimeGame::restore(snapshot.clone()).expect("restorable dead snapshot");
+        assert_eq!(restored.snapshot(), snapshot);
+
+        let mut legacy = snapshot;
+        legacy.locking = Some(28_224.0);
+        legacy.grounded = true;
+        let restored =
+            RealtimeGame::restore(legacy.clone()).expect("legacy dead snapshot is inert");
+        assert_eq!(restored.snapshot(), legacy);
+    }
+
+    #[test]
+    fn interaction_stays_inactive_until_confirm_then_waits_twenty_frames() {
+        let mut runtime = RealtimeGame::new(16, Handling::default()).expect("valid handling");
+        let interaction = GarbageInteraction {
+            iid: 1,
+            ackiid: 0,
+            lines: 4,
+        };
+        runtime
+            .receive_ige(IgeEvent::Interaction {
+                at: Time::from_logic_frame(10),
+                interaction,
+            })
+            .expect("interaction");
+        assert_eq!(runtime.game().pending_total(), 0);
+        runtime
+            .receive_ige(IgeEvent::Interaction {
+                at: Time::from_logic_frame(11),
+                interaction,
+            })
+            .expect("duplicate is idempotent");
+        assert_eq!(runtime.game().pending_total(), 0);
+
+        runtime
+            .receive_ige(IgeEvent::InteractionConfirm {
+                at: Time::from_logic_frame(12),
+                iid: 1,
+            })
+            .expect("confirm");
+        assert_eq!(runtime.game().pending_total(), 4);
+        assert_eq!(
+            runtime.game().pending()[0].arrives_at,
+            Time::from_logic_frame(32)
+        );
+    }
+}

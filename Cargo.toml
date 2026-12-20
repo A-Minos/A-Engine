@@ -1,0 +1,21 @@
+[package]
+name = "a-engine"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "TETR.IO Season 2 Tetra League rules and realtime input simulation"
+
+[features]
+test-utils = []
+slow-movegen-regression = []
+
+[[test]]
+name = "movegen_regression"
+required-features = ["slow-movegen-regression"]
+
+[dependencies]
+smallvec = "1.15.1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
