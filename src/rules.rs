@@ -43,6 +43,19 @@ pub struct Pending {
     pub ends_packet: bool,
 }
 
+impl Pending {
+    pub(crate) fn new(id: u32, lines: u32, arrives_at: Time) -> Self {
+        Self {
+            id,
+            lines,
+            arrives_at,
+            hole: None,
+            revealed_at: None,
+            ends_packet: true,
+        }
+    }
+}
+
 /// Garbage queue. Unbounded by rule: garbage only enters on a
 /// non-clearing placement, so a clearing streak lets packets pile up
 /// without limit (see `pending_accumulates_without_bound_during_clear_streaks`).
@@ -299,8 +312,8 @@ pub fn cancel_against_pending(
 ///
 /// A clearing placement blocks entry entirely, and at most
 /// `GARBAGE_ENTRY_CAP` rows enter per step; the remainder stays queued.
-/// In-flight packets are skipped; the official client temporarily removes
-/// every non-active packet before admitting ready garbage.
+/// The client puts skipped packets back *after* all ready remainders,
+/// including ready packets that the entry cap prevented us from reaching.
 ///
 /// Admitted batches carry `hole` unresolved (`None`) unless the packet
 /// already entered earlier. A drained packet is flagged `ends_packet` so
@@ -333,6 +346,9 @@ pub fn advance_garbage(pending: &mut PendingQueue, lines_cleared: u32, now: Time
         }
     }
     pending.retain(|p| p.lines > 0);
+    if budget == 0 {
+        pending.sort_by_key(|p| p.arrives_at > now);
+    }
     spawned
 }
 
@@ -718,6 +734,23 @@ mod tests {
         assert_eq!((spawned[0].id, spawned[0].lines), (2, 1));
         assert_eq!(pending.len(), 1);
         assert_eq!((pending[0].id, pending[0].lines), (1, 4));
+    }
+
+    #[test]
+    fn capped_entry_keeps_all_ready_remainders_ahead_of_skipped_packets() {
+        let mut pending = queue(&[5, 4, 4, 4, 6, 2]);
+        for packet in &mut pending[1..4] {
+            packet.arrives_at = Time::from_logic_frame(7);
+        }
+        let state = |q: &PendingQueue| q.iter().map(|p| (p.id, p.lines)).collect::<Vec<_>>();
+        let before = pending.clone();
+        assert!(advance_garbage(&mut pending, 1, Time::ZERO).is_empty());
+        assert_eq!(pending, before);
+        let entered = advance_garbage(&mut pending, 0, Time::ZERO);
+        assert_eq!(state(&entered), [(0, 5), (4, 3)]);
+        assert_eq!(state(&pending), [(4, 3), (5, 2), (1, 4), (2, 4), (3, 4)]);
+        cancel_against_pending(&mut outcome(&[5]), &mut pending, OPENER_PIECES, 0);
+        assert_eq!(state(&pending), [(1, 4), (2, 4), (3, 4)]);
     }
 
     /// In-flight packets stay cancellable: the "no cancel while flying"

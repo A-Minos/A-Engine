@@ -637,23 +637,11 @@ impl Game {
             declared_remaining_mask
         };
 
-        let mut previous_packet = None;
-        let mut previous_ended = true;
         let mut last_column = None;
         let pending = public
             .pending
             .iter()
             .map(|packet| {
-                if packet.lines == 0
-                    || packet.packet_id >= public.next_packet_id
-                    || previous_packet.is_some_and(|id| packet.packet_id < id)
-                    || (previous_packet == Some(packet.packet_id) && previous_ended)
-                    || (previous_packet.is_some_and(|id| packet.packet_id > id) && !previous_ended)
-                {
-                    return Err(OfflineBranchGameError::InvalidPendingBelief);
-                }
-                previous_packet = Some(packet.packet_id);
-                previous_ended = packet.ends_packet;
                 let hole = match (packet.hole_mask, packet.revealed_at) {
                     (ALL_HOLES, None) => None,
                     (mask, Some(revealed_at))
@@ -675,9 +663,6 @@ impl Game {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !public.pending.is_empty() && !previous_ended {
-            return Err(OfflineBranchGameError::InvalidPendingBelief);
-        }
 
         let snapshot = ObservableGameV2 {
             board: public.board,
@@ -698,8 +683,14 @@ impl Game {
             next_packet_id: public.next_packet_id,
             dead: public.dead,
         };
-        let mut game =
-            Game::from_snapshot_v2(snapshot).map_err(OfflineBranchGameError::Snapshot)?;
+        let mut game = Game::from_snapshot_v2(snapshot).map_err(|error| match error {
+            ObservableGameError::EmptyPendingPacket
+            | ObservableGameError::InvalidPendingId
+            | ObservableGameError::InvalidPendingBoundary => {
+                OfflineBranchGameError::InvalidPendingBelief
+            }
+            other => OfflineBranchGameError::Snapshot(other),
+        })?;
         if !game.enable_offline_branch_scenario(
             scenario_seed,
             possible_mask,

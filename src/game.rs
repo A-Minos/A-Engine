@@ -456,8 +456,10 @@ impl Game {
             return Err(ObservableGameError::MetaTimeAhead);
         }
         let meta = Meta::from_snapshot_v1(snapshot.meta).ok_or(ObservableGameError::InvalidMeta)?;
-        let mut previous_packet = None;
-        let mut previous_ended = true;
+        // Packet ids are stable across overtaking. Only fragments of the
+        // same packet must be contiguous, with exactly one end marker.
+        let mut ended = std::collections::HashSet::new();
+        let mut fragment = None;
         for packet in &snapshot.pending {
             if packet.lines == 0 {
                 return Err(ObservableGameError::EmptyPendingPacket);
@@ -475,16 +477,14 @@ impl Game {
             if packet.id >= snapshot.next_packet_id {
                 return Err(ObservableGameError::InvalidPendingId);
             }
-            if previous_packet.is_some_and(|id| packet.id < id)
-                || (previous_packet == Some(packet.id) && previous_ended)
-                || (previous_packet.is_some_and(|id| packet.id > id) && !previous_ended)
+            if fragment.is_some_and(|id| id != packet.id)
+                || (packet.ends_packet && !ended.insert(packet.id))
             {
                 return Err(ObservableGameError::InvalidPendingBoundary);
             }
-            previous_packet = Some(packet.id);
-            previous_ended = packet.ends_packet;
+            fragment = (!packet.ends_packet).then_some(packet.id);
         }
-        if !snapshot.pending.is_empty() && !previous_ended {
+        if fragment.is_some() {
             return Err(ObservableGameError::InvalidPendingBoundary);
         }
         let pending = snapshot
@@ -1032,14 +1032,7 @@ impl Game {
                 changed = true;
                 let id = self.next_packet_id;
                 self.next_packet_id += 1;
-                self.pending.push(Pending {
-                    lines,
-                    arrives_at,
-                    id,
-                    hole: None,
-                    revealed_at: None,
-                    ends_packet: true,
-                });
+                self.pending.push(Pending::new(id, lines, arrives_at));
             }
         }
         if changed {
