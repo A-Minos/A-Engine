@@ -7,7 +7,7 @@ use crate::game::{Game, GameSnapshotError, GameSnapshotV1, MoveError, PlaceResul
 use crate::movegen::Placement;
 use crate::movement::{fall, hard_drop, rotate, shift};
 use crate::rules::{
-    GARBAGE_TRAVEL, GarbageInteraction, ZeroPassthrough, ZeroPassthroughSnapshotError,
+    GARBAGE_TRAVEL, GarbageInteraction, Pending, ZeroPassthrough, ZeroPassthroughSnapshotError,
     ZeroPassthroughSnapshotV1,
 };
 use crate::time::Time;
@@ -761,10 +761,45 @@ impl RealtimeGame {
             .resolve_move(placement, false)
             .ok_or(RealtimeError::NoCanonicalMove)?;
         let used_hold = self.game.hold_used();
+        // The wire suffix starts at the first missing confirmation. Settle it
+        // together with the confirmed prefix: all lines can cancel, and a later
+        // packet may already be ready. The temporary ids index the wire suffix.
+        let base = self.game.next_packet_id;
+        for (index, packet) in self.inactive_garbage.iter().enumerate() {
+            if packet.lines > 0 {
+                let arrival = packet
+                    .confirmed_at
+                    .map_or(Time::from_ticks(u64::MAX), |t| t + GARBAGE_TRAVEL);
+                self.game
+                    .pending
+                    .push(Pending::new(base + index as u32, packet.lines, arrival));
+            }
+        }
         let result = self
             .game
             .apply_move(canonical, at)
             .map_err(RealtimeError::Move)?;
+        if !self.inactive_garbage.is_empty() {
+            // On a blocking clear the suffix stays in receipt order. After
+            // entry, keep ready remainders (including revealed holes) in Game.
+            for packet in &mut self.inactive_garbage {
+                packet.lines = 0;
+            }
+            self.game.pending.retain(|p| {
+                if p.id < base {
+                    return true;
+                }
+                if result.lines == 0 && p.arrives_at <= at {
+                    p.id = self.game.next_packet_id;
+                    self.game.next_packet_id += 1;
+                    return true;
+                }
+                self.inactive_garbage[(p.id - base) as usize].lines = p.lines;
+                false
+            });
+            self.inactive_garbage
+                .retain(|p| p.lines > 0 || p.confirmed_at.is_none());
+        }
         let interactions = result
             .outcome
             .packets
@@ -1651,6 +1686,97 @@ mod tests {
         let restored =
             RealtimeGame::restore(legacy.clone()).expect("legacy dead snapshot is inert");
         assert_eq!(restored.snapshot(), legacy);
+    }
+
+    fn second_confirmed_first(first: u32, second: u32) -> RealtimeGame {
+        let mut runtime = RealtimeGame::new(16, Handling::default()).unwrap();
+        for (iid, lines) in [(1, first), (2, second)] {
+            runtime
+                .receive_ige(IgeEvent::Interaction {
+                    at: Time::ZERO,
+                    interaction: GarbageInteraction {
+                        iid,
+                        ackiid: 0,
+                        lines,
+                    },
+                })
+                .unwrap();
+        }
+        runtime
+            .receive_ige(IgeEvent::InteractionConfirm {
+                at: Time::ZERO,
+                iid: 2,
+            })
+            .unwrap();
+        runtime
+    }
+
+    #[test]
+    fn later_confirmation_can_enter_before_the_first_confirmation() {
+        let runtime = second_confirmed_first(4, 10);
+        let mut runtime = RealtimeGame::restore(runtime.snapshot()).unwrap();
+        let drop = |frame| InputEvent {
+            at: Time::from_logic_frame(frame),
+            key: InputKey::HardDrop,
+            edge: KeyEdge::Down,
+        };
+        runtime.input(drop(19)).unwrap();
+        assert_eq!(runtime.pending_total(), 14);
+        runtime.input(drop(20)).unwrap();
+        assert_eq!(runtime.pending_total(), 6);
+        let remainder = runtime.game().pending()[0];
+        assert_eq!(remainder.lines, 2);
+        assert!(remainder.hole.is_some());
+
+        let mut runtime = RealtimeGame::restore(runtime.snapshot()).unwrap();
+        for iid in [2, 1] {
+            runtime
+                .receive_ige(IgeEvent::InteractionConfirm {
+                    at: Time::from_logic_frame(21),
+                    iid,
+                })
+                .unwrap();
+        }
+        assert_eq!(runtime.game().pending()[0], remainder);
+        assert_eq!(runtime.game().pending()[1].lines, 4);
+        runtime.input(drop(22)).unwrap();
+        assert_eq!(runtime.pending_total(), 4);
+        runtime.input(drop(41)).unwrap();
+        assert_eq!(runtime.pending_total(), 0);
+    }
+
+    #[test]
+    fn clear_cancels_unconfirmed_front_before_ready_packet() {
+        let mut runtime = second_confirmed_first(6, 3);
+        // Complete a double with an O, outside opener protection.
+        let state = runtime.game.test_state();
+        *state.pieces_placed = 20;
+        state.queue[0] = crate::Piece::O;
+        *state.active = crate::Piece::O.spawn();
+        state.board.cols = [3, 3, 3, 3, 0, 0, 3, 3, 3, 7];
+        let events = runtime
+            .input(InputEvent {
+                at: Time::from_logic_frame(21),
+                key: InputKey::HardDrop,
+                edge: KeyEdge::Down,
+            })
+            .unwrap();
+        let [RuntimeEvent::Locked { result, .. }] = events.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (result.lines, result.canceled, result.garbage_in),
+            (2, 1, 0)
+        );
+        runtime
+            .receive_ige(IgeEvent::InteractionConfirm {
+                at: Time::from_logic_frame(22),
+                iid: 1,
+            })
+            .unwrap();
+        let pending = runtime.game().pending();
+        assert_eq!((pending[0].lines, pending[1].lines), (5, 3));
+        assert_eq!(pending[1].arrives_at, Time::from_logic_frame(20));
     }
 
     #[test]

@@ -104,6 +104,24 @@ fn public_observation_keeps_full_fifo_and_reveals_holes_only_on_entry() {
 }
 
 #[test]
+fn overtaking_packet_keeps_its_identity_and_hole_across_restore() {
+    let mut game = Game::new(42);
+    game.receive_at(&[4], Time::from_logic_frame(10));
+    game.receive_at(&[10], Time::ZERO);
+    let mv = game.legal_moves()[0];
+    game.apply_move(mv, Time::from_logic_frame(1)).unwrap();
+    let public = game.public_state_v2().unwrap();
+    assert_eq!(public.pending[0].packet_id, 1);
+    assert_eq!(public.pending[0].lines, 2);
+    assert_eq!(public.pending[0].hole_mask.count_ones(), 1);
+    assert_eq!(public.pending[1].packet_id, 0);
+    let canonical = Game::from_canonical_snapshot_v1(game.canonical_snapshot_v1()).unwrap();
+    assert_eq!(canonical.pending(), game.pending());
+    let branch = Game::from_offline_branch_public_v2(&public, 17).unwrap();
+    assert_eq!(branch.pending(), game.pending());
+}
+
+#[test]
 fn unresolved_public_hole_materializes_unknown_garbage_without_rng() {
     let mut canonical = Game::new(23);
     canonical.receive_at(&[4], Time::ZERO);
