@@ -181,10 +181,7 @@ fn league_long_round_official_falls_and_hard_drop() {
     }
 }
 
-#[test]
-fn timed_route_crosses_a_gravity_increase_into_the_side_pocket() {
-    // Official replay at frame 14400.8: the O must fall six rows in three
-    // beats. Freezing gravity at .44 misses the opening by .000003 rows.
+fn pocket_start(piece: Piece) -> a_engine::realtime::RealtimeSnapshotV2 {
     let mut snapshot = RealtimeGame::new(
         60,
         Handling {
@@ -197,32 +194,414 @@ fn timed_route_crosses_a_gravity_increase_into_the_side_pocket() {
     .unwrap()
     .snapshot();
     let state = &mut snapshot.game.observable;
-    state.active = Piece::O.spawn();
-    state.queue[0] = Piece::O;
-    state.board[4..].fill(15 << 7);
-    state.board[4] |= 1 << 4;
+    state.active = piece.spawn();
+    state.queue[0] = piece;
     snapshot.lowest_y = state.active.y;
+    snapshot
+}
+
+#[test]
+fn timed_route_crosses_a_gravity_increase_into_the_side_pocket() {
+    // Official replay at frame 14400.8: the O must fall six rows in three
+    // beats. Freezing gravity at .44 misses the opening by .000003 rows.
+    let mut snapshot = pocket_start(Piece::O);
+    snapshot.game.observable.board[4..].fill(15 << 7);
+    snapshot.game.observable.board[4] |= 1 << 4;
     snapshot.now = Time::from_frame_subframe(14400, 8);
     snapshot.gravity = 0.4399999999999588;
     snapshot.falling_y = Some(17.917997);
-    let mut game = RealtimeGame::restore(snapshot).unwrap();
-    let target = Piece::O.spawn().offset(-1, -16);
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        Piece::O.spawn().offset(-1, -16),
+        Spin::None,
+        Time::from_frame_subframe(14401, 1),
+    );
+}
+
+#[test]
+fn six_rows_take_four_beats_from_spawn_but_three_with_more_phase() {
+    // Three full boosts cover 5.0057 rows here. The same integer pose
+    // needs a different deadline depending on progress into the first row.
+    // The height projection uses ceil, so 18.0 still occupies this row.
+    for (raw_y, finish) in [(17.96, 1), (17.999, 0), (18.0, 0)] {
+        let mut snapshot = pocket_start(Piece::O);
+        let board = &mut snapshot.game.observable.board;
+        let wall = (1 << 23) - 1;
+        board[3] = wall;
+        board[6] = wall ^ (3 << 15);
+        board[7] = wall;
+        snapshot.now = Time::from_frame_subframe(10040, 7);
+        snapshot.gravity = 0.18566666666666665;
+        snapshot.falling_y = Some(raw_y);
+        check_pocket(
+            RealtimeGame::restore(snapshot).unwrap(),
+            Piece::O.spawn().offset(1, -6),
+            Spin::None,
+            Time::from_frame_subframe(10041, finish),
+        );
+    }
+}
+
+#[test]
+fn low_stack_uses_live_phase_for_the_active_piece_and_spawn_phase_after_hold() {
+    // Slam to row 12, shift into the shaft, then fall two rows to the
+    // opening. In one beat .15 + 1.652 falls short; .96 + 1.652 clears it.
+    let mut snapshot = pocket_start(Piece::O);
+    snapshot.falling_y = Some(17.15);
+    snapshot.game.observable.hold = Some(Piece::O);
+    let board = &mut snapshot.game.observable.board;
+    board[3] = (1 << 12) - 1;
+    board[6] = ((1 << 15) - 1) ^ (3 << 10);
+    board[7] = (1 << 15) - 1;
+    let game = RealtimeGame::restore(snapshot).unwrap();
+    let target = Piece::O.spawn().offset(1, -11);
+    let moves = game.timed_moves();
+    for (hold, beats) in [(false, 2), (true, 1)] {
+        let m = moves
+            .iter()
+            .find(|m| {
+                let p = m.action.placement();
+                m.action.uses_hold() == hold
+                    && p.state.cells() == target.cells()
+                    && p.spin == Spin::None
+            })
+            .unwrap();
+        assert_eq!(m.lower_bound, a_engine::Duration::from_subframes(beats));
+        let path = game.timed_input_path(m.action).unwrap();
+        assert_eq!(path.last().unwrap().at, game.now() + m.lower_bound);
+    }
+}
+
+#[test]
+fn timed_route_splits_the_fall_inside_a_frame_to_reach_the_pocket() {
+    // Official core: seven beats at full boost, then one more after
+    // recharging at the frame boundary, leaves raw Y at 31.999999.
+    // Recharging also at beat 3 or 4 gives 32.000001 and opens the exit.
+    // The deeper pocket needs extra cuts on both sides of the frame end.
+    for (frame, subframe, gravity, drop, finish) in [
+        // One frame earlier, even eight full boosts miss by 47.5 millionths.
+        (24856, 3, 1.0499333333336531, 15, 2),
+        (24857, 3, 1.0499916666669864, 15, 1),
+        (29523, 8, 1.3221750000000307, 17, 7),
+    ] {
+        let mut snapshot = pocket_start(Piece::O);
+        let board = &mut snapshot.game.observable.board;
+        let wall = (1 << 23) - 1;
+        board[3] = wall;
+        board[6] = wall ^ (3 << (21 - drop));
+        board[7] = wall;
+        snapshot.now = Time::from_frame_subframe(frame, subframe);
+        snapshot.gravity = gravity;
+        check_pocket(
+            RealtimeGame::restore(snapshot).unwrap(),
+            Piece::O.spawn().offset(1, -drop),
+            Spin::None,
+            Time::from_frame_subframe(frame + 1, finish),
+        );
+    }
+}
+
+#[test]
+fn timed_route_keeps_phase_through_a_sideways_slam() {
+    // Two shafts, with a three-row May20G slam between them. In the
+    // official replay, arriving at the first exit at 30.244994 instead
+    // of 30.244995 misses the second exit at the eight-beat deadline.
+    let mut snapshot = pocket_start(Piece::O);
+    let board = &mut snapshot.game.observable.board;
+    let wall_from = |y| (1u64 << 23) - (1u64 << y);
+    board[3] = wall_from(0);
+    board[6] = wall_from(10) | (1 << 4);
+    board[8] = wall_from(7);
+    board[9] = wall_from(5) | (1 << 2);
+    snapshot.now = Time::from_frame_subframe(24857, 3);
+    snapshot.gravity = 1.0499916666669864;
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        Piece::O.spawn().offset(4, -18),
+        Spin::None,
+        Time::from_frame_subframe(24858, 1),
+    );
+}
+
+#[test]
+fn timed_route_does_not_refill_phase_when_slamming() {
+    // Seed 60, eight hard drops from empty. Even allowing free slams,
+    // the two gaps require 4 + 2 rows of natural fall. Three beats at
+    // 0.02G cover at most 0.96 + 3 * 1.652 = 5.916 rows.
+    let mut snapshot = pocket_start(Piece::O);
+    snapshot.game.observable.board = [1, 1, 3, 3, 1542, 1024, 2016, 1017, 399, 1];
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        Piece::O.spawn().offset(2, -20),
+        Spin::None,
+        Time::from_frame_subframe(0, 4),
+    );
+}
+
+#[test]
+fn timed_route_preserves_a_mini_after_climbing_out_of_the_well() {
+    // S terrain from lock-frontier. The official core locks this Mini
+    // above spawn after six beats, including the descent and climb back.
+    let mut snapshot = pocket_start(Piece::S);
+    snapshot.grounded = true;
+    snapshot.game.observable.board = [
+        0,
+        0,
+        0,
+        4362076160,
+        20711473152,
+        171801331072,
+        283536068608,
+        21777127680,
+        69793218560,
+        1140850752,
+    ];
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        Piece::S.spawn().offset(1, 3),
+        Spin::Mini,
+        Time::from_frame_subframe(0, 6),
+    );
+}
+
+#[test]
+fn rotation_steps_limit_phase_after_the_first_shaft() {
+    // The next eight rows need more than .97998 progress on entry.
+    // Boost comes in .05 increments: starting .001 higher opens the
+    // six-beat route. Both finish times were replayed in the official core.
+    for (raw_y, finish) in [(17.019, 6), (17.020, 5)] {
+        let mut snapshot = pocket_start(Piece::O);
+        snapshot.now = Time::from_frame_subframe(24857, 9);
+        snapshot.gravity = 1.0499916666666667;
+        snapshot.falling_y = Some(raw_y);
+        let board = &mut snapshot.game.observable.board;
+        board[2] = (1 << 9) | (1 << 12) | (1 << 19);
+        board[3] = (1 << 0) | (1 << 7);
+        board[5] = 1 << 8;
+        board[7] = 1 << 6;
+        board[8] = 1 << 20;
+        board[9] = (1 << 4) | (1 << 12);
+        check_pocket(
+            RealtimeGame::restore(snapshot).unwrap(),
+            Piece::O.spawn().offset(4, -21),
+            Spin::None,
+            Time::from_frame_subframe(24858, finish),
+        );
+    }
+}
+
+#[test]
+fn slower_approach_avoids_forced_lock_after_the_climb() {
+    // With less initial progress a one-beat approach needs so many turns
+    // that the climb pushes the last one-row fall over the lock threshold.
+    for (raw_y, finish) in [(17.302, 8), (17.6, 7)] {
+        let mut snapshot = pocket_start(Piece::J);
+        snapshot.now = Time::from_frame_subframe(0, 5);
+        snapshot.falling_y = Some(raw_y);
+        snapshot.game.observable.board = [
+            1 << 28,
+            1 << 24,
+            1 << 30,
+            0,
+            1 << 29,
+            1 << 30,
+            1 << 23,
+            (1 << 22) | (1 << 31),
+            1 << 28,
+            1 << 30,
+        ];
+        check_pocket(
+            RealtimeGame::restore(snapshot).unwrap(),
+            PieceState {
+                piece: Piece::J,
+                x: 7,
+                y: 28,
+                rot: 2,
+            },
+            Spin::Mini,
+            Time::from_frame_subframe(0, finish),
+        );
+    }
+}
+
+#[test]
+fn climbing_z_cannot_use_infinite_soft_drop_after_exhausting_resets() {
+    let mut snapshot = pocket_start(Piece::Z);
+    snapshot.now = Time::from_frame_subframe(14400, 3);
+    snapshot.gravity = 0.44;
+    snapshot.falling_y = Some(17.293);
+    snapshot.game.observable.board = [
+        1 << 27,
+        1 << 25,
+        (1 << 24) | (1 << 29),
+        (1 << 26) | (1 << 27),
+        0,
+        0,
+        1 << 28,
+        (1 << 21) | (1 << 26),
+        0,
+        0,
+    ];
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        PieceState {
+            piece: Piece::Z,
+            x: 1,
+            y: 25,
+            rot: 2,
+        },
+        Spin::Mini,
+        Time::from_frame_subframe(14400, 6),
+    );
+}
+
+#[test]
+fn odd_charge_threads_three_consecutive_landings() {
+    // A split turn permits 47, 48, 49 turns on the three falls. Starting
+    // with 46 falls short; starting with 48 locks before the final turn.
+    let mut snapshot = pocket_start(Piece::L);
+    snapshot.now = Time::from_frame_subframe(7201, 6);
+    snapshot.gravity = 0.020058333333333334;
+    snapshot.falling_y = Some(17.39);
+    snapshot.grounded = true;
+    let board = &mut snapshot.game.observable.board;
+    board[0] = 1 << 23;
+    board[2] = 1 << 22;
+    board[4] = 1 << 20;
+    board[5] = (1 << 19) | (1 << 24) | (1 << 26);
+    board[6] = (1 << 21) | (1 << 24) | (1 << 26);
+    board[7] = (1 << 19) | (1 << 23);
+    board[8] = (1 << 20) | (1 << 23) | (1 << 26);
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        PieceState {
+            piece: Piece::L,
+            x: 8,
+            y: 19,
+            rot: 3,
+        },
+        Spin::None,
+        Time::from_frame_subframe(7201, 9),
+    );
+}
+
+#[test]
+fn forced_first_kick_loses_phase_until_the_rotation_threshold() {
+    // Both shifts, gravity and every in-place turn are blocked. The first
+    // successful turn must kick. Starting with 31 turns keeps .96 instead
+    // of resetting to .1, just enough to pass the two-row gap in one beat.
+    for (total, finish) in [(30, 1), (31, 0)] {
+        let mut snapshot = pocket_start(Piece::T);
+        snapshot.grounded = true;
+        snapshot.total_rotations = total;
+        let board = &mut snapshot.game.observable.board;
+        board[2] = (1 << 2) | (1 << 4) | (1 << 21);
+        board[4] = 1 << 20;
+        board[5] = 1 << 22;
+        board[7] = 1 << 3;
+        board[8] = (1 << 1) | (1 << 5);
+        snapshot.now = Time::from_frame_subframe(24857, 9);
+        snapshot.gravity = 1.0499916666666667;
+        check_pocket(
+            RealtimeGame::restore(snapshot).unwrap(),
+            PieceState {
+                piece: Piece::T,
+                x: 6,
+                y: 1,
+                rot: 2,
+            },
+            Spin::None,
+            Time::from_frame_subframe(24858, finish),
+        );
+    }
+}
+
+#[test]
+fn timed_route_can_charge_via_a_different_entry_to_the_same_shaft() {
+    let mut snapshot = pocket_start(Piece::I);
+    snapshot.grounded = true;
+    let board = &mut snapshot.game.observable.board;
+    board[0] = (1 << 14) | (1 << 19) | (1 << 21);
+    board[2] = 1 << 21;
+    board[3] = 1 << 19;
+    board[4] = 1 << 20;
+    board[5] = 1 << 20;
+    board[7] = 1 << 21;
+    board[9] = 1 << 20;
+    snapshot.now = Time::from_frame_subframe(14400, 3);
+    snapshot.gravity = 0.44;
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        PieceState {
+            piece: Piece::I,
+            x: -2,
+            y: 15,
+            rot: 1,
+        },
+        Spin::None,
+        Time::from_frame_subframe(14400, 4),
+    );
+}
+
+#[test]
+fn timed_route_keeps_a_two_beat_entry_that_finishes_with_a_mini() {
+    let mut snapshot = pocket_start(Piece::J);
+    snapshot.grounded = true;
+    let board = &mut snapshot.game.observable.board;
+    board[3] = 1 << 20;
+    board[4] = 1 << 18;
+    board[5] = (1 << 14) | (1 << 17) | (1 << 20) | (1 << 22);
+    board[6] = 1 << 16;
+    board[7] = (1 << 14) | (1 << 16);
+    board[8] = 1 << 15;
+    snapshot.now = Time::from_frame_subframe(24857, 9);
+    snapshot.gravity = 1.0499916666666667;
+    check_pocket(
+        RealtimeGame::restore(snapshot).unwrap(),
+        PieceState {
+            piece: Piece::J,
+            x: 4,
+            y: 14,
+            rot: 2,
+        },
+        Spin::Mini,
+        Time::from_frame_subframe(24858, 1),
+    );
+}
+
+fn check_pocket(mut game: RealtimeGame, target: PieceState, spin: Spin, deadline: Time) {
+    let mut cells = target.cells();
+    cells.sort_unstable();
     let candidate = game
         .timed_moves()
         .into_iter()
-        .find(|m| !m.action.uses_hold() && m.action.placement().state.cells() == target.cells())
+        .find(|m| {
+            let p = m.action.placement();
+            let mut actual = p.state.cells();
+            actual.sort_unstable();
+            !m.action.uses_hold() && p.spin == spin && actual == cells
+        })
         .unwrap();
-    assert_eq!(candidate.lower_bound, a_engine::Duration::from_subframes(3));
+    assert_eq!(candidate.lower_bound, deadline - game.now());
     let path = game.timed_input_path(candidate.action).unwrap();
     let locks: Vec<_> = path
         .into_iter()
         .flat_map(|e| game.input(e).unwrap())
         .collect();
-    assert!(matches!(locks.as_slice(),
-        [RuntimeEvent::Locked { at, placement, used_hold: false, .. }]
-        if *at == Time::from_frame_subframe(14401, 1)
-            && placement.state.cells() == target.cells() && placement.spin == Spin::None
-    ));
+    let [
+        RuntimeEvent::Locked {
+            at,
+            placement,
+            used_hold: false,
+            ..
+        },
+    ] = locks.as_slice()
+    else {
+        panic!("expected exactly one direct lock, got {locks:?}");
+    };
+    let mut actual = placement.state.cells();
+    actual.sort_unstable();
+    assert_eq!((*at, actual, placement.spin), (deadline, cells, spin));
 }
 
 fn assert_charge(actual: KeyChargeSnapshotV2, expected: &ExpectedCharge, context: &str) {

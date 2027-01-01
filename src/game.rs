@@ -842,20 +842,23 @@ impl Game {
     /// SDF ∞ lower bounds at the last lock time under the league schedule.
     /// Use `RealtimeGame::timed_moves` for a live or restored active piece.
     pub fn timed_moves(&self, may_20g: bool) -> Vec<TimedMove> {
-        self.timed_moves_at(may_20g, crate::movegen::timed::Clock::league(self.time))
+        self.timed_moves_at(
+            may_20g,
+            crate::movegen::timed::Start::fresh(crate::movegen::timed::Clock::league(self.time)),
+        )
     }
 
     pub(crate) fn timed_moves_at(
         &self,
         may_20g: bool,
-        clock: crate::movegen::timed::Clock,
+        start: crate::movegen::timed::Start,
     ) -> Vec<TimedMove> {
         let mut moves = Vec::new();
         for hold in [false, true] {
             let Some(spawn) = self.branch_start(hold) else {
                 continue;
             };
-            let menu = crate::movegen::timed_landings_at(&self.board, spawn, hold, may_20g, clock);
+            let menu = crate::movegen::timed_landings_at(&self.board, spawn, hold, may_20g, start);
             if menu.landings.is_empty() {
                 continue;
             }

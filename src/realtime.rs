@@ -24,6 +24,17 @@ fn default_gravity() -> f64 {
     crate::rules::INITIAL_GRAVITY
 }
 
+pub(crate) fn height_origin(piece: crate::Piece) -> f64 {
+    if piece == crate::Piece::I { 37.0 } else { 38.0 }
+}
+
+// The client rounds absolute height after each step, including whole
+// rows, then nudges exact integers across the ceil boundary.
+pub(crate) fn fall_step_y(raw_y: f64, step: f64) -> f64 {
+    let y = ((raw_y + step) * 1_000_000.0 + 0.5).floor() / 1_000_000.0;
+    if y.fract() == 0.0 { y + 0.000001 } else { y }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKey {
@@ -711,25 +722,15 @@ impl RealtimeGame {
         false
     }
 
-    fn height_origin(&self) -> f64 {
-        if self.game.active().piece == crate::Piece::I {
-            37.0
-        } else {
-            38.0
-        }
-    }
-
     fn internal_fall(&mut self, distance: f64) -> bool {
-        let mut y = ((self.falling_y + distance) * 1_000_000.0 + 0.5).floor() / 1_000_000.0;
-        if y.fract() == 0.0 {
-            y += 0.000001;
-        }
+        let y = fall_step_y(self.falling_y, distance);
+        let origin = height_origin(self.game.active().piece);
         let mut probe = self.falling_y + 1.0;
         if probe.fract() == 0.0 {
             probe -= 0.000002;
         }
         let project = |y: f64| crate::PieceState {
-            y: (self.height_origin() - y.ceil()) as i8,
+            y: (origin - y.ceil()) as i8,
             ..self.game.active()
         };
         let active = project(y);
@@ -738,7 +739,7 @@ impl RealtimeGame {
         {
             return false;
         }
-        let historic_y = self.height_origin() - f64::from(self.lowest_y);
+        let historic_y = origin - f64::from(self.lowest_y);
         if y > historic_y {
             self.lowest_y = active.y;
             self.lock_resets = 0;
@@ -849,7 +850,8 @@ impl RealtimeGame {
 
     fn reset_piece_timing(&mut self) {
         self.apply_dcd();
-        self.falling_y = self.height_origin() - f64::from(self.game.active().y) - 0.04;
+        self.falling_y =
+            height_origin(self.game.active().piece) - f64::from(self.game.active().y) - 0.04;
         self.total_rotations = 0;
         self.grounded = self.is_grounded();
         self.locking = 0.0;
@@ -957,11 +959,7 @@ impl RealtimeGame {
                 || !(0.0..=LOCK_DELAY_FRAMES).contains(&locking)
                 || snapshot.lock_resets > 31
                 || snapshot.rotation_resets > 63
-                || (if snapshot.game.observable.active.piece == crate::Piece::I {
-                    37.0
-                } else {
-                    38.0
-                }) - falling_y.ceil()
+                || height_origin(snapshot.game.observable.active.piece) - falling_y.ceil()
                     != f64::from(snapshot.game.observable.active.y)
                 || snapshot.safe_lock_steps > 7)
         {
@@ -1052,10 +1050,22 @@ impl RealtimeGame {
         }
     }
 
-    /// SDF ∞ first-lock bounds at this exact clock and base gravity.
+    fn fall_state(&self) -> crate::movegen::timed::FallState {
+        crate::movegen::timed::FallState {
+            raw_y: self.falling_y,
+            low: self.lowest_y,
+            total: self.total_rotations,
+            turns: self.rotation_resets,
+            resets: self.lock_resets,
+        }
+    }
+
+    /// SDF ∞ first-lock bounds at the current clock, gravity and subrow height.
     pub fn timed_moves(&self) -> Vec<crate::TimedMove> {
-        self.game
-            .timed_moves_at(self.handling.may_20g, self.clock())
+        self.game.timed_moves_at(
+            self.handling.may_20g,
+            crate::movegen::timed::Start::live(self.clock(), self.fall_state()),
+        )
     }
 
     /// Return absolute input events only if replay from this exact state
@@ -1068,7 +1078,7 @@ impl RealtimeGame {
 
     /// Lazily recover one [`Self::timed_input_path`] result per move, in order.
     /// Invalid or unreachable targets yield `None` without ending the iterator.
-    /// The current piece and Hold each get at most one search per iterator.
+    /// Each branch shares its search and any alternative routes explored.
     /// Each path starts from this same state, not the previous path's end.
     pub fn timed_input_paths(
         &self,
@@ -1092,13 +1102,7 @@ impl RealtimeGame {
         let mut plan = crate::movegen::timed::planner(
             &self.game,
             self.clock(),
-            crate::movegen::timed::FallState {
-                phase: self.falling_y.fract(),
-                low: self.lowest_y,
-                total: self.total_rotations,
-                turns: self.rotation_resets,
-                resets: self.lock_resets,
-            },
+            self.fall_state(),
             self.handling.may_20g,
         );
         moves.into_iter().map(move |mv| {

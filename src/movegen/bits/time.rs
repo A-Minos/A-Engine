@@ -49,6 +49,7 @@ struct Reverse<'a> {
     free: &'a Planes,
     starts: Mask,
     instant: bool,
+    two_rows: bool,
 }
 impl Reverse<'_> {
     fn hits(&self, want: &mut Mask) -> bool {
@@ -116,7 +117,10 @@ impl Reverse<'_> {
             for v in self.free {
                 let at = want[x] & v[x];
                 let one = (at << 1) & v[x];
-                prev[x] |= one | ((one << 1) & v[x]);
+                prev[x] |= one;
+                if self.two_rows {
+                    prev[x] |= (one << 1) & v[x];
+                }
                 let mut rest = at & !(v[x] << 1);
                 while rest != 0 {
                     prev[x] |= column(rest & rest.wrapping_neg(), v[x]);
@@ -139,7 +143,7 @@ pub(super) fn time_extras(
 ) {
     let Timing {
         instant,
-        clock,
+        start,
         late,
     } = timing;
     let starts = std::array::from_fn(|x| direct[0][x] | direct[1][x] | direct[2][x] | direct[3][x]);
@@ -148,6 +152,7 @@ pub(super) fn time_extras(
         free,
         starts,
         instant,
+        two_rows: start.phase + start.clock.fall_bound() > 2 * timed::ROW,
     };
     for (r, v) in free.iter().enumerate() {
         for x in 0..W {
@@ -203,7 +208,7 @@ pub(super) fn time_extras(
                         };
                         // In open air a shift can already slam into every
                         // spawn column, including the Hold replacement.
-                        timed::slow_bounds(&b, piece.spawn(), false, instant, clock, late);
+                        timed::slow_bounds(&b, piece.spawn(), false, instant, start, late);
                         return;
                     };
                     if t != 0 {

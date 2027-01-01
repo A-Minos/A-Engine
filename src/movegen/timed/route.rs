@@ -1,4 +1,5 @@
 use super::*;
+use crate::realtime::{fall_step_y, height_origin};
 use InputKey::*;
 
 // The oracle accepts physical taps and separate edges for a held soft drop.
@@ -30,15 +31,78 @@ impl Serialize for Command {
 
 type Keys = Vec<(u16, Command)>;
 
+mod alternatives;
+use alternatives::Alternatives;
+
+fn rotation_key(from: u8, to: u8) -> InputKey {
+    match (to + 4 - from) % 4 {
+        1 => RotateCw,
+        2 => Rotate180,
+        _ => RotateCcw,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    pose: PieceState,
+    beat: u16,
+    min_phase: f64,
+}
+
+impl Step {
+    fn required_y(self, mut clock: Clock, beat: u16) -> f64 {
+        let mut raw_y =
+            height_origin(self.pose.piece) - f64::from(self.pose.y) - 1.0 + self.min_phase;
+        for _ in beat..self.beat {
+            raw_y -= max_fall(clock.gravity);
+            clock.advance(1);
+        }
+        raw_y
+    }
+
+    // Walk the chosen chain backwards. Even with full boost, the next
+    // opening may need some subrow progress from the preceding flight.
+    fn required_before(self, input: &Input, from: PieceState, beat: u16) -> f64 {
+        if beat == self.beat {
+            if from.rot != self.pose.rot
+                && (from.x, from.y) != (self.pose.x, self.pose.y)
+                && self.min_phase <= 0.1 + ROUNDING
+            {
+                return 0.0; // A kick can reset the fraction to .1.
+            }
+            return (self.min_phase - ROUNDING).max(0.0);
+        }
+        let mut clock = input.clock;
+        clock.advance(beat);
+        let floor = height_origin(from.piece) - f64::from(from.y) - 1.0;
+        let mut needed = self.required_y(clock, beat) - floor;
+        if input.board.collides_active(&self.pose.offset(0, -1)) {
+            // Infinity can also reach support without spending phase.
+            needed = needed.min(self.min_phase - ROUNDING);
+        }
+        needed.max(0.0)
+    }
+}
+
 impl MenuSearch {
     // The first geometric predecessor may require a rotation in a narrow
-    // shaft. Try other final edges from this same layer before giving up.
-    pub(super) fn route(&self, input: &Input, goal: &Landing) -> Option<Keys> {
+    // shaft. Try other final edges before opening up the whole prefix.
+    pub(super) fn route(
+        &self,
+        input: &Input,
+        goal: &Landing,
+        alternatives: &mut Option<Box<Alternatives>>,
+    ) -> Option<Keys> {
         let board = &input.board;
         let trace = |mut i: usize, last: Option<PieceState>| {
             let mut steps = Vec::new();
+            let mut remaining = goal.beat;
             if let Some(pose) = last {
-                steps.push((pose, goal.beat));
+                steps.push(Step {
+                    pose,
+                    beat: goal.beat,
+                    min_phase: 0.0,
+                });
             }
             loop {
                 let node = self.nodes[i];
@@ -61,7 +125,25 @@ impl MenuSearch {
                             .position(|n| n.beat == 0 && n.pose == top)?;
                     }
                 }
-                steps.push((node.pose, node.beat));
+                // Work back one beat per drop. A deferred contact needs
+                // its extra time on the approach, before the climb builds
+                // too much charge. The spawn layer always stays at zero.
+                let beat = if node.beat == 0 { 0 } else { remaining };
+                if self.nodes[i].beat < node.beat {
+                    remaining -= 1;
+                    // Straight flights choose their own intermediate cuts.
+                    if steps.last().is_some_and(|s| s.beat > beat) {
+                        continue;
+                    }
+                }
+                let min_phase = steps
+                    .last()
+                    .map_or(0.0, |s| s.required_before(input, node.pose, beat));
+                steps.push(Step {
+                    pose: node.pose,
+                    beat,
+                    min_phase,
+                });
             }
         };
         if let Some(keys) = trace(goal.node, None) {
@@ -91,190 +173,376 @@ impl MenuSearch {
                 }
             }
         }
-        None
+        alternatives
+            .get_or_insert_with(|| Box::new(Alternatives::new(self, input)))
+            .route(input, goal)
     }
 }
 
 struct Cycle {
     at: usize,
     pair: [InputKey; 2],
-    phase: f64,
+    split: Option<[InputKey; 2]>,
+    raw_y: f64,
     total: u64,
 }
 
-fn compile(
-    input: &Input,
-    goal: &Landing,
-    root: Node,
-    steps: &[(PieceState, u16)],
-    mut prime: bool,
-) -> Option<Keys> {
-    let board = &input.board;
-    let mut pose = root.pose;
-    let mut keys = Vec::with_capacity(steps.len() + 4);
-    let mut fall = input.fall;
-    if input.hold {
-        fall = FallState::fresh(pose.y, 0.96);
-        if matches!(root.parent, Parent::HoldSlam) {
-            keys.extend([(0, SoftDown), (0, Tap(Hold)), (0, SoftUp)]);
-        } else {
-            keys.push((0, Tap(Hold)));
+fn charge_pair(board: &Board, pose: PieceState) -> Option<[InputKey; 2]> {
+    [
+        (2, [Rotate180, Rotate180]),
+        (1, [RotateCw, RotateCcw]),
+        (3, [RotateCcw, RotateCw]),
+    ]
+    .into_iter()
+    .find_map(|(d, pair)| {
+        (!board.collides_active(&PieceState {
+            rot: (pose.rot + d) % 4,
+            ..pose
+        }))
+        .then_some(pair)
+    })
+}
+
+impl FallState {
+    fn turn(&mut self, pose: PieceState, next: PieceState) {
+        if self.total <= 30 && (pose.x, pose.y) != (next.x, next.y) {
+            self.raw_y = self.raw_y.floor() + 0.1;
         }
+        self.raw_y += f64::from(pose.y - next.y);
+        self.rotate(1);
     }
-    let mut t = 0;
-    let mut clock = input.clock;
-    let mut cycles = Vec::new();
-    let mut iter = steps.iter().rev().copied().peekable();
-    while let Some((mut next, mut end)) = iter.next() {
-        // Intermediate heights in a straight descent are free to change.
-        // Rebuild charge at frame boundaries, not after each crossed row.
-        if end > t {
-            while let Some(&(after, beat)) = iter.peek() {
-                if beat == end {
-                    break;
+
+    // Charge is sampled once per segment. Crossing a new low affects the
+    // next segment, even when this segment still has whole steps to go.
+    fn descend(&mut self, piece: Piece, distance: f64) -> i8 {
+        let mut left = distance;
+        while left > 0.0 {
+            let step = left.min(1.0);
+            self.raw_y = fall_step_y(self.raw_y, step);
+            left -= step;
+        }
+        let y = (height_origin(piece) - self.raw_y.ceil()) as i8;
+        if distance > 0.0 && y < self.low {
+            self.low = y;
+            self.turns = 0;
+            self.resets = 0;
+        }
+        y
+    }
+}
+
+// On one fixed predecessor chain each positive-time cut belongs to a
+// unique flight. At its exit take the key before any same-beat inputs.
+// A later kick observes total rotations, a later landing observes resets.
+#[derive(Hash, Eq, PartialEq)]
+struct Cut {
+    beat: u16,
+    raw_y: u64,
+    low: i8,
+    turns: u8,
+    resets: u8,
+    total: u8,
+}
+
+struct Route<'a> {
+    board: &'a Board,
+    deadline: u16,
+    keys: Keys,
+    failed: std::collections::HashSet<Cut>,
+}
+
+struct Descent<'a> {
+    exit: Step,
+    landing: bool,
+    tail: &'a [Step],
+    prime: bool,
+}
+
+impl Route<'_> {
+    fn descend(
+        &mut self,
+        flight: &Descent<'_>,
+        t: u16,
+        clock: Clock,
+        fall: FallState,
+        cycles: &[Cycle],
+    ) -> bool {
+        let target = flight.exit.pose;
+        let end = flight.exit.beat;
+        let goal_y = height_origin(target.piece) - f64::from(target.y);
+        let required = flight.exit.required_y(clock, t);
+        if fall.raw_y <= required
+            && cycles
+                .iter()
+                .all(|c| fall.raw_y.floor() + c.raw_y.fract() <= required)
+        {
+            return false;
+        }
+        let sub = (clock.now.ticks() % 50 / 5) as u16;
+        let limit = (end - t).min(10 - sub);
+        let insert = self.keys.len();
+        let needs_cut = sub != 0 && t != 0 && self.keys.last().is_none_or(|k| k.0 != t);
+        let max_reps = if cycles.is_empty() { 0 } else { 64 };
+        let odd_limit = if cycles.iter().any(|c| c.split.is_some()) {
+            max_reps
+        } else {
+            0
+        };
+        // First try the whole segment up to the next frame boundary.
+        for dt in (1..=limit).rev() {
+            let frames = f64::from(sub + dt) / 10.0 - f64::from(sub) / 10.0;
+            let later = end - t - dt;
+            let mut after = clock;
+            after.advance(dt);
+            let earliest = required + f64::from(dt) * max_fall(clock.gravity);
+            let counts = (0..=max_reps).step_by(2).chain((1..odd_limit).step_by(2));
+            for n in counts {
+                let reps = if t + dt == self.deadline {
+                    n
+                } else {
+                    max_reps - n
+                };
+                let mut charged = fall;
+                charged.rotate(reps);
+                let distance = clock.gravity * frames
+                    + 0.5 * frames * f64::from(charged.turns.saturating_sub(30));
+                // In the air the last step may be fractional. On support
+                // that same attempt would force a lock before the next tap.
+                let rows = goal_y - fall.raw_y.ceil();
+                if distance > rows + 1.0 || (flight.landing && distance > rows) {
+                    continue;
                 }
-                next = after;
-                end = beat;
-                iter.next();
+                let mut previous = None;
+                let sites = if reps == 0 { &[] } else { cycles };
+                let odd = reps % 2 == 1;
+                for cycle in sites
+                    .iter()
+                    .rev()
+                    .filter(|c| !odd || c.split.is_some())
+                    .map(Some)
+                    .chain((reps == 0).then_some(None))
+                {
+                    let mut next = charged;
+                    if let Some(c) = cycle
+                        && c.total + u64::from(reps) > 30
+                    {
+                        // Charging before a kick can preserve the earlier phase.
+                        next.raw_y = c.raw_y + (fall.raw_y.floor() - c.raw_y.floor());
+                    }
+                    if previous == Some(next.raw_y) {
+                        continue;
+                    }
+                    previous = Some(next.raw_y);
+                    let y = next.descend(target.piece, distance);
+                    if (later == 0 && y != target.y)
+                        || (later != 0 && (y <= target.y || next.raw_y <= earliest))
+                    {
+                        continue;
+                    }
+                    if !self.resume(flight, t + dt, after, next, y) {
+                        continue;
+                    }
+                    // Insert on unwind so failed cuts never alter the tape.
+                    if let Some(c) = cycle {
+                        let split = if odd { c.split } else { None };
+                        let replace = usize::from(odd);
+                        self.keys.splice(
+                            c.at..c.at + replace,
+                            c.pair
+                                .into_iter()
+                                .cycle()
+                                .take(usize::from(reps) - replace)
+                                .chain(split.into_iter().flatten())
+                                .map(|key| (t, Tap(key))),
+                        );
+                    } else if needs_cut {
+                        // A zero-duration tap creates an integration boundary
+                        // without holding soft drop during the fall.
+                        self.keys
+                            .splice(insert..insert, [(t, SoftDown), (t, SoftUp)]);
+                    }
+                    return true;
+                }
             }
         }
-        loop {
-            if goal.beat > t
-                && let Some((_, pair)) = [
-                    (2, [Rotate180, Rotate180]),
-                    (1, [RotateCw, RotateCcw]),
-                    (3, [RotateCcw, RotateCw]),
-                ]
-                .into_iter()
-                .find(|(d, _)| {
-                    !board.collides_active(&PieceState {
-                        rot: (pose.rot + d) % 4,
-                        ..pose
-                    })
-                })
+        false
+    }
+
+    // A cut works only when its entire suffix works. This includes the
+    // shifts, slams and kicks between this flight and the next one.
+    fn resume(
+        &mut self,
+        flight: &Descent<'_>,
+        t: u16,
+        clock: Clock,
+        fall: FallState,
+        y: i8,
+    ) -> bool {
+        let state = Cut {
+            beat: t,
+            raw_y: fall.raw_y.to_bits(),
+            low: fall.low,
+            turns: fall.turns,
+            resets: fall.resets,
+            total: fall.total.min(31) as u8,
+        };
+        if self.failed.contains(&state) {
+            return false;
+        }
+        let mark = self.keys.len();
+        let ok = if t == flight.exit.beat {
+            self.follow(flight.tail, flight.exit.pose, t, clock, fall, flight.prime)
+        } else {
+            let local = charge_pair(
+                self.board,
+                PieceState {
+                    y,
+                    ..flight.exit.pose
+                },
+            )
+            .map(|pair| Cycle {
+                at: mark,
+                pair,
+                split: None,
+                raw_y: fall.raw_y,
+                total: fall.total,
+            });
+            self.descend(flight, t, clock, fall, local.as_slice())
+        };
+        if !ok {
+            self.keys.truncate(mark);
+            self.failed.insert(state);
+        }
+        ok
+    }
+
+    fn follow(
+        &mut self,
+        mut steps: &[Step],
+        mut pose: PieceState,
+        t: u16,
+        clock: Clock,
+        mut fall: FallState,
+        mut prime: bool,
+    ) -> bool {
+        let mut cycles = Vec::new();
+        while let Some((&exit, tail)) = steps.split_last() {
+            steps = tail;
+            let Step {
+                pose: next,
+                beat: end,
+                ..
+            } = exit;
+            if self.deadline > t
+                && let Some(pair) = charge_pair(self.board, pose)
             {
-                // After 30 rotations kicks stop resetting the fractional height.
-                // This counter survives a new low, unlike the speed boost.
                 if prime {
-                    keys.extend(pair.into_iter().cycle().take(32).map(|key| (t, Tap(key))));
+                    self.keys
+                        .extend(pair.into_iter().cycle().take(32).map(|key| (t, Tap(key))));
                     fall.rotate(32);
                     prime = false;
                 }
+                // Going via a third orientation adds one turn without a
+                // kick. A pair alone can overshoot the next lock threshold.
+                let split = if pose.rot != next.rot && (pose.x, pose.y) == (next.x, next.y) {
+                    rotation_targets(pose.rot)
+                        .into_iter()
+                        .find(|&rot| {
+                            rot != next.rot
+                                && !self.board.collides_active(&PieceState { rot, ..pose })
+                        })
+                        .map(|rot| [rotation_key(pose.rot, rot), rotation_key(rot, next.rot)])
+                } else {
+                    None
+                };
                 cycles.push(Cycle {
-                    at: keys.len(),
+                    at: self.keys.len(),
                     pair,
-                    phase: fall.phase,
+                    split,
+                    raw_y: fall.raw_y,
                     total: fall.total,
                 });
             }
             if pose.rot != next.rot {
-                let key = match (next.rot + 4 - pose.rot) % 4 {
-                    1 => RotateCw,
-                    2 => Rotate180,
-                    _ => RotateCcw,
-                };
-                keys.push((t, Tap(key)));
-                if fall.total <= 30 && (pose.x, pose.y) != (next.x, next.y) {
-                    fall.phase = 0.1;
-                }
-                fall.rotate(1);
-                pose = next;
-                break;
-            }
-            let old_y = pose.y;
-            let waiting = end > t;
-            let landing = waiting && board.collides_active(&next.offset(0, -1));
-            if pose.x != next.x {
+                self.keys.push((t, Tap(rotation_key(pose.rot, next.rot))));
+                fall.turn(pose, next);
+            } else if pose.x != next.x {
                 fall.resets = (fall.resets + 1).min(31);
                 let key = if pose.x < next.x { MoveRight } else { MoveLeft };
                 if pose.y != next.y {
-                    keys.extend([(t, SoftDown), (t, Tap(key)), (t, SoftUp)]);
+                    self.keys
+                        .extend([(t, SoftDown), (t, Tap(key)), (t, SoftUp)]);
+                    if next.y < fall.low {
+                        cycles.clear();
+                    }
+                    fall.descend(pose.piece, f64::from(pose.y - next.y));
                 } else {
-                    keys.push((t, Tap(key)));
+                    self.keys.push((t, Tap(key)));
                 }
-                pose = next;
-            } else if landing
-                && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
-            {
-                keys.extend([(t, SoftDown), (end, SoftUp)]);
-                clock.advance(end - t);
-                t = end;
-                pose = next;
             } else {
-                let subframe = ((clock.now.ticks() % 50) / 5) as u16;
-                let dt = (end - t).min(10 - subframe);
-                let frames = f64::from(subframe + dt) / 10.0 - f64::from(subframe) / 10.0;
-                let remaining = pose.y - next.y;
-                let last = t + dt == goal.beat;
-                // Preserve vertical progress on intermediate cuts; on the last
-                // cut take the fewest turns that still cross the target row.
-                let (reps, cycle, rows, phase) = (0..=64u8).step_by(2).find_map(|n| {
-                    let reps = if last { n } else { 64 - n };
-                    let charge = (fall.turns + reps).min(63);
-                    let distance = clock.gravity * frames
-                        + 0.5 * frames * f64::from(charge.saturating_sub(30));
-                    // With no resets left, infinity would lock on contact.
-                    // Natural gravity must cross the row without attempting
-                    // another step into support, even a fractional one.
-                    if landing && distance > f64::from(remaining) {
-                        return None;
+                let landing = self.board.collides_active(&next.offset(0, -1));
+                let flight = Descent {
+                    exit,
+                    landing,
+                    tail: steps,
+                    prime,
+                };
+                if landing && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
+                {
+                    let mark = self.keys.len();
+                    self.keys.extend([(t, SoftDown), (end, SoftUp)]);
+                    let mut slam = fall;
+                    slam.descend(pose.piece, f64::from(pose.y - next.y));
+                    let mut finish = clock;
+                    finish.advance(end - t);
+                    if self.resume(&flight, end, finish, slam, next.y) {
+                        return true;
                     }
-                    let try_phase = |cycle: Option<&Cycle>| {
-                        let start = match cycle {
-                            Some(c) if c.total + u64::from(reps) > 30 => c.phase,
-                            _ => fall.phase,
-                        };
-                        let pos = ((start + distance) * 1e6).round() / 1e6;
-                        let rows = pos.floor() as i8;
-                        (rows > 0
-                            && if t + dt == end {
-                                rows == remaining
-                            } else {
-                                rows < remaining
-                            })
-                        .then_some((rows, pos.fract().max(0.000001)))
-                    };
-                    if reps == 0 {
-                        return try_phase(None).map(|(r, p)| (0, None, r, p));
-                    }
-                    cycles
-                        .iter()
-                        .rev()
-                        .find_map(|c| try_phase(Some(c)).map(|(r, p)| (reps, Some(c), r, p)))
-                })?;
-                if let Some(c) = cycle {
-                    // A narrow shaft may require pumping before the last
-                    // horizontal move. Both rotations must work without kicks.
-                    keys.splice(
-                        c.at..c.at,
-                        c.pair
-                            .into_iter()
-                            .cycle()
-                            .take(reps.into())
-                            .map(|key| (t, Tap(key))),
-                    );
+                    self.keys.truncate(mark);
                 }
-                fall.rotate(reps);
-                fall.phase = phase;
-                pose.y -= rows;
-                clock.advance(dt);
-                t += dt;
+                return self.descend(&flight, t, clock, fall, &cycles);
             }
-            let new_low = pose.y != old_y && pose.y < fall.low;
-            if new_low {
-                fall.low = pose.y;
-                fall.turns = 0;
-                fall.resets = 0;
-            }
-            if waiting || new_low {
-                cycles.clear();
-            }
-            if t == end {
-                break;
-            }
+            pose = next;
+        }
+        assert_eq!(t, self.deadline);
+        true
+    }
+}
+
+impl Input {
+    fn start_fall(&self) -> FallState {
+        if self.hold {
+            FallState::fresh(
+                self.spawn.y,
+                height_origin(self.spawn.piece) - f64::from(self.spawn.y) - 0.04,
+            )
+        } else {
+            self.fall
         }
     }
-    assert_eq!(t, goal.beat);
-    keys.push((t, Tap(HardDrop)));
-    Some(keys)
+}
+
+fn compile(input: &Input, goal: &Landing, root: Node, steps: &[Step], prime: bool) -> Option<Keys> {
+    let mut route = Route {
+        board: &input.board,
+        deadline: goal.beat,
+        keys: Vec::with_capacity(steps.len() + 4),
+        failed: Default::default(),
+    };
+    let mut fall = input.start_fall();
+    if input.hold {
+        if matches!(root.parent, Parent::HoldSlam) {
+            route
+                .keys
+                .extend([(0, SoftDown), (0, Tap(Hold)), (0, SoftUp)]);
+            fall.descend(root.pose.piece, f64::from(input.spawn.y - root.pose.y));
+        } else {
+            route.keys.push((0, Tap(Hold)));
+        }
+    }
+    if !route.follow(steps, root.pose, 0, input.clock, fall, prime) {
+        return None;
+    }
+    route.keys.push((goal.beat, Tap(HardDrop)));
+    Some(route.keys)
 }

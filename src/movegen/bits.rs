@@ -166,7 +166,7 @@ fn corners<T: Column>(board: &[T; 16], x: usize) -> (T, [T; 4]) {
 
 struct Timing<'a> {
     instant: bool,
-    clock: timed::Clock,
+    start: timed::Start,
     late: &'a mut Vec<(OutputKey, u16)>,
 }
 
@@ -683,7 +683,7 @@ pub fn timed_landings(
         spawn,
         hold,
         may_20g,
-        timed::Clock::league(crate::Time::ZERO),
+        timed::Start::fresh(timed::Clock::OPENING),
     )
 }
 
@@ -692,18 +692,18 @@ pub(crate) fn timed_landings_at(
     spawn: PieceState,
     hold: bool,
     may_20g: bool,
-    clock: timed::Clock,
+    start: timed::Start,
 ) -> TimedLandings {
     let piece = spawn.piece;
     // The reverse fast path checks zero beats and one beat crossing up
     // to two rows. Longer paths need the actual clock even in a low stack.
-    if clock.fall_bound() <= 2 * timed::ROW
+    if start.clock.fall_bound() <= 2 * timed::ROW
         && let Some(cols) = low(board, spawn)
     {
         let mut late = Vec::new();
         let timing = Timing {
             instant: may_20g,
-            clock,
+            start: start.branch(hold),
             late: &mut late,
         };
         let planes = masks::<true>(&cols, piece, Some(timing));
@@ -717,6 +717,6 @@ pub(crate) fn timed_landings_at(
     }
     let landings = landings(board, spawn);
     let mut late = Vec::new();
-    timed::slow_bounds(board, spawn, hold, may_20g, clock, &mut late);
+    timed::slow_bounds(board, spawn, hold, may_20g, start, &mut late);
     TimedLandings { landings, late }
 }
