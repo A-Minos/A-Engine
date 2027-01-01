@@ -247,7 +247,7 @@ def reserve (root : State) :=
 -- Match the rounded subtractions in pays_rows. Empty buckets have
 -- duration zero. Clamping is redundant on a nonempty opening bucket
 -- because the scan stops at its first whole-rate charge.
-private def price (m : Nat) (g : Scalar) (i : Nat) :=
+def price (m : Nat) (g : Scalar) (i : Nat) :=
   let x := (int m-minimum g i)*1000000+frac 5001 10000
   if 0 < x then x else 0
 
@@ -261,7 +261,7 @@ def remaining (p : Table) (root : State) (m : Nat) : Nat → Scalar
 
 -- A nonzero debit has at least .000005 microcell per beat left
 -- for the final multiplication and subtraction of the reserve.
-private theorem price_floor (rows : m ≤ 4) (count : i ≤ 63)
+theorem price_floor (rows : m ≤ 4) (count : i ≤ 63)
     (bound : 0 ≤ g.units ∧ g.units ≤ 21*(scale:Int)) (paid : 0 < fee m g i) :
     2*fee m g i+scale ≤ 200000*(price m g i).units := by
   let v := minimum g i
@@ -294,7 +294,7 @@ private theorem price_floor (rows : m ≤ 4) (count : i ≤ 63)
     · exact Int.not_lt.mp ‹_›
   simp only [v,fee,scale,quantum,Nat.reducePow] at tight sum pad prod paid ⊢;omega
 
-private theorem exact_count (bound : n < 2^32) : (int n).units = (n:Int)*scale := by
+theorem exact_count (bound : n < 2^32) : (int n).units = (n:Int)*scale := by
   have eq := round_interval ((n:Int)*scale) 1 ((n:Int)*1048576) ((n:Int)*1048576) (by decide)
     (by simp only [scale,Nat.reducePow] at bound ⊢;omega)
     (by simp only [scale,quantum,Nat.reducePow];omega)

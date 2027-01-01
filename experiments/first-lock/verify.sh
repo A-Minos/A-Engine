@@ -35,8 +35,12 @@ proofs() {
                   MaskedVisit JointRange SpinRange Capacity PassVisits ConeCost ApproachCost \
                   QueryCost ReverseCost WorstCase StageCost SpanSpeed Overrun BoundaryFlight \
                   Aperture Carry RawLaunch OrbitEntry OrbitFeeder OrbitSchedule OrbitFrame RowBudget \
-                  CoastLine CoastOpening CoastWave CoastMotion CoastEntry Three AirFloor AirStart OpeningPressure \
-                  Coast Buried; do
+                  CreditGrid CreditPath CreditPack CoastLine CoastPrefix CoastSplit CoastOpening \
+                  CoastWave CoastMotion CoastEntry SwingDrift SwingReach SwingTable SwingEntry \
+                  GateLoss GateLedger GateHeight GateStep GateRoom GatePath \
+                  DeclinePrice DeclineBound DeclinePath LeakageStep Leakage LeakageYoung LeakagePath \
+                  LeakageLane LeakageLimit \
+                  Three AirFloor AirStart OpeningPressure Coast Buried; do
         "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" "$src/$module.lean"
     done
     audit Audit

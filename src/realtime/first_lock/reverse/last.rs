@@ -289,6 +289,38 @@ impl super::Slice<'_> {
         heights
     }
 
+    // A slam below the old record clears local speed, not lifetime
+    // turns. Count the cheapest tap path to each launch, with and
+    // without such a slam. Grant every geometric slam even if its
+    // first probe could stall; only the current branch can contribute.
+    fn opening_age(&self) -> Vec<[u8; 2]> {
+        let graph = self.graph;
+        let mut age = vec![[31; 2]; graph.len()];
+        age[0][0] = self.game.total_rotations as u8;
+        let mut queue = VecDeque::from([(0, 0)]);
+        while let Some((i, lane)) = queue.pop_front() {
+            let v = &graph.vertices[i];
+            for &(to, edge) in graph.exits(v) {
+                if matches!(edge, Edge::Hold | Edge::HoldSlam) {
+                    continue;
+                }
+                let j = usize::from(to);
+                let next = lane | usize::from(edge.resets(v, graph.vertices[j].pose.0.y));
+                let turn = matches!(edge, Edge::Turn | Edge::Kick);
+                let cost = age[i][lane] + u8::from(turn);
+                if cost < age[j][next] {
+                    age[j][next] = cost;
+                    if turn {
+                        queue.push_back((j, next));
+                    } else {
+                        queue.push_front((j, next));
+                    }
+                }
+            }
+        }
+        age
+    }
+
     fn safety_layers(&self, cut: usize) -> Safety {
         let g = self.game;
         let graph = self.graph;
@@ -358,7 +390,19 @@ impl super::Slice<'_> {
         // Include the one-microcell nudge and every raw phase
         // accepted by safety_live, then allow rounding at the exit.
         let low_phase = (residue.max(1.1) + 0.5001) / unit;
-        let tiny = g.gravity * 0.1 + low_phase < 1. && (cut > 1 || opening > low_phase);
+        // A spent double probe starts the ordinary layer at one
+        // microcell or .1. With only natural waits, cap can exceed
+        // 32: gate_entry still requires a one-row crossing without a
+        // record, no fresh kick left, and no faster surviving charge.
+        // Keep unsplit, stalled and raw approaches at full phase.
+        let tiny = (super::kick_crosses(g.gravity)
+            || cut == 2
+                && high
+                && g.falling_y.fract() != 0.
+                && g.timing.sdf == 41
+                && self.first_slam == Some(0))
+            && g.gravity * 0.1 + low_phase < 1.
+            && (cut > 1 || opening > low_phase);
         let mut layers = Vec::with_capacity(cut + 1 + usize::from(high));
         let mut queue = VecDeque::new();
         // All taps are free in time, but the final positive segment
@@ -439,10 +483,24 @@ impl super::Slice<'_> {
         let raw = high.then_some((cut, 0.00000151, true));
         let small = tiny.then_some((1, low_phase, false));
         let mut micro: Option<Vec<Live>> = None;
-        let gate_entry = |v: &super::Vertex, j: usize, dest: Live| {
+        // Until immunity, shifts, in-place turns and stalled slams
+        // leave the raw height unchanged. The first successful slam
+        // normalizes it; a kick uses .1. Only an initially integral
+        // height can therefore need a lowered kick in opening_age.
+        let age = (cut == 2 && tiny && high && root.total <= 30 && g.falling_y.fract() != 0.)
+            .then(|| self.opening_age());
+        // Without a slam the first approach must fit the next gate's
+        // speed cap. A reset path must still have a kick left to
+        // restart at .1 between the two waits.
+        let gate_entry = |i: usize, j: usize, dest: Live| {
+            let v = &graph.vertices[i];
             dest.turns <= cap + 1
                 && graph.vertices[j].pose.0.y >= v.highest_low
-                && v.pose.0.y > fresh_ceiling
+                && (v.pose.0.y > fresh_ceiling
+                    || age.as_ref().is_some_and(|a| {
+                        let [kept, reset] = a[i];
+                        reset == 31 && (kept == 31 || root.turns + (kept - root.total) > cap)
+                    }))
         };
         // First price the last wait at any phase. This identifies
         // the entrances to check before repeating it at low phase.
@@ -459,7 +517,7 @@ impl super::Slice<'_> {
                     if heights[i].is_finite()
                         && let Some(&j) = graph.below(v).first()
                         && layers[1][j].turns > 0
-                        && gate_entry(v, j, layers[1][j])
+                        && gate_entry(i, j, layers[1][j])
                     {
                         let row =
                             super::super::height_origin(v.pose.0.piece) - f64::from(v.pose.0.y);
@@ -544,7 +602,7 @@ impl super::Slice<'_> {
                         let unspent = dest.turns > 0;
                         if tiny_arrival
                             && n == 1
-                            && gate_entry(v, j, dest)
+                            && gate_entry(i, j, dest)
                             && let Some(low) = &micro
                         {
                             let m = low[j];

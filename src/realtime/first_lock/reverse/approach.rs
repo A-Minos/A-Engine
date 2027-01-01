@@ -281,6 +281,37 @@ struct Air {
     floor: i8,
 }
 
+impl Graph {
+    // Before the first whole probe, immune shifts and turns translate
+    // the height by integral rows. If every such translation is exact,
+    // the launch rows themselves settle half-microcell rounding ties.
+    pub(super) fn opening_cells(&self, phase: f64, live: impl Fn(usize) -> bool) -> (u32, u32) {
+        let cell = phase * f64::from(ROW);
+        let wide = (
+            ((cell + 0.4999) as u32).max(1),
+            ((cell + 0.5001) as u32).max(1),
+        );
+        if self.boundary || wide.0 == wide.1 {
+            return wide;
+        }
+        let mut band = Band::NONE;
+        for (i, v) in self.vertices.iter().enumerate() {
+            if i != 0 && !live(i) {
+                continue;
+            }
+            let row = height_origin(v.pose.0.piece) - 1. - f64::from(v.pose.0.y);
+            let launch = row + phase;
+            if launch - row != phase {
+                return wide;
+            }
+            let y = free_fall_y(launch, 1.);
+            let k = ((y - y.floor()) * f64::from(ROW)).round() as u32;
+            band = band.join(Band { lo: k, hi: k });
+        }
+        (band.lo, band.hi)
+    }
+}
+
 fn microcells(b: Body) -> (u32, u32) {
     let cell = b.phase() * f64::from(ROW);
     (
@@ -715,23 +746,8 @@ impl Slice<'_> {
         }
         layers.push(first);
         let mut queued = vec![false; len * width];
-        let phase = Body::read(g, true).phase();
-        let cell = phase * f64::from(ROW);
-        let mut start = Band {
-            lo: ((cell + 0.4999) as u32).max(1),
-            hi: ((cell + 0.5001) as u32).max(1),
-        };
-        if start.lo != start.hi && (g.falling_y * (1u64 << 47) as f64).fract() == 0. {
-            // Every integral translation preserves this binary grid.
-            // A first whole probe, including a slam, fixes the cell.
-            start = Band::NONE;
-            for v in &graph.vertices {
-                let row = height_origin(v.pose.0.piece) - f64::from(v.pose.0.y) - 1.;
-                let y = free_fall_y(row + phase, 1.);
-                let k = ((y - y.floor()) * f64::from(ROW)).round() as u32;
-                start = start.join(Band { lo: k, hi: k });
-            }
-        }
+        let (lo, hi) = graph.opening_cells(Body::read(g, true).phase(), |_| true);
+        let start = Band { lo, hi };
         for left in 1..=last {
             let mut now = layers[0].clone();
             // Zero-time taps cannot change the rounded opening cell.
@@ -894,6 +910,105 @@ impl Slice<'_> {
                 .step_by(self.graph.len())
                 .any(|w| w.permits(cell))
         })
+    }
+
+    fn air(&self, last: usize) -> Option<&Air> {
+        self.openings.air.get(last.checked_sub(3)?)?.get()?.as_ref()
+    }
+
+    // A detour to the lowest productive row can put another gate
+    // before the ascent. Let climb() build that extra layer too.
+    pub(super) fn air_floor(&self, last: usize, beats: usize) -> Option<i8> {
+        let air = self.air(last)?;
+        if air.floor >= self.game.lowest_y || beats + 1 >= last {
+            return None;
+        }
+        self.graph
+            .vertices
+            .iter()
+            .zip(&air.distance)
+            .any(|(v, &d)| v.pose.0.y == air.floor && d == beats + 1)
+            .then_some(air.floor)
+    }
+
+    // Just before the tight ascent, follow taps to a column with
+    // a one-beat launch into that record. The real fall still decides
+    // whether it lands at the requested height and phase.
+    pub(super) fn air_refill(
+        &self,
+        last: usize,
+        depth: usize,
+        floor: i8,
+        paths: &mut [super::Climb],
+    ) {
+        let graph = self.graph;
+        let mut clock = self.game.clock();
+        clock.advance((last - depth - 1) as u16);
+        let step = flight(clock.now.ticks(), clock.gravity, 1);
+        let low = self.game.lowest_y;
+        let left = (depth + 1) as u8;
+        let mut queue = VecDeque::new();
+        for (i, v) in graph.vertices.iter().enumerate() {
+            let drop = v.pose.0.y - floor;
+            if drop > 0
+                && f64::from(drop) <= 1. + step(63)
+                && f64::from(drop + 1) > step(self.game.rotation_resets)
+                && graph
+                    .below(v)
+                    .get(drop as usize - 1)
+                    .is_some_and(|&j| paths[j].beats == depth)
+            {
+                paths[i].refill = Some(super::Refill {
+                    low,
+                    left,
+                    taps: 0,
+                    ascent_cap: paths[i].cap,
+                });
+                queue.push_back((i, 0));
+            }
+        }
+        while let Some((i, taps)) = queue.pop_front() {
+            for &(j, _) in graph.incoming(&graph.vertices[i]) {
+                let path = &mut paths[usize::from(j)];
+                if path.refill.is_none() {
+                    path.refill = Some(super::Refill {
+                        low,
+                        left,
+                        taps: taps + 1,
+                        ascent_cap: path.cap,
+                    });
+                    queue.push_back((usize::from(j), taps + 1));
+                }
+            }
+        }
+    }
+
+    pub(in super::super) fn air_guide(
+        &self,
+        paths: &[super::Climb],
+        b: Body,
+        here: usize,
+        last: usize,
+    ) -> Option<super::Climb> {
+        let i = self.graph.index_of(b)?;
+        let left = last - here;
+        let mut path = paths[i].guide(b, left);
+        // Preserve enough room for the turns between later gates.
+        // The actual residue changes the best charge at each launch.
+        if b.low < self.game.lowest_y
+            && let Some(air) = self.air(last)
+            && b.low == air.floor
+            && left == air.distance[i]
+        {
+            let cell = b.phase() * f64::from(ROW);
+            if let Some(cap) = (b.turns..=63)
+                .rev()
+                .find(|&q| air.tight[i][usize::from(q)].permits(cell))
+            {
+                path.cap = cap;
+            }
+        }
+        Some(path)
     }
 
     // A forced record followed by two distinct falls leaves exactly

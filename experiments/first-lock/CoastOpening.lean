@@ -1,11 +1,11 @@
-import CoastLine
-import OrbitSchedule
+import CoastSplit
 
 /- Opening correction in coast_entry. A long wait is priced by its
    *total* surplus. For an actual one-beat interval use the launch
    row, including both possible origins of normalized cell one. -/
 namespace FirstLock.CoastOpening
 open Scalar CoastLine Aperture
+open CoastPrefix (debit quote)
 open BoundaryFlight.Stride (cell cell_range Grid)
 
 variable {root s : State} {w : World} {d : Fin 10} {x y : Scalar} {t : Nat}
@@ -19,8 +19,8 @@ def wins (row phase : Int) (speed : Scalar) (sum : Int) :=
   decide (int sum+frac 1 2 < OrbitSchedule.lower_sample row phase speed*1000000)
 
 def bonus (root : State) (t : Nat) (z : Target) (l : Label) : Int :=
-  if t = 0 ∧ quarter root.gravity ∧
-      wins z.pose.row l.phase (step root (l.turns-30)) (l.phase+natural root.gravity+boost l.turns)
+  if t = 0 ∧ quarter root.gravity (debit root t) ∧
+      wins z.pose.row l.phase (step root (l.turns-30)) (l.phase+debit root t+boost l.turns)
   then 1 else 0
 
 def charge (root : State) (t : Nat) (z : Target) (l : Label) :=
@@ -30,7 +30,8 @@ def charge (root : State) (t : Nat) (z : Target) (l : Label) :=
 -- starting cell or boost pays for the entire possible correction.
 theorem ordered (order : a.covers l) (root : State) (t : Nat) (z : Target) (g : Scalar)
     (r : CoastLine.Band) (j : Nat) :
-    ((charge root t z a).fall g r j).covers ((charge root t z l).fall g r j) := by
+    ((charge root t z a).fall g (debit root t) r j).covers
+      ((charge root t z l).fall g (debit root t) r j) := by
   by_cases same : a.phase = l.phase ∧ a.turns-30 = l.turns-30
   · have eq : bonus root t z a = bonus root t z l := by simp only [bonus,boost,same.1,same.2]
     apply Label.covers.fall
@@ -93,23 +94,25 @@ theorem opening_price (valid : Reach.Valid w s.body) (aligned : OrbitEntry.Align
     (fly : OrbitEntry.Flight w s.body (gravity w s d).body (distance w s d))
     (kind : (gravity w s d).body.pose.piece = s.body.pose.piece)
     (clock : t = 0 → root.now = s.now ∧ root.gravity = s.gravity)
-    (bound : Bounds s.gravity s.body.turns.val (d.val+1) (displacement s.body (gravity w s d).body)) :
-    natural s.gravity+boost s.body.turns.val+bonus root t s.target ⟨cell s.body,s.body.turns.val⟩ ≤
-      point s.body (gravity w s d).body (d.val+1) 1-cell s.body := by
-  have cost := (interpolate bound (by omega) 0).lo
-  rw [(endpoints _ _ (Nat.zero_lt_succ d.val)).1] at cost
-  simp only [Int.ofNat_one,Int.one_mul,Nat.zero_add] at cost
+    (plan : CoastSplit.Budget root t s.body (gravity w s d).body (d.val+1)) :
+    debit root t+boost s.body.turns.val+bonus root t s.target ⟨cell s.body,s.body.turns.val⟩ ≤
+      CoastSplit.cut root t s.body (gravity w s d).body (d.val+1) 1-cell s.body := by
   unfold bonus;split
   · rename_i decision
     obtain ⟨first,test,hit⟩ := decision
     obtain ⟨same,rate⟩ := clock first
-    rw [rate] at test hit
-    by_cases long : 2 ≤ d.val+1
-    · have paid := extra speed test grid cut plain long fly
-      have cast : (↑(d.val+1:Nat):Int)*(natural s.gravity+boost s.body.turns.val) <
-          displacement s.body (gravity w s d).body := by rw [Int.ofNat_succ];exact paid
-      have result := opening_surplus (by omega) cast
+    rw [rate] at test
+    have price := CoastPrefix.width plan.speed
+    have size : 0 ≤ debit root t ∧ debit root t ≤ 400000 := ⟨price.1,price.2.1⟩
+    suffices (d.val+1:Int)*(debit root t+boost s.body.turns.val) <
+        displacement s.body (gravity w s d).body by
+      have initial : debit root t = quote (CoastWave.rate root t) 1 := by
+        rw [first,CoastPrefix.initial]
+      have paid := CoastSplit.opening_surplus plan (by omega)
+        (by rw [←initial,Int.ofNat_succ];exact this)
       omega
+    by_cases long : 2 ≤ d.val+1
+    · exact extra speed size test grid cut plain long fly
     have zero : d = 0 := Fin.ext (by change d.val = 0;omega)
     subst d
     have exact : step root (s.body.turns.val-30) = distance w s 0 := by
@@ -117,16 +120,17 @@ theorem opening_price (valid : Reach.Valid w s.body) (aligned : OrbitEntry.Align
       simp [step,dt,rate,distance,fallDistance,plain]
     dsimp only at hit
     rw [exact] at hit
-    have price := prices speed
     have := cell_range s.body
     have actual := single valid aligned live cut one fit fly.1 kind (by dsimp only [boost];omega) hit
-    change _ ≤ point s.body (gravity w s 0).body 1 1-cell s.body
-    rw [(endpoints _ _ (Nat.zero_lt_succ 0)).2];unfold displacement at actual;omega
-  · omega
+    change (0+1:Int)*_ < _
+    rw [Int.zero_add,Int.one_mul];omega
+  · have cost := (CoastSplit.interpolate plan (show 0 < d.val+1 by omega)).2
+    rw [(CoastSplit.endpoints plan).1,Nat.add_zero] at cost
+    rw [Int.add_zero];exact cost
 
 -- Same charge and fractional launch, consecutive absolute rows. The
 -- single-beat half tie goes opposite ways, but both two-beat waits
--- have a surplus; ceiling interpolation spends it on beat one.
+-- have a surplus, spent on beat one after reserving beat two.
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 1000000 in
 theorem calibration :
@@ -137,8 +141,8 @@ theorem calibration :
     let c := {a with gravity:=frac 2499999502 1000000000}
     bonus a 0 a.target ⟨2,55⟩ = 1 ∧ bonus b 0 b.target ⟨2,55⟩ = 0 ∧
       cell (gravity w a 0).body = 500003 ∧ cell (gravity w b 0).body = 500002 ∧
-      point a.body (gravity w a 1).body 2 1 = 1500003 ∧
-      point b.body (gravity w b 1).body 2 1 = 1500003 ∧
+      CoastSplit.cut a 0 a.body (gravity w a 1).body 2 1 = 1500003 ∧
+      CoastSplit.cut b 0 b.body (gravity w b 1).body 2 1 = 1500003 ∧
       natural c.gravity = 250000 ∧ displacement c.body (gravity w c 9).body = 15000000 := by
   dsimp only;decide
 

@@ -1,5 +1,5 @@
-//! A capped launch just above an integral speed may need many complete
-//! frames to reach a support alive. Price the fractional gain, including
+//! A capped launch near an integral speed may need many complete
+//! frames to enter a narrow opening. Price the fractional drift, including
 //! where each uncut flight can start, before building its tap sequence.
 //!
 //! With no lower record available, any overshoot locks immediately.
@@ -13,6 +13,16 @@ use super::super::{
 };
 use super::{Body, Graph, MAX_LOCK_RESETS, Need, ROW, TURN_STEP, VecDeque, flight, minimum_probe};
 use crate::realtime::{RealtimeGame, free_fall_y, height_origin};
+
+mod decline;
+
+#[derive(Clone, Copy)]
+enum Launch {
+    // On a rising trajectory, find the charge at the first chosen shaft.
+    Rising(Node),
+    // The descending trajectory already has an exact path to full charge.
+    Charged(usize),
+}
 
 #[derive(Clone, Copy, Default)]
 struct Step {
@@ -43,8 +53,76 @@ impl Plan {
             last.phase = step.phase;
             *n += count;
         } else {
+            // A single-beat return between long flights need not go
+            // back to the exit. Keep the neighboring shafts that attain
+            // every cell of the return, if either can serve it.
+            if step.beats > 1
+                && let [.., (before, _), (middle, _)] = self.steps.as_mut_slice()
+                && before.beats > 1
+                && middle.beats == 1
+                && middle.rows & (before.rows | step.rows) != 0
+            {
+                middle.rows &= before.rows | step.rows;
+            }
             self.steps.push((step, count));
         }
+    }
+
+    #[inline]
+    fn push_ties(&mut self, cell: &mut u32, beats: u32, inc: u32, slots: &[u64]) {
+        for &rows in slots {
+            *cell += inc;
+            self.push(
+                Step {
+                    beats: beats as usize,
+                    rows,
+                    phase: *cell,
+                },
+                1,
+            );
+        }
+    }
+
+    // The whole steps put every rounding probe strictly inside its
+    // integer row. A translation by 1/64 row is an even number of ulps
+    // there and exactly 15625 microcells after scaling. Check that the
+    // scaled probes also stay in one exponent, allowing a cell around
+    // the half-cell threshold. Thus even ties round identically.
+    fn repeat_ties(&mut self, base: f64, opening: u32, shift: u32, limit: u32, inc: u32) -> bool {
+        let start = self
+            .steps
+            .partition_point(|(step, _)| step.phase <= opening);
+        let mut rows = self.steps[start..].iter().fold(0, |r, (s, _)| r | s.rows);
+        while rows != 0 {
+            let y = base - f64::from(rows.trailing_zeros());
+            rows &= rows - 1;
+            let lo = y * f64::from(ROW) + f64::from(opening - 1);
+            let hi = y * f64::from(ROW) + f64::from(limit + 1);
+            if y < 1. || lo.to_bits() >> 52 != hi.to_bits() >> 52 {
+                return false;
+            }
+        }
+
+        // The first run can include launches before this block. Price
+        // just the translated portion and keep all its input cuts.
+        let mut current = opening + shift;
+        let end = self.steps.len() - 1;
+        // push may merge the seam into the template's final run.
+        let last = self.steps[end].0;
+        let mut offset = shift;
+        while current < limit {
+            for i in start..=end {
+                let mut step = if i == end { last } else { self.steps[i].0 };
+                step.phase = (step.phase + offset).min(limit);
+                self.push(step, (step.phase - current) / inc);
+                current = step.phase;
+                if current == limit {
+                    break;
+                }
+            }
+            offset += shift;
+        }
+        true
     }
 }
 
@@ -60,6 +138,42 @@ struct Shafts {
     // first-beat phase on those approaches.
     slow_span: usize,
     first_phase: u32,
+}
+
+// Two adjacent launches in the same shaft, with the same respective
+// rounding as the deep shaft and the exit. A single beat from the
+// upper launch can feed the lower one without any return taps.
+struct Shuttle {
+    exit: u64,
+    deep: u64,
+    launch: u64,
+    landing: u64,
+    repeat: u64,
+    last: u64,
+}
+
+impl Shuttle {
+    fn select(&mut self, slots: &mut [u64; 10]) {
+        for rows in slots {
+            let consecutive = self.last & (self.landing | self.repeat) != 0;
+            let nearby = consecutive || self.last == self.launch;
+            *rows = if *rows & self.deep != 0 {
+                if nearby { self.launch } else { self.deep }
+            } else if *rows & self.exit != 0 && (nearby || *rows == self.exit) {
+                // Only the first descent can coast from the upper
+                // launch. Turn back on a nearby row for repeats.
+                if consecutive {
+                    self.repeat
+                } else {
+                    self.landing
+                }
+            } else {
+                // Stay in the high shafts until a tie needs the exit.
+                *rows & !self.exit
+            };
+            self.last = *rows;
+        }
+    }
 }
 
 impl Shafts {
@@ -101,65 +215,143 @@ impl Shafts {
         moved * f64::from(ROW) + 0.5 >= base + f64::from(hi)
     }
 
-    // One trial per binary exponent for single-beat launches. Prefer
-    // the exit and then the deep shafts used for longer flights. These
-    // are just witnesses: a miss leaves the frame to the full recurrence.
+    fn precision(y: f64) -> Option<(u64, u64)> {
+        let scale = (y * f64::from(ROW)).to_bits() >> 52;
+        (y >= 1. && ((y + 1.) * f64::from(ROW)).to_bits() >> 52 == scale)
+            .then_some((y.to_bits() >> 52, scale))
+    }
+
+    fn shuttle(&self, base: f64, deep: u64) -> Option<Shuttle> {
+        let precision = |bit| Self::precision(base - f64::from(bit));
+        let exit = self.exit.trailing_zeros();
+        let shaft = deep.trailing_zeros();
+        let low = precision(exit)?;
+        let high = precision(shaft)?;
+        let fall = self.whole as u32;
+        let launch = (exit + fall + 1..=shaft).rev().find(|&bit| {
+            self.launches[1] & (1 << bit) != 0
+                && precision(bit) == Some(high)
+                && precision(bit - fall) == Some(low)
+        })?;
+        let landing = launch - fall;
+        let repeat = (exit..landing)
+            .rev()
+            .find(|&bit| self.launches[0] & (1 << bit) != 0 && precision(bit) == Some(low))?;
+        Some(Shuttle {
+            exit: 1 << exit,
+            deep: 1 << shaft,
+            launch: 1 << launch,
+            landing: 1 << landing,
+            repeat: 1 << repeat,
+            last: 1 << launch,
+        })
+    }
+
+    // An absolute launch rounded to a lattice of spacing u loses at
+    // most u/2. Adding f to a lattice point advances it by at least
+    // ceil(f/u - 1/2) steps, even on an even-mantissa tie. Stay above
+    // the midpoint below the half-microcell boundary after scaling.
+    fn all_phases(base: f64, fraction: f64, inc: u32) -> bool {
+        let y = base / f64::from(ROW);
+        if Self::precision(y).is_none() {
+            return false;
+        }
+        let u = y.next_up() - y;
+        let scaled = base.next_up() - base;
+        let least = ((fraction / u - 0.5).ceil() - 0.5) * u * f64::from(ROW);
+        least > f64::from(inc) - 0.5 - 0.5 * scaled
+    }
+
+    // Single beats try a witness per binary exponent, preferring the
+    // exit and deepest shaft. Longer flights test every unfed launch.
     fn tied_launches(
         &self,
         origin: f64,
         gravity: f64,
         span: u32,
         inc: u32,
-    ) -> impl Fn(u32) -> [u64; 10] {
+        offset: u32,
+    ) -> (u64, impl FnMut(u32) -> [u64; 10]) {
         let full = (self.whole as u32 * span) as f64;
         let base = origin + 2. + full;
         let slot = span as usize - 1;
+        let deep = *self.launches.iter().rfind(|&&rows| rows != 0).unwrap();
         let mut all = self.launches[slot] & !self.fed_late[slot];
-        let mut reps = all;
+        let mut probes = smallvec::SmallVec::<[(f64, u64); 8]>::new();
         let mut previous = None;
-        let mut pick = 0;
-        while span == 1 && all != 0 {
+        while all != 0 {
             let bit = all.trailing_zeros();
             all &= all - 1;
             let row = 1u64 << bit;
-            let exponent = (base - f64::from(bit)).to_bits() >> 52;
-            if previous == Some(exponent) {
-                let rank = |mask| {
-                    let depth = self.launches.iter().take_while(|&&v| v & mask != 0).count();
-                    (mask & self.exit != 0, depth)
-                };
-                if rank(row) <= rank(pick) {
-                    reps &= !row;
-                    continue;
+            let y = base - f64::from(bit);
+            let scaled = y * f64::from(ROW);
+            // A whole-row translation preserves every rounding tie
+            // when both the height and its scaled value keep the same
+            // exponent. Do not pool a row that straddles a power of two.
+            let group = if span == 1 {
+                Some((y.to_bits() >> 52, 0))
+            } else {
+                Self::precision(y)
+            };
+            if group.is_some() && group == previous {
+                let (base, mask) = probes.last_mut().unwrap();
+                if span > 1 {
+                    *mask |= row;
+                } else {
+                    let rank = |mask| (mask & self.exit != 0, mask & deep != 0);
+                    if rank(row) > rank(*mask) {
+                        *base = scaled;
+                        *mask = row;
+                    }
                 }
-                reps &= !pick;
+            } else {
+                probes.push((scaled, row));
             }
-            pick = row;
-            previous = Some(exponent);
+            previous = group;
         }
+        let mut shuttle = if span == 1 {
+            self.shuttle(base, deep)
+        } else {
+            None
+        };
+        let nearby = u64::MAX >> deep.leading_zeros();
         // Keep the two real endpoints for each slot. Test all of them
         // at one absolute launch height before moving to the next row.
         let per = (10 / span) as usize;
         let dt = u64::from(span);
         let mut rates = [0.; 10];
         for (j, rate) in rates.iter_mut().take(per).enumerate() {
-            *rate = flight(j as u64 * dt * 5, gravity, dt)(63) - full;
+            *rate = flight((u64::from(offset) + j as u64 * dt) * 5, gravity, dt)(63) - full;
         }
-        move |current| {
+        let slowest = rates[..per].iter().copied().reduce(f64::min).unwrap();
+        let uniform = probes
+            .iter()
+            .filter(|&&(base, _)| Self::all_phases(base, slowest, inc))
+            .fold(0, |mask, &(_, rows)| mask | rows);
+        let price = move |current| {
             let mut targets = [0; 10];
-            let mut allowed = reps;
-            while allowed != 0 {
-                let bit = allowed.trailing_zeros();
-                allowed &= allowed - 1;
-                let first = (base - f64::from(bit)) * f64::from(ROW) + f64::from(current);
+            for &(scaled, rows) in &probes {
+                let first = scaled + f64::from(current);
                 for j in 0..per {
                     if Self::wins(first + f64::from(j as u32 * inc), rates[j], inc) {
-                        targets[j] |= 1u64 << bit;
+                        targets[j] |= rows;
+                    }
+                }
+            }
+            if let Some(shuttle) = &mut shuttle {
+                shuttle.select(&mut targets);
+            } else if span > 1 && self.launches[slot] & !nearby != 0 {
+                // Avoid climbing beyond the deepest shaft when the
+                // same tie can be won by a lower launch.
+                for rows in &mut targets[..per] {
+                    if *rows & nearby != 0 {
+                        *rows &= nearby;
                     }
                 }
             }
             targets
-        }
+        };
+        (uniform, price)
     }
 
     // None returns to exact search. An empty plan proves that the
@@ -195,6 +387,11 @@ impl Shafts {
         };
         let mut elapsed = 0u32;
         let mut rose = true;
+        // stable_ticks exceeds a frame only before the first gravity
+        // increase. Each failed witness resumes at the same slot rates.
+        let mut tied = None;
+        let mut delayed = None;
+        let mut uniform = 0;
         loop {
             let at = clock.now.ticks();
             let span = (10 - (at % 50) / 5).min(deadline - u64::from(elapsed)) as usize;
@@ -222,7 +419,7 @@ impl Shafts {
                 // Over any d beats this envelope rises by at least
                 // floor(d * inc / span) >= gain(d). Reset the fractional
                 // remainder at each frame cut, including for the feeder.
-                let peak = |i| i * inc / span;
+                let peak = move |i| i * inc / span;
                 let cap = peak(10);
                 let rising = cap > peak(9);
                 let stable = clock.stable_ticks() / 5;
@@ -254,36 +451,138 @@ impl Shafts {
                 let rem = 10 % span;
                 let inc = gain(span);
                 if frames > 0 && per * inc + gain(rem) == cap && !ties(rem) {
-                    let rows = if span == 1 {
+                    if tied.is_none() && uniform == 0 && ties(span) {
+                        let (always, probes) = self.tied_launches(origin, g.gravity, span, inc, 0);
+                        if always != 0 {
+                            uniform = always;
+                        } else {
+                            tied = Some(probes);
+                            if rem != 0 {
+                                delayed =
+                                    Some(self.tied_launches(origin, g.gravity, span, inc, rem).1);
+                            }
+                        }
+                    }
+                    let rows = if uniform != 0 {
+                        uniform
+                    } else if span == 1 {
                         self.exit
                     } else {
                         self.launches[span as usize - 1]
                     };
-                    let tied =
-                        ties(span).then(|| self.tied_launches(origin, clock.gravity, span, inc));
+                    // A strict best rate with no remainder forces every
+                    // slot to win its tie in a frame attaining the cap.
+                    let split = tied.is_some()
+                        && span > 1
+                        && rem == 0
+                        && !ties(1)
+                        && gain(1) * span + 1 == inc
+                        && (1..=10).all(|k| {
+                            k == span
+                                || self.launches[k as usize - 1] == 0
+                                || gain(k) * span < inc * k
+                        });
                     let batch = if tied.is_some() || rem != 0 {
                         1
                     } else {
                         frames
                     };
                     let mut completed = 0;
+                    let mut anchor = None;
+                    // ROW / 64 == 5^6. Divide out the factors already
+                    // present in the gain of a complete frame.
+                    let mut period = ROW / 64;
+                    if tied.is_some() && rem == 0 {
+                        let mut stride = cap;
+                        while period > 1 && stride.is_multiple_of(5) {
+                            period /= 5;
+                            stride /= 5;
+                        }
+                    }
                     while completed < frames {
-                        if let Some(launches) = &tied {
-                            let targets = launches(current);
-                            let targets = &targets[..per as usize];
-                            if targets.contains(&0) {
+                        if let Some(launches) = &mut tied {
+                            // Only repeat equal-length, full-gain launches
+                            // inside this stable interval, before crossing.
+                            if let Some((start, opening)) = anchor
+                                && completed == start + period
+                                && current == opening + period * cap
+                                && plan.repeat_ties(
+                                    origin + 2. + (self.whole as u32 * span) as f64,
+                                    opening,
+                                    current - opening,
+                                    opening + (frames - start) * cap,
+                                    inc,
+                                )
+                            {
+                                current = opening + (frames - start) * cap;
+                                completed = frames;
                                 break;
                             }
-                            for &rows in targets {
-                                current += inc;
+                            let targets = launches(current);
+                            let targets = &targets[..per as usize];
+                            if let Some(gap) = targets.iter().position(|&r| r == 0) {
+                                let shifted;
+                                let (width, count, start) = if let Some(delayed) = &mut delayed {
+                                    // Spend the remainder at the missed tie.
+                                    // Only extend the flight if the launch
+                                    // after a separate short fall still loses.
+                                    shifted = delayed(current + gain(rem));
+                                    if shifted[gap] != 0 {
+                                        (rem, 1, gap)
+                                    } else {
+                                        let width = span + rem;
+                                        if self.launches[width as usize - 1] == 0
+                                            || ties(width)
+                                            || gain(width) != inc + gain(rem)
+                                        {
+                                            break;
+                                        }
+                                        (width, 1, gap + 1)
+                                    }
+                                } else {
+                                    // All but late feeders were tested. Every
+                                    // earlier slot had to gain; at the frame
+                                    // start that needs the previous bound.
+                                    if !split
+                                        || self.fed_late[span as usize - 1] != 0
+                                            && (clock.gravity != g.gravity || gap == 0 && !rose)
+                                    {
+                                        break;
+                                    }
+                                    // Real single beats in this slot attain
+                                    // cap - 1 if the tail wins a cell lower.
+                                    shifted = launches(current - 1);
+                                    (1, span, gap + 1)
+                                };
+                                let tail = &shifted[start..per as usize];
+                                if tail.contains(&0) {
+                                    break;
+                                }
+                                let opening = current;
+                                plan.push_ties(&mut current, span, inc, &targets[..gap]);
+                                current += gain(width) * count;
                                 plan.push(
                                     Step {
-                                        beats: span as usize,
-                                        rows,
+                                        beats: width as usize,
+                                        rows: self.launches[width.max(span) as usize - 1],
                                         phase: current,
                                     },
-                                    1,
+                                    count,
                                 );
+                                plan.push_ties(&mut current, span, inc, tail);
+                                rose = current - opening > peak(9);
+                                completed += 1;
+                                continue;
+                            }
+                            plan.push_ties(&mut current, span, inc, targets);
+                            // A forced row cuts the dependence of run
+                            // selection on any earlier intersection.
+                            if rem == 0
+                                && anchor.is_none()
+                                && completed + period + 1 < frames
+                                && targets.iter().any(|mask| mask.is_power_of_two())
+                            {
+                                anchor = Some((completed + 1, current));
                             }
                         } else {
                             current += per * batch * inc;
@@ -308,10 +607,10 @@ impl Shafts {
                                 1,
                             );
                         }
+                        rose = rising;
                         completed += batch;
                     }
                     if completed > 0 {
-                        rose = rising;
                         let beats = completed * 10;
                         elapsed += beats;
                         clock.now = Time::from_ticks(at + u64::from(beats) * 5);
@@ -319,10 +618,15 @@ impl Shafts {
                             &mut clock.gravity,
                             clock.now.logic_frame_floor(),
                         );
-                        continue;
+                        if completed == frames {
+                            continue;
+                        }
+                        // The next full frame already missed its witness.
+                        // Solve it at the new tick without pricing it twice.
                     }
                 }
             }
+            let at = clock.now.ticks();
             // Within a frame, maximize the reachable cell over every
             // split of the wait. A zero-duration predecessor denotes a
             // still-unsaturated approach, to be found by the lead search.
@@ -635,25 +939,10 @@ impl Graph {
         if path.steps.is_empty() {
             return true;
         }
-        let mut on_cut = VisitSet::default();
-        let mut seen = vec![false; self.len()];
-        for &(_, j) in &ports {
-            queue.push_back(j);
-        }
-        while let Some(i) = queue.pop_front() {
-            if seen[i] {
-                continue;
-            }
-            seen[i] = true;
-            let v = &self.vertices[i];
-            on_cut.insert(v.target);
-            for &(j, _) in self.exits(v) {
-                queue.push_back(j.into());
-            }
-        }
+        let on_cut = self.at_entry(&ports);
         let mark = s.links.len();
         let from = s.out.inputs.len();
-        let end = self.bounce(s, root, &ports, &path, m);
+        let end = self.bounce(s, Launch::Rising(root), &ports, &path, m);
         s.links.truncate(mark);
         let Some(game) = end else {
             s.out.inputs.truncate(from);
@@ -693,24 +982,53 @@ impl Graph {
         true
     }
 
-    fn taps_between(&self, from: usize, to: usize) -> Option<Vec<InputEvent>> {
-        let mut prev = vec![usize::MAX; self.len()];
-        let mut q = VecDeque::from([from]);
-        prev[from] = from;
-        while prev[to] == usize::MAX {
-            let i = q.pop_front()?;
-            for &(j, _) in self.exits(&self.vertices[i]) {
+    fn at_entry(&self, ports: &[(usize, usize)]) -> VisitSet<super::Target> {
+        let mut on_cut = VisitSet::default();
+        let mut seen = vec![false; self.len()];
+        let mut stack = ports.iter().map(|&(_, j)| j).collect::<Vec<_>>();
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let v = &self.vertices[i];
+            on_cut.insert(v.target);
+            stack.extend(self.exits(v).iter().map(|&(j, _)| usize::from(j)));
+        }
+        on_cut
+    }
+
+    fn taps_between(
+        &self,
+        from: usize,
+        to: usize,
+        next: &mut [usize],
+        queue: &mut Vec<usize>,
+        head: &mut usize,
+    ) -> Option<Vec<InputEvent>> {
+        // Different flight lengths in a shaft share the climb back to
+        // its launch. Resume the search from the previous depth.
+        if queue.first() != Some(&to) {
+            next.fill(usize::MAX);
+            queue.clear();
+            queue.push(to);
+            next[to] = to;
+            *head = 0;
+        }
+        while next[from] == usize::MAX {
+            let i = *queue.get(*head)?;
+            *head += 1;
+            for &(j, _) in self.incoming(&self.vertices[i]) {
                 let j = j as usize;
-                if prev[j] == usize::MAX {
-                    prev[j] = i;
-                    q.push_back(j);
+                if next[j] == usize::MAX {
+                    next[j] = i;
+                    queue.push(j);
                 }
             }
         }
         let mut inputs = Vec::new();
-        let mut j = to;
-        while j != from {
-            let i = prev[j];
+        let mut i = from;
+        while i != to {
+            let j = next[i];
             let p = self.vertices[i].pose.0;
             let r = self.vertices[j].pose.0;
             let key = if p.rot != r.rot {
@@ -723,15 +1041,14 @@ impl Graph {
             let slam = p.rot == r.rot && p.y != r.y;
             let soft = tap(Time::ZERO, InputKey::SoftDrop);
             if slam {
-                inputs.push(soft[1]);
-            }
-            inputs.extend(tap(Time::ZERO, key).into_iter().rev());
-            if slam {
                 inputs.push(soft[0]);
             }
-            j = i;
+            inputs.extend(tap(Time::ZERO, key));
+            if slam {
+                inputs.push(soft[1]);
+            }
+            i = j;
         }
-        inputs.reverse();
         if inputs.is_empty() {
             inputs.push(InputEvent {
                 at: Time::ZERO,
@@ -807,11 +1124,12 @@ impl Graph {
     fn bounce(
         &self,
         s: &mut Search<'_>,
-        root: Node,
+        launch: Launch,
         ports: &[(usize, usize)],
         plan: &Plan,
         m: usize,
     ) -> Option<RealtimeGame> {
+        let falling = matches!(launch, Launch::Charged(_));
         let mut used = [0; 10];
         let exits = ports.iter().fold(0u64, |mask, &(i, _)| {
             mask | 1 << (self.vertices[i].pose.0.y + 3)
@@ -824,34 +1142,107 @@ impl Graph {
                 step.rows
             };
         }
+        let mut next = vec![0; self.len()];
+        let mut queue = Vec::with_capacity(self.len());
+        let mut head = 0;
+        let mut taps = |from, to| self.taps_between(from, to, &mut next, &mut queue, &mut head);
         let mut loops: [Vec<_>; 10] = std::array::from_fn(|_| Vec::new());
-        for (d, &rows) in used.iter().enumerate() {
-            if rows == 0 {
-                continue;
-            }
-            let list = &mut loops[d];
-            let beats = d + 1;
-            for (i, v) in self.vertices.iter().enumerate() {
-                let ray = self.below(v);
-                if ray.len() <= m * beats || rows & (1 << (v.pose.0.y + 3)) == 0 {
+        for (i, v) in self.vertices.iter().enumerate() {
+            let ray = self.below(v);
+            for (d, &rows) in used.iter().enumerate() {
+                let depth = m * (d + 1);
+                // Just below an integer speed, even the last free row
+                // can be reached without an excess probe.
+                if depth > ray.len() || !falling && depth == ray.len() {
+                    break;
+                }
+                if rows & (1 << (v.pose.0.y + 3)) == 0 {
                     continue;
                 }
-                let j = ray[m * beats - 1];
-                let Some(keys) = self.taps_between(j, i) else {
+                let j = ray[depth - 1];
+                let Some(keys) = taps(j, i) else {
                     continue;
                 };
                 let gate = ports.iter().any(|&(k, _)| k == i);
-                list.push((!gate, i, j, keys));
+                loops[d].push((!gate, i, j, keys));
             }
+        }
+        let mut cheapest = [0u64; 10];
+        for (d, list) in loops.iter_mut().enumerate() {
             list.sort_unstable_by_key(|(plain, i, _, keys)| (keys.len(), *plain, *i));
+            for (_, i, _, keys) in list.iter() {
+                if keys.len() != list[0].3.len() {
+                    break;
+                }
+                cheapest[d] |= 1 << (self.vertices[*i].pose.0.y + 3);
+            }
         }
         let mut game = s.initial.clone();
         let mut routes: Rows<(usize, usize), Vec<InputEvent>> = Rows::default();
-        let mut pos = None;
+        let mut pos: Option<usize> = None;
+        let begin = s.out.inputs.len();
         let mut expected = plan.prefix_phase;
+        if let Launch::Charged(link) = launch {
+            let path = s.tape(link, false, None);
+            for &input in &s.out.inputs[path] {
+                if !game.input(input).ok()?.is_empty() {
+                    return None;
+                }
+            }
+            let b = Body::read(&game, true);
+            if b.turns != 63
+                || b.total != 31
+                || game.now() != s.links[link].at
+                || (b.phase() * f64::from(ROW)).round() as u32 != expected
+            {
+                return None;
+            }
+            pos = Some(self.index_of(b)?);
+        }
+        let mut at = game.now();
         for (index, &(Step { beats, rows, phase }, count)) in plan.steps.iter().enumerate() {
             let last = index + 1 == plan.steps.len();
+            // A falling phase can wrap once just before the first rise.
+            // Replay that cut: it lands one row above the usual return.
+            let wrap = falling && !last && phase > expected;
+            // A rotation has no automatic repeat. Its release can make
+            // the next cut while its press still cuts the previous wait.
+            if beats == 1
+                && count == 1
+                && !last
+                && !wrap
+                && phase < ROW
+                && at != game.now()
+                && let Some(i) = pos
+                && rows == 1 << (self.vertices[i].pose.0.y + 3)
+                && self.below(&self.vertices[i]).len() > m
+                && let [.., press, release] = &mut s.out.inputs[begin..]
+                && press.at == release.at
+                && release.edge == KeyEdge::Up
+                && matches!(
+                    release.key,
+                    InputKey::RotateCw | InputKey::RotateCcw | InputKey::Rotate180
+                )
+            {
+                release.at = at;
+                at = Time::from_ticks(at.ticks() + 5);
+                expected = phase;
+                pos = Some(self.below(&self.vertices[i])[m - 1]);
+                continue;
+            }
             let choices = &loops[beats - 1];
+            // When the landing is already above the next shaft, use
+            // the highest certified row with the same cheap climb.
+            let peers = rows & cheapest[beats - 1];
+            let rows = if beats > 1
+                && peers != 0
+                && let Some(i) = pos
+                && peers.ilog2() < (self.vertices[i].pose.0.y + 3) as u32
+            {
+                1 << peers.ilog2()
+            } else {
+                rows
+            };
             let &(_, from, to, ref returns) = choices
                 .iter()
                 .find(|&&(plain, i, _, _)| {
@@ -860,7 +1251,16 @@ impl Graph {
                 .or_else(|| choices.first())?;
             let v = &self.vertices[from];
             let (p, spin, _) = v.pose;
-            if pos.is_none() {
+            let to = if last {
+                ports.iter().find(|&&(i, _)| i == from)?.1
+            } else if wrap {
+                self.below(v)[m * beats - 2]
+            } else {
+                to
+            };
+            if let Launch::Rising(root) = launch
+                && pos.is_none()
+            {
                 let start = self.lead(s, root, plan, from)?;
                 let path = s.tape(start.link, false, None);
                 for &input in &s.out.inputs[path] {
@@ -868,10 +1268,13 @@ impl Graph {
                         return None;
                     }
                 }
+                at = game.now();
             }
             let dt = 5 * beats as u64;
             let mut stamp = |keys: &[InputEvent], at: Time, n: u32| {
-                s.out.inputs.reserve(n as usize * keys.len());
+                if n > 1 {
+                    s.out.inputs.reserve(n as usize * keys.len());
+                }
                 for j in 0..n {
                     let at = Time::from_ticks(at.ticks() + dt * u64::from(j));
                     s.out
@@ -884,40 +1287,48 @@ impl Graph {
                 game.game.active = p;
                 game.spin = spin;
             };
+            // Stamp all taps at their actual times. Consecutive priced
+            // runs can share one clock update until a live probe is due.
+            let scheduled = at != game.now();
             if let Some(i) = pos {
                 let keys = match routes.entry((i, from)) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(self.taps_between(i, from)?)
-                    }
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(taps(i, from)?),
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 };
-                stamp(keys, game.now(), 1);
-                align(&mut game);
+                stamp(keys, at, 1);
+                if !scheduled {
+                    align(&mut game);
+                }
             }
-            let start = game.now().ticks();
-            let row = &self.vertices[to];
-            let y = crate::realtime::fall_step_y(game.falling_y, 1.);
-            let cell = ((y - y.floor()) * f64::from(ROW)).round() as u32;
+            let start = at.ticks();
+            let at_cell = || {
+                let y = crate::realtime::fall_step_y(game.falling_y, 1.);
+                ((y - y.floor()) * f64::from(ROW)).round() as u32 == expected
+            };
             // The chosen row attains the scheduled cells throughout
             // this run. With both counters capped the return taps do
             // not affect the next flight after its first whole step.
-            if phase < ROW && cell == expected && rows & (1 << (p.y + 3)) != 0 {
+            if !wrap && phase < ROW && rows & (1 << (p.y + 3)) != 0 && (scheduled || at_cell()) {
                 if count > 1 {
                     stamp(returns, Time::from_ticks(start + dt), count - 1);
                 }
-                let end = Time::from_ticks(start + dt * u64::from(count));
-                let first =
-                    (crate::rules::GRAVITY_MARGIN + 1).max(game.now().logic_frame_floor() + 1);
-                for frame in first..=end.logic_frame_floor() {
-                    crate::rules::finish_gravity_frame(&mut game.gravity, frame);
-                }
-                game.now = end;
-                game.game.active = row.pose.0;
-                game.spin = super::Spin::None;
-                let base = height_origin(p.piece) - 1. - f64::from(row.pose.0.y);
-                game.falling_y = (base * f64::from(ROW) + f64::from(phase)) / f64::from(ROW);
-                game.grounded = false;
+                at = Time::from_ticks(start + dt * u64::from(count));
             } else {
+                if scheduled {
+                    let first =
+                        (crate::rules::GRAVITY_MARGIN + 1).max(game.now().logic_frame_floor() + 1);
+                    for frame in first..=at.logic_frame_floor() {
+                        crate::rules::finish_gravity_frame(&mut game.gravity, frame);
+                    }
+                    game.now = at;
+                    // Interior cells survive every integral tap translation.
+                    // Restore the launch only when resuming actual motion.
+                    let base = height_origin(p.piece) - 1. - f64::from(p.y);
+                    game.falling_y = (base * f64::from(ROW) + f64::from(expected)) / f64::from(ROW);
+                    game.game.active = p;
+                    game.spin = spin;
+                    game.grounded = false;
+                }
                 for n in 0..count {
                     if n != 0 {
                         stamp(returns, game.now(), 1);
@@ -927,11 +1338,11 @@ impl Graph {
                     if !game.advance_to(at).ok()?.is_empty() {
                         return None;
                     }
-                    let end = if last { *self.below(v).last()? } else { to };
-                    if game.game.active() != self.vertices[end].pose.0 {
+                    if game.game.active() != self.vertices[to].pose.0 {
                         return None;
                     }
                 }
+                at = game.now();
             }
             expected = phase.min(ROW - 1);
             pos = Some(to);

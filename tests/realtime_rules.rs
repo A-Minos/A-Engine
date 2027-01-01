@@ -280,6 +280,59 @@ fn first_locks_use_the_actual_soft_drop_multiplier_and_both_branches() {
 }
 
 #[test]
+fn the_active_t_can_reopen_the_hold_pocket_one_cut_after_unlock() {
+    let mut s = pocket_start(Piece::T);
+    s.game.observable.board = [15, 7, 4, 0, 0, 2, 3, 1, 27, 15];
+    s.game.observable.active.x = 7;
+    s.game.observable.hold = Some(Piece::T);
+    s.handling = Handling {
+        sdf: 39.,
+        ..Handling::default()
+    };
+    s.now = Time::from_ticks(360035);
+    s.gravity = 8.499941666666667;
+    s.falling_y = Some(18.);
+    s.lowest_y = 0;
+    s.locking = Some(29.81);
+    s.lock_resets = 14;
+    s.rotation_resets = 31;
+    s.total_rotations = 31;
+    s.safe_lock_steps = 7;
+    let game = RealtimeGame::restore(s).unwrap();
+
+    // At 8.5 G and 33 turns, the span .3 -> .4 overruns the last
+    // row at x=2. The span .4 -> .5 leaves time to shift right.
+    let target = PieceState {
+        y: -1,
+        ..Piece::T.spawn()
+    };
+    let arrivals = |end| {
+        let mut hits = Vec::new();
+        for lock in game.first_locks_until(Time::from_ticks(end)) {
+            if lock.state != target || lock.spin != Spin::None {
+                continue;
+            }
+            let mut trial = game.clone();
+            let events = lock
+                .inputs
+                .into_iter()
+                .flat_map(|e| trial.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(&events[..], [RuntimeEvent::Locked { at, placement, used_hold, .. }]
+                if *at == lock.at && *used_hold == lock.used_hold
+                    && placement.state == target && placement.spin == Spin::None)
+            );
+            hits.push((lock.at.ticks(), lock.used_hold));
+        }
+        hits.sort_unstable();
+        hits
+    };
+    assert_eq!(arrivals(360074), [(360050, true)]);
+    assert_eq!(arrivals(360075), [(360050, true), (360075, false)]);
+}
+
+#[test]
 fn a_wall_kick_from_an_integer_tests_the_reset_height() {
     // Official core: the T starts against the left wall. The first kick
     // uses 37.1, one row below 37. With the third corner filled the
@@ -924,23 +977,30 @@ fn a_gravity_rise_can_reach_the_third_row_of_a_shaft() {
     ];
     s.grounded = true;
     s.lowest_y = -2;
-    s.gravity = 3.499999;
     s.lock_resets = 15;
-    s.rotation_resets = 63;
     s.total_rotations = 31;
 
-    // Two rows retain .999994 on the first beat. After the rise,
-    // the second beat advances from 3.999994 to 6.000001. One
-    // microcell less, or the same wait before the rise, misses.
-    for (now, y, expected) in [
-        (359945, 17.999994, None),
-        (360045, 17.999993, None),
-        (360045, 17.999994, Some(360055)),
+    for (now, turns, gravity, y, cut, expected) in [
+        // Two rows retain .999994 on the first beat. After the rise,
+        // the second beat advances from 3.999994 to 6.000001.
+        (359945, 63, 3.499999, 17.999994, 359955, None),
+        (360045, 63, 3.499999, 17.999993, 360055, None),
+        (360045, 63, 3.499999, 17.999994, 360055, Some(360055)),
+        // Each missing turn costs .05. At ten microcells per beat,
+        // 5,000 beats reach the grid line; only the next beat crosses.
+        (45, 55, 3.4999, 17.15, 25049, None),
+        (45, 55, 3.4999, 17.15, 25050, Some(25050)),
+        // Losing at most one microcell per cut keeps the one-row
+        // door shut. An uncut fall sets up the third row at the rise.
+        (359900, 55, 3.499995, 17.15, 360054, None),
+        (359900, 55, 3.499995, 17.15, 360055, Some(360055)),
     ] {
         s.now = Time::from_ticks(now);
+        s.rotation_resets = turns;
+        s.gravity = gravity;
         s.falling_y = Some(y);
         let game = RealtimeGame::restore(s.clone()).unwrap();
-        let locks = game.first_locks_until(Time::from_ticks(now + 10));
+        let locks = game.first_locks_until(Time::from_ticks(cut));
         for (x, rot, spin) in [(0, 1, Spin::None), (1, 3, Spin::Mini)] {
             let state = PieceState {
                 piece: Piece::L,
@@ -950,6 +1010,18 @@ fn a_gravity_rise_can_reach_the_third_row_of_a_shaft() {
             };
             let lock = locks.iter().find(|l| l.state == state && l.spin == spin);
             assert_eq!(lock.map(|l| l.at.ticks()), expected, "{now} {y} {spin:?}");
+            if let Some(lock) = lock {
+                let mut trial = game.clone();
+                let events = lock
+                    .inputs
+                    .iter()
+                    .flat_map(|&e| trial.input(e).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(matches!(&events[..],
+                    [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+                        if *at == lock.at && placement.state == state && placement.spin == spin
+                ));
+            }
         }
     }
 }
@@ -1062,6 +1134,97 @@ fn a_wall_kick_or_a_partial_step_can_clear_a_stalled_drop() {
             expected,
             "{turns} {gravity} {height}"
         );
+    }
+}
+
+#[test]
+fn restored_ceiling_locks_use_the_actual_first_probe_and_turns() {
+    for (piece, rot, x, y, height, safe, tick) in [
+        // A half-row from .2 stays in the forbidden row and forces a
+        // lock. Crossing that row leaves hard drop disabled for a beat.
+        (Piece::O, 0, 0, 37, 0.2, 2, 5),
+        (Piece::O, 0, 0, 37, 0.9, 2, 10),
+        (Piece::I, 1, 0, 36, 1., 2, 10),
+        // An in-place turn out of the ceiling need not be reversible.
+        (Piece::T, 1, 3, 37, 1., 0, 0),
+    ] {
+        let mut s = pocket_start(piece);
+        s.game.observable.hold_used = true;
+        s.game.observable.active = PieceState { piece, rot, x, y };
+        s.handling.sdf = 5.;
+        s.handling.may_20g = false;
+        s.handling.safelock = true;
+        s.gravity = 5.;
+        s.lock_resets = 15;
+        s.lowest_y = -1;
+        s.safe_lock_steps = safe;
+        s.falling_y = Some(height);
+        let game = RealtimeGame::restore(s).unwrap();
+        let mut cells = game.ghost().cells();
+        cells.sort_unstable();
+        let mut direct = None;
+        for lock in game.first_locks_until(Time::from_ticks(10)) {
+            let mut actual = lock.state.cells();
+            actual.sort_unstable();
+            if actual == cells && lock.spin == Spin::None {
+                direct = Some(lock.at.ticks());
+            }
+            let mut replay = game.clone();
+            let events = lock
+                .inputs
+                .into_iter()
+                .flat_map(|e| replay.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(matches!(&events[..],
+                [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+                if *at == lock.at && placement.state == lock.state && placement.spin == lock.spin));
+        }
+        assert_eq!(direct, Some(tick), "{piece:?} {height}");
+    }
+}
+
+#[test]
+fn idle_ceiling_waits_keep_spin_and_hold_until_a_fall_can_leave() {
+    let mut s = pocket_start(Piece::O);
+    s.game.observable.active.x = 0;
+    s.game.observable.active.y = 37;
+    s.game.observable.hold = Some(Piece::O);
+    s.handling.may_20g = false;
+    s.handling.safelock = true;
+    s.lock_resets = 15;
+    s.safe_lock_steps = 2;
+    s.spin = Spin::Mini;
+
+    // Idle until unlock preserves the restored Spin. Hold can always
+    // reach all nine columns. A moving soft drop erases Spin and can
+    // shift only if the probe survives contact.
+    for (gravity, height, sdf, low, retained, plain) in [
+        (0., 0.2, 5., -1, 5, None),
+        (0., 0.74999949, 5., -1, 5, None),
+        (0., 0.7499995, 5., -1, 10, Some((10, -1..=7))),
+        (0., 0.2, 41., -1, 10, Some((5, 0..=0))),
+        (0., 0.2, 41., 37, 10, Some((10, -1..=7))),
+        // An uncut eight-beat wait crosses; the next beat unlocks.
+        (0.2, 0.2, 5., -1, 5, Some((45, -1..=7))),
+    ] {
+        s.gravity = gravity;
+        s.falling_y = Some(height);
+        s.handling.sdf = sdf;
+        s.lowest_y = low;
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let mut actual = game
+            .first_locks()
+            .into_iter()
+            .map(|l| (l.used_hold, l.spin, l.at.ticks(), l.state.x))
+            .collect::<Vec<_>>();
+        let mut expected = vec![(false, Spin::Mini, retained, 0)];
+        expected.extend((-1..=7).map(|x| (true, Spin::None, 10, x)));
+        if let Some((tick, columns)) = plain {
+            expected.extend(columns.map(|x| (false, Spin::None, tick, x)));
+        }
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "{gravity} {height} {sdf} {low}");
     }
 }
 
@@ -1423,7 +1586,7 @@ const S_WELL: [u64; 10] = [
 ];
 
 #[test]
-fn the_last_spare_reset_can_keep_an_infinite_drop_alive_in_a_six_row_well() {
+fn surviving_a_six_row_well_depends_on_the_reset_budget_and_the_cut() {
     let mut s = pocket_start(Piece::S);
     s.game.observable.hold_used = true;
     s.game.observable.board = S_WELL;
@@ -1441,19 +1604,17 @@ fn the_last_spare_reset_can_keep_an_infinite_drop_alive_in_a_six_row_well() {
     s.total_rotations = 31;
     s.gravity = 8.;
 
-    // A natural wait raises the phase to .9. Soft drop then descends
-    // six rows in one beat without setting a record. With all resets
-    // spent that same overrun locks at tick 10, before the climb.
-    let end = Time::from_ticks(25);
-    for (resets, expected) in [(14, Some(end)), (15, None)] {
-        s.lock_resets = resets;
-        let mut game = RealtimeGame::restore(s.clone()).unwrap();
-        let found = game.first_locks_until(end).into_iter().find(|l| {
-            let mut cells = l.state.cells();
-            cells.sort_unstable();
-            l.spin == Spin::None && cells == [(7, 16), (7, 17), (8, 15), (8, 16)]
-        });
-        assert_eq!(found.as_ref().map(|l| l.at), expected);
+    let check = |snapshot, cut, expected| {
+        let mut game = RealtimeGame::restore(snapshot).unwrap();
+        let found = game
+            .first_locks_until(Time::from_ticks(cut))
+            .into_iter()
+            .find(|l| {
+                let mut cells = l.state.cells();
+                cells.sort_unstable();
+                l.spin == Spin::None && cells == [(7, 16), (7, 17), (8, 15), (8, 16)]
+            });
+        assert_eq!(found.as_ref().map(|l| l.at.ticks()), expected, "cut {cut}");
         if let Some(lock) = found {
             let events = lock
                 .inputs
@@ -1462,10 +1623,33 @@ fn the_last_spare_reset_can_keep_an_infinite_drop_alive_in_a_six_row_well() {
                 .collect::<Vec<_>>();
             assert!(matches!(&events[..],
                 [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
-                    if *at == end && placement.state == lock.state && placement.spin == Spin::None
+                    if *at == lock.at && placement.state == lock.state && placement.spin == Spin::None
             ));
         }
-    }
+    };
+
+    // A natural wait raises the phase to .9. Soft drop then descends
+    // six rows in one beat without setting a record. With all resets
+    // spent that same overrun locks at tick 10, before the climb.
+    s.lock_resets = 14;
+    check(s.clone(), 25, Some(25));
+    s.lock_resets = 15;
+    check(s.clone(), 25, None);
+
+    // Seven uninterrupted beats cover 5.95 rows, leaving .88 at
+    // the bottom. Cutting after six leaves .03 and the next probe
+    // locks. At tick 360020 the frame boundary forces that split.
+    s.game.observable.board[2] |= 1 << 14;
+    s.game.observable.board[3] |= (1 << 8) | (1 << 11);
+    s.gravity = 8.5;
+    s.falling_y = Some(17.93);
+    check(s.clone(), 45, Some(45));
+    check(s.clone(), 50, Some(45));
+    s.now = Time::from_ticks(360015);
+    check(s.clone(), 360060, Some(360060));
+    s.now = Time::from_ticks(360020);
+    check(s.clone(), 360065, None);
+    check(s, 360070, Some(360070));
 }
 
 #[test]

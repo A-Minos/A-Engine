@@ -59,14 +59,13 @@ private theorem interior {r j : Int} (row : -100 ≤ r ∧ r ≤ 100) (inCell : 
 
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 500000 in
-private theorem whole_row (a : Active w b) (hit : fallStep w b 1 = some c)
-    (loc : c.pose = b.pose.move 0 (-1)) (size : 1 ≤ n ∧ n ≤ 40) :
+private theorem whole_row (v : Reach.Valid w b) (hit : fallStep w b 1 = some c)
+    (down : rows b c = 1) (size : 1 ≤ n ∧ n ≤ 40) :
     batch b.y n = decode ((b.pose.row-1+n)*1000000+cell b) := by
-  have v := Reach.restored a.1 (Window.cell a.good).2.1
   have range : -2 ≤ b.pose.row ∧ b.pose.row ≤ 41 := by
-    have := clear_y _ _ a.1;simp only [Pose.row,Kind.origin];split <;> omega
-  obtain ⟨_,raw,inside,_⟩ := Reach.normalized v.band (by decide) (by decide) hit
-  have row : c.pose.row = b.pose.row+1 := by rw [loc,(row_below _ (clear_y _ _ a.1).1).1]
+    have := clear_y _ _ v.free;simp only [Pose.row,Kind.origin];split <;> omega
+  obtain ⟨_,raw,inside,_,kind⟩ := Reach.normalized v.band (by decide) (by decide) hit
+  have row : c.pose.row = b.pose.row+1 := by unfold rows at down;simp only [Pose.row,kind];omega
   have phase := cell_range b
   cases n with
   | zero => omega
@@ -254,7 +253,8 @@ private theorem free_trip (v : Reach.Valid w s.body) (hit : fallStep w s.body 1 
   split <;> exact free w t _ _ _ one enough
 
 -- The first normalization is exact even for a raw half-cell tie.
-theorem exact_height (a : Active w s.body) (on' : s.done = false) (legal : legalCut s d)
+theorem aligned_height (v : Reach.Valid w s.body) (single : Aligned w s.body)
+    (on' : s.done = false) (legal : legalCut s d)
     (one : 1 ≤ distance w s d) (fit : (distance w s d).units ≤ (Timed.clearance w 41 s.body.pose:Int)*scale)
     (grid : Grid (gravity w s d).body) (kind : (gravity w s d).body.pose.piece = s.body.pose.piece) :
     let q := gravity w s d
@@ -262,7 +262,7 @@ theorem exact_height (a : Active w s.body) (on' : s.done = false) (legal : legal
       projected s.body.pose.row (cell s.body) (distance w s d) := by
   let x := distance w s d
   have lo : (scale:Int) ≤ x.units := by rw [←unit_one];exact one
-  have lim := room _ a.1
+  have lim := room _ v.free
   have space : 0 < Timed.clearance w 41 s.body.pose := by
     change x.units ≤ _ at fit
     simp only [scale,Nat.reducePow] at fit lo;omega
@@ -270,12 +270,7 @@ theorem exact_height (a : Active w s.body) (on' : s.done = false) (legal : legal
     cases hit : grounded w.board s.body.pose
     · rfl
     · rw [Timed.clearance,if_pos hit] at space;omega
-  have v := Reach.restored a.1 (Window.cell a.good).2.1
-  obtain ⟨c,hit,_,_,place⟩ := clear_step a air 1 (by decide) (by decide)
-  have loc := (place.resolve_left fun bad => bad.1 rfl).1
-  have moved : signed s.body.pose.y-signed c.pose.y = 1 := by
-    have := clear_y _ _ v.free
-    rw [loc];simp only [Pose.move,Pose.make];rw [signed_coord _ (by omega) (by omega)];omega
+  obtain ⟨c,hit,moved⟩ := single air
   have endAt := free_trip v hit moved on' legal one fit
   have bounds : 1 ≤ x.floor ∧ x.floor ≤ 40 := by
     change x.units ≤ _ at fit
@@ -284,11 +279,19 @@ theorem exact_height (a : Active w s.body) (on' : s.done = false) (legal : legal
   have size : 1 ≤ x.floor.toNat ∧ x.floor.toNat ≤ 40 := by
     have := Int.toNat_of_nonneg (show 0 ≤ x.floor by omega);omega
   have range : -2 ≤ s.body.pose.row ∧ s.body.pose.row ≤ 41 := by
-    have := clear_y _ _ a.1;simp only [Pose.row,Kind.origin];split <;> omega
-  have cost := measured grid range size (by omega) endAt (whole_row a hit loc size)
+    have := clear_y _ _ v.free;simp only [Pose.row,Kind.origin];split <;> omega
+  have cost := measured grid range size (by omega) endAt (whole_row v hit moved size)
   have diff : s.body.pose.row-1+rows s.body (gravity w s d).body = (gravity w s d).body.pose.row-1 := by
     simp only [rows,Pose.row,kind];omega
   dsimp only;rw [diff];exact cost
+
+theorem exact_height (a : Active w s.body) (on' : s.done = false) (legal : legalCut s d)
+    (one : 1 ≤ distance w s d) (fit : (distance w s d).units ≤ (Timed.clearance w 41 s.body.pose:Int)*scale)
+    (grid : Grid (gravity w s d).body) (kind : (gravity w s d).body.pose.piece = s.body.pose.piece) :
+    let q := gravity w s d
+    (s.body.pose.row-1+rows s.body q.body)*1000000+cell q.body =
+      projected s.body.pose.row (cell s.body) (distance w s d) :=
+  aligned_height (Reach.restored a.1 (Window.cell a.good).2.1) (aligned a) on' legal one fit grid kind
 
 -- The coast opening probe is computed on the real absolute row. At
 -- cell one allow the integer nudge as well as rounding to cell one.

@@ -27,7 +27,8 @@ private theorem Speed.cap (speed : Speed g) : g.units ≤ 4*(scale:Int) :=
 theorem prices (speed : Speed g) :
     100000*(natural g*scale-100000*g.units) ≤ 4991*(scale:Int) ∧
     100000*g.units ≤ (upper g-1)*scale ∧
-    0 ≤ natural g ∧ natural g ≤ 400000 ∧ 1 ≤ upper g-natural g ∧ upper g-natural g ≤ 3 := by
+    0 ≤ natural g ∧ natural g ≤ 400000 ∧ 1 ≤ upper g-natural g ∧ upper g-natural g ≤ 3 ∧
+    100000*(100000*g.units-natural g*scale) ≤ 95011*(scale:Int) := by
   have cap := speed.cap
   have low := speed.1
   have unit : (100000:Scalar).units = 100000*(scale:Int) := by decide
@@ -74,6 +75,12 @@ private theorem rate_bounds (speed : Speed s.gravity)
     simp only [rate,show min s.gravity.units (400*(scale:Int)) = s.gravity.units by omega,
       boost,scale,Nat.reducePow] at one costs small bound ⊢ <;> omega
 
+theorem natural_min (speed : Speed s.gravity) (one : 1 ≤ minimum s.gravity s.body.turns.val) :
+    1000000 ≤ natural s.gravity+boost s.body.turns.val := by
+  have lower := (rate_bounds speed one).2.2.1
+  have price := prices speed
+  simp only [rate,boost,scale,Nat.reducePow] at price lower ⊢;omega
+
 structure Bounds (g : Scalar) (charge n : Nat) (z : Int) : Prop where
   lo : (n:Int)*(natural g+boost charge) ≤ z
   hi : z ≤ (n:Int)*(upper g+boost charge)
@@ -84,7 +91,7 @@ structure Bounds (g : Scalar) (charge n : Nat) (z : Int) : Prop where
 -- the first whole probe. A restored half-cell tie is not charged twice.
 def displacement (b c : Body) := rows b c*1000000+cell c-cell b
 
-private theorem rounded (fly : OrbitEntry.Flight w b c x) :
+theorem rounded (fly : OrbitEntry.Flight w b c x) :
     sharp x.units ≤ displacement b c ∧ displacement b c ≤ -sharp (-x.units)+1 ∧
     ∀ count : Int, -sharp (-x.units) ≤ count*1000000 → displacement b c ≤ count*1000000 := by
   obtain ⟨_,_,k,lo,up,rem⟩ := fly
@@ -128,101 +135,41 @@ theorem physical (speed : Speed s.gravity) (one : 1 ≤ minimum s.gravity s.body
     ⟨speed.1,Int.le_trans (Int.le_of_lt speed.2) (by decide)⟩
   exact bounds speed one (by omega) sample fly
 
-def quarter (g : Scalar) := decide (frac 2501 10000 < g*100000-int (natural g))
+def quarter (g : Scalar) (cost : Int) := decide (frac 2501 10000 < g*100000-int cost)
 
 -- In a long uncut opening the guard leaves at least .25008 cell per
 -- beat after the two binary operations. Even two beats round up.
-private theorem guard_low (speed : Speed s.gravity) (test : quarter s.gravity) :
-    25008*(scale:Int) ≤ 100000*(50000*rate s-
-      (natural s.gravity+boost s.body.turns.val)*scale) := by
+private theorem guard_low (speed : Speed s.gravity) (size : 0 ≤ z ∧ z ≤ 400000)
+    (test : quarter s.gravity z) :
+    25008*(scale:Int) ≤ 100000*(50000*rate s-(z+boost s.body.turns.val)*scale) := by
   let g := s.gravity
   have cap : g.units ≤ 4*(scale:Int) := speed.cap
   have low : 0 ≤ g.units := speed.1
-  have p := prices speed
-  have size : 0 ≤ natural g ∧ natural g ≤ 400000 := ⟨p.2.2.1,p.2.2.2.1⟩
   have unit : (100000:Scalar).units = 100000*(scale:Int) := by decide
   have prod := precision (g.units*(100000:Scalar).units) scale (by decide)
     (by simp only [unit,scale,Nat.reducePow] at cap ⊢;omega)
   change _ ≤ (g*100000).units*scale ∧ (g*100000).units*scale ≤ _ at prod
   rw [unit] at prod
-  have sub := precision ((g*100000).units-(int (natural g)).units) 1 (by decide)
+  have sub := precision ((g*100000).units-(int z).units) 1 (by decide)
     (by rw [integral _ (by omega) (by omega)]
         simp only [scale,quantum,Nat.reducePow] at prod cap ⊢;omega)
-  change _ ≤ (g*100000-int (natural g)).units*1 ∧ (g*100000-int (natural g)).units*1 ≤ _ at sub
+  change _ ≤ (g*100000-int z).units*1 ∧ (g*100000-int z).units*1 ≤ _ at sub
   rw [integral _ (by omega) (by omega)] at sub
-  have guard : (frac 2501 10000).units < (g*100000-int (natural g)).units := of_decide_eq_true test
+  have guard : (frac 2501 10000).units < (g*100000-int z).units := of_decide_eq_true test
   have slack : 250099*(scale:Int) ≤ 1000000*(frac 2501 10000).units := by decide
   simp only [rate,boost,g,scale,quantum,Nat.reducePow] at cap prod sub guard slack ⊢;omega
 
-theorem extra (speed : Speed s.gravity) (test : quarter s.gravity)
+theorem extra (speed : Speed s.gravity) (size : 0 ≤ z ∧ z ≤ 400000) (test : quarter s.gravity z)
     (aligned : s.now.val%5 = 0) (legal : legalCut s d) (plain : s.soft = false)
     (long : 2 ≤ d.val+1) (fly : OrbitEntry.Flight w s.body c (distance w s d)) :
-    (d.val+1:Int)*(natural s.gravity+boost s.body.turns.val) < displacement s.body c := by
+    (d.val+1:Int)*(z+boost s.body.turns.val) < displacement s.body c := by
   have sample := travel_error (w:=w) aligned legal plain
     ⟨speed.1,Int.le_trans (Int.le_of_lt speed.2) (by decide)⟩
-  have amt := Int.mul_le_mul_of_nonneg_left (guard_low speed test) (show 0 ≤ (d.val+1:Int) by omega)
+  have amt := Int.mul_le_mul_of_nonneg_left (guard_low speed size test) (show 0 ≤ (d.val+1:Int) by omega)
   rw [Int.mul_left_comm (d.val+1:Int) 100000,Int.mul_sub,Int.mul_left_comm (d.val+1:Int) 50000,
-    ←Int.mul_assoc (d.val+1:Int) (natural s.gravity+boost s.body.turns.val) (scale:Int)] at amt
+    ←Int.mul_assoc (d.val+1:Int) (z+boost s.body.turns.val) (scale:Int)] at amt
   apply Int.lt_of_lt_of_le _ (rounded fly).1
   simp only [sharp,scale,Nat.reducePow] at amt sample ⊢;omega
-
--- Ceil the integer interpolation: if the wait has even one surplus
--- microcell, put it on the first virtual beat. This is not an extra
--- nudge; the two physical endpoints remain unchanged.
-def point (b c : Body) (n i : Nat) := cell b - ((i:Int)*(-displacement b c))/(n:Int)
-
-private theorem floor_portion {lo hi : Int} (size : 0 < n) (lower : (n:Int)*lo ≤ z)
-    (upper : z ≤ (n:Int)*hi) (i : Nat) :
-    let diff := ((↑(i+1:Nat):Int)*z)/(n:Int)-((i:Int)*z)/(n:Int)
-    lo ≤ diff ∧ diff ≤ hi := by
-  have pos : 0 < (n:Int) := by omega
-  let q := (i:Int)*z/(n:Int)
-  have left := (Int.le_ediv_iff_mul_le pos).mp (Int.le_refl q)
-  have right := (Int.ediv_lt_iff_lt_mul pos).mp (show (i:Int)*z/(n:Int) < q+1 by dsimp only [q];omega)
-  have small : q+lo ≤ ((↑(i+1:Nat):Int)*z)/(n:Int) := by
-    apply (Int.le_ediv_iff_mul_le pos).mpr
-    rw [Int.add_mul,Int.mul_comm lo,Int.ofNat_succ,Int.add_mul,Int.one_mul];omega
-  have large : ((↑(i+1:Nat):Int)*z)/(n:Int) < q+1+hi := by
-    apply (Int.ediv_lt_iff_lt_mul pos).mpr
-    rw [Int.add_mul,Int.mul_comm hi,Int.ofNat_succ,Int.add_mul (i:Int),Int.one_mul];omega
-  dsimp only [q] at small large ⊢;omega
-
-private theorem portion {lo hi : Int} (size : 0 < n) (lower : (n:Int)*lo ≤ z)
-    (upper : z ≤ (n:Int)*hi) (i : Nat) :
-    let diff := ((i:Int)*(-z))/(n:Int)-((↑(i+1:Nat):Int)*(-z))/(n:Int)
-    lo ≤ diff ∧ diff ≤ hi := by
-  have h := floor_portion (z:=-z) (lo:=-hi) (hi:=-lo) size
-    (by rw [Int.mul_neg];omega) (by rw [Int.mul_neg];omega) i
-  dsimp only at h ⊢;omega
-
-theorem opening_surplus (size : 0 < n) (plus : (n:Int)*z < displacement b c) :
-    cell b+z+1 ≤ point b c n 1 := by
-  have early := (Int.ediv_lt_iff_lt_mul (show 0 < (n:Int) by omega)).mpr
-    (show -displacement b c < -z*(n:Int) by rw [Int.neg_mul,Int.mul_comm];omega)
-  simp only [point,Int.ofNat_one,Int.one_mul];omega
-
-theorem endpoints (b c : Body) (pos : 0 < n) :
-    point b c n 0 = cell b ∧ point b c n n = rows b c*1000000+cell c := by
-  have zero : point b c n 0 = cell b := by simp [point]
-  have plus (v : Int) : (n:Int)*v/(n:Int) = v := by
-    have p : 0 < (n:Int) := by omega
-    have lo := (Int.le_ediv_iff_mul_le p).mpr (Int.le_refl (v*n))
-    have hi := (Int.ediv_lt_iff_lt_mul p).mpr (show v*n < (v+1)*n by
-      rw [Int.add_mul,Int.one_mul];omega)
-    rw [Int.mul_comm];omega
-  refine ⟨zero,?_⟩
-  rw [point,plus];unfold displacement;omega
-
-theorem interpolate (bound : Bounds g charge n (displacement b c)) (size : 0 < n) (i : Nat) :
-    Bounds g charge 1 (point b c n (i+1)-point b c n i) := by
-  have price := portion size bound.lo bound.hi i
-  have down := (portion size bound.down bound.hi i).1
-  dsimp only [point] at price down ⊢
-  refine ⟨by simp only [Int.ofNat_one,Int.one_mul];omega,
-    by simp only [Int.ofNat_one,Int.one_mul];omega,by omega,?_⟩
-  intro narrow
-  have := (portion size bound.down (bound.stop narrow) i).2
-  omega
 
 -- The band is relative to the .05 lattice, not the row. The lower
 -- endpoint can wrap many times; keep the accumulated spread intact.
@@ -233,8 +180,8 @@ structure Band where
 def opening (b : Body) : Band :=
   ⟨OrbitEntry.lower b%50000,OrbitEntry.upper b-OrbitEntry.lower b⟩
 
-def Band.next (r : Band) (g : Scalar) : Band :=
-  ⟨(r.residue+natural g)%50000,r.spread+(upper g-natural g)⟩
+def Band.next (r : Band) (g : Scalar) (cost : Int) : Band :=
+  ⟨(r.residue+cost)%50000,r.spread+(upper g-cost)⟩
 
 def Band.floor (r : Band) := if r.residue+r.spread < 50000 then r.residue else 0
 
@@ -318,17 +265,16 @@ def Label.covers (a b : Label) := a.phase ≤ b.phase ∧ a.turns ≤ b.turns
 -- Both operations preceding the saturating subtraction fit in u32.
 -- The .05 contribution uses the non-wrapping part of the turn lane.
 theorem Label.range (a : Label) (cell : 0 ≤ a.phase ∧ a.phase < 1000000)
-    (charge : 30 < a.turns ∧ a.turns ≤ 63) (speed : Speed g) :
+    (charge : 30 < a.turns ∧ a.turns ≤ 63) (cost : 0 ≤ z ∧ z ≤ 400000) :
     0 ≤ a.key ∧ a.key < 64000000 ∧
-    0 ≤ a.phase+natural g+boost a.turns ∧ a.phase+natural g+boost a.turns < 3050000 := by
-  have := prices speed
+    0 ≤ a.phase+z+boost a.turns ∧ a.phase+z+boost a.turns < 3050000 := by
   unfold Label.key boost;omega
 
 def Label.tap (a : Label) (z q : Target) : Label :=
   ⟨a.phase,if q.pose.rot = z.pose.rot then a.turns else min 63 (a.turns+1)⟩
 
-def Label.fall (a : Label) (g : Scalar) (r : Band) (j : Nat) : Label :=
-  ⟨max 0 (max (r.next g).floor (a.phase+natural g+boost a.turns-(j:Int)*1000000)),a.turns⟩
+def Label.fall (a : Label) (g : Scalar) (cost : Int) (r : Band) (j : Nat) : Label :=
+  ⟨max 0 (max (r.next g cost).floor (a.phase+cost+boost a.turns-(j:Int)*1000000)),a.turns⟩
 
 variable {a l f : Label}
 
@@ -342,22 +288,22 @@ theorem Label.covers.tap (order : a.covers l) (z q : Target) :
     (a.tap z q).covers (l.tap z q) := by
   dsimp only [Label.covers,Label.tap] at order ⊢;split <;> omega
 
-theorem Label.covers.fall (order : a.covers l) (g : Scalar) (r : Band) (j : Nat) :
-    (a.fall g r j).covers (l.fall g r j) := by
+theorem Label.covers.fall (order : a.covers l) (g : Scalar) (cost : Int) (r : Band) (j : Nat) :
+    (a.fall g cost r j).covers (l.fall g cost r j) := by
   dsimp only [Label.covers,Label.fall,boost] at order ⊢;omega
 
 -- A virtual cut may have phase zero; only the actual wait endpoint
 -- is nudged. Both the row and the boost disappear modulo 50000.
 theorem project (track : r.tracks p) (dest : 0 ≤ y)
-    (movement : Bounds g charge 1 (y-p+(j:Int)*1000000)) (bonus : Int)
-    (paid : natural g+boost charge+bonus ≤ y-p+(j:Int)*1000000) :
-    (r.next g).tracks y ∧ ((Label.mk (p+bonus) charge).fall g r j).covers ⟨y,charge⟩ := by
-  obtain ⟨lo,hi,_,_⟩ := movement
-  obtain ⟨_,_,e,pos,le,eq⟩ := track
-  have after : (r.next g).tracks y := by
+    (movement : Bounds g charge 1 (y-p+(j:Int)*1000000)) {cost bonus : Int} (pos : 0 ≤ bonus)
+    (paid : cost+boost charge+bonus ≤ y-p+(j:Int)*1000000) :
+    (r.next g cost).tracks y ∧ ((Label.mk (p+bonus) charge).fall g cost r j).covers ⟨y,charge⟩ := by
+  have hi := movement.hi
+  obtain ⟨_,_,e,nonneg,le,eq⟩ := track
+  have after : (r.next g cost).tracks y := by
     refine ⟨by dsimp only [Band.next];omega,by dsimp only [Band.next];omega,
-      e+(y-p+(j:Int)*1000000-(natural g+boost charge)),?_,?_,?_⟩ <;>
-      simp only [Int.ofNat_one,Int.one_mul,Band.next,boost] at lo hi ⊢ <;> omega
+      e+(y-p+(j:Int)*1000000-(cost+boost charge)),?_,?_,?_⟩ <;>
+      simp only [Int.ofNat_one,Int.one_mul,Band.next,boost] at paid hi ⊢ <;> omega
   have floor := after.floor_le dest
   refine ⟨after,?_⟩
   dsimp only [Label.fall,Label.covers];omega

@@ -251,10 +251,13 @@ private theorem At.flight (h : At p s t) (start : Start w root last)
     layout.vertex q.target ∧ (layout.productive q.target → Tracked p q (t+(d.val+1))) ∧
       (0 < t+(d.val+1) → Grid q.body) := by
   have speed : Speed s.gravity := ⟨h.pos start,by rw [h.rate];exact start.peak _ (by omega)⟩
-  have bound : Bounds s.gravity s.body.turns.val (d.val+1) (displacement s.body q.body) :=
-    physical speed (h.minimum start) h.aligned legal plain fly
+  have frame : (here root+t)%10+(d.val+1) ≤ 10 := by
+    rw [←h.clock]
+    have le := of_decide_eq_true ((Bool.and_eq_true ..).mp legal).1
+    unfold endTick at le;unfold here;omega
+  have plan := CoastSplit.budget speed h.rate (h.minimum start) frame h.aligned legal plain fly
   have down : 0 < rows s.body q.body := by
-    have paid := bound.down
+    have paid := plan.physical.down
     have := cell_range s.body;have := cell_range q.body
     unfold displacement at paid;omega
   obtain ⟨place,vertex⟩ := ray down
@@ -272,19 +275,13 @@ private theorem At.flight (h : At p s t) (start : Start w root last)
   have paid := first_cost h.valid hit
   unfold rows at fall
   obtain ⟨track,quoted⟩ := (h.phase prior).price start (by omega)
-  have frame : (here root+t)%10+(d.val+1) ≤ 10 := by
-    rw [←h.clock]
-    have le := of_decide_eq_true ((Bool.and_eq_true ..).mp legal).1
-    unfold endTick at le;unfold here;omega
-  have opening : natural s.gravity+boost s.body.turns.val+
+  have opening : CoastPrefix.debit root t+boost s.body.turns.val+
       CoastOpening.bonus root t s.target ⟨cell s.body,s.body.turns.val⟩ ≤
-      point s.body q.body (d.val+1) 1-cell s.body := by
+      CoastSplit.cut root t s.body q.body (d.val+1) 1-cell s.body := by
     subst q
     exact CoastOpening.opening_price h.valid single h.live h.aligned plain speed legal (h.one start legal)
-      fits fly kind (h.first start) bound
-  rw [h.rate] at bound opening speed
-  obtain ⟨after,observed⟩ := quoted.uncut track (by omega) limit frame bound (by omega)
-    opening speed room h.vertex dest
+      fits fly kind (h.first start) plan
+  obtain ⟨after,observed⟩ := quoted.uncut track limit plan opening room h.vertex dest
   rw [←place] at after
   exact Or.inr ⟨fly.1,observed,after.weaken ⟨Int.le_refl _,turns⟩⟩
 
@@ -527,9 +524,9 @@ theorem calibration :
     let long := gravity w s 1
     let first := gravity w s 0
     let split := gravity w first 0
-    let next := (Label.mk (OrbitEntry.lower s.body) 55).fall s.gravity (opening s.body) 2
+    let next := (Label.mk (OrbitEntry.lower s.body) 55).fall s.gravity (CoastPrefix.debit s 0) (opening s.body) 2
     long.done = false ∧ split.done = false ∧ rows s.body long.body = 3 ∧
-      point s.body long.body 2 1 = 2000000 ∧ next.phase = 0 ∧
+      CoastSplit.cut s 0 s.body long.body 2 1 = 2000000 ∧ next.phase = 0 ∧
       cell first.body = 1 ∧ cell long.body = 500000 ∧ cell split.body = 500001 := by
   dsimp only;decide
 

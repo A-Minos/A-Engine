@@ -136,6 +136,48 @@ fn spends_phase(g: &super::RealtimeGame, cut: u64, turns: u8, cell: u32, floor: 
 }
 
 impl super::Graph {
+    // An immune tap translates the raw height by whole rows. The first
+    // successful double probe of an instant shift needs two free rows
+    // and lands on cell one. A blocked attempt is just a plain shift.
+    // Keep those raw parents beyond all priced layers: the same pose
+    // and charge can recur after the slam with a different phase.
+    pub(super) fn double_slams(
+        &self,
+        turns: u8,
+        raw: usize,
+        prev: &mut [usize],
+    ) -> Vec<(u32, u8, usize, usize)> {
+        let mut seeds = Vec::new();
+        if !self.boundary {
+            return seeds;
+        }
+        prev[raw..].fill(usize::MAX);
+        let mut queue = VecDeque::from([(0usize, turns, 0usize)]);
+        while let Some((i, charge, parent)) = queue.pop_front() {
+            if prev[raw + i] != usize::MAX {
+                continue;
+            }
+            prev[raw + i] = parent;
+            let slot = if i == 0 { 0 } else { raw + i };
+            let v = &self.vertices[i];
+            for &(j, edge) in self.exits(v) {
+                let j = usize::from(j);
+                if matches!(edge, Edge::Slam) {
+                    if self.vertices[j].pose.0.y + 1 < v.pose.0.y {
+                        seeds.push((1, charge, j, slot));
+                    }
+                } else if prev[raw + j] == usize::MAX {
+                    if matches!(edge, Edge::Shift) {
+                        queue.push_front((j, charge, slot));
+                    } else {
+                        queue.push_back((j, (charge + 1).min(63), slot));
+                    }
+                }
+            }
+        }
+        seeds
+    }
+
     // Before pricing individual cuts, try the same test at full charge
     // over the entire query. Grant all other falls, including contacts
     // and approaches that could have cleared their boost at a new low.
@@ -342,6 +384,27 @@ impl super::Graph {
 }
 
 impl Slice<'_> {
+    // The unlock cut is already settled. A slam can shed the inherited
+    // charge before a climb through two one-row contacts.
+    pub(in super::super) fn try_reset(&self, search: &mut super::super::Search<'_>, cut: usize) {
+        if self.first_slam != Some(0) || self.game.gravity >= 10. {
+            return;
+        }
+        // A mixed batch can share the cells, not the opening. Try the
+        // replacement from spawn; a miss leaves both branches pending.
+        let hold_first = !self.game.game.hold_used() && search.possible.iter().any(|key| key.0);
+        if cut == 3 && (hold_first || !super::charged_rim(super::Body::read(self.game, true))) {
+            return;
+        }
+        if self.safety || hold_first {
+            self.pair_flight(
+                search,
+                0,
+                cut,
+                &super::aperture::Chamber::Record { hold_first },
+            );
+        }
+    }
     // Use the one-beat cone as a cut in the graph. Check its boundary
     // and the terminal boundary directly: even a geometric shortcut to
     // support can be closed by the reset cap.
@@ -616,27 +679,53 @@ impl Slice<'_> {
         !recharge && second + u32::from(inherited.saturating_sub(30)) * super::TURN_STEP >= 2 * ROW
     }
 
-    // When full charge skips every entrance, a route without a new
-    // record must enter before saturation. Remove the clock, but keep
-    // the minimum phase at each charge: a larger phase might reach an
-    // extra row, so grant every row in the segment's full range.
-    fn before_full(&self, cut: usize, cell: u32) -> bool {
+    // Remove the clock, keeping the minimum phase at each charge.
+    // A larger phase might reach an extra row, so grant every row in
+    // the segment's full range. Only keep saturated routes when the
+    // caller hasn't already ruled out all entrances at full charge.
+    pub(super) fn charge_entry(
+        &self,
+        cut: usize,
+        cell: u32,
+        slams: &[(u32, u8, usize, usize)],
+        saturated: bool,
+    ) -> bool {
         use super::{ROW, TURN_STEP};
         let g = self.game;
         let graph = self.graph;
+        let mut full_loss = 0;
+        if graph.boundary {
+            // Include half a microcell for the last partial step. A
+            // frame rise in this window can only open a third row at
+            // full charge, never one turn below it.
+            let short = (2. - super::minimum_probe(g.gravity, 63)) * f64::from(ROW);
+            full_loss = (short + 0.5001).ceil() as u32;
+            let mut clock = g.clock();
+            clock.advance((cut - 1) as u16);
+            if saturated && clock.gravity >= 3.5 || cut as u32 * full_loss > TURN_STEP {
+                return true;
+            }
+        }
         let mut phase = vec![ROW; graph.len()];
         let mut next = phase.clone();
         phase[0] = cell;
         let mut stack = vec![0];
         let total = g.total_rotations.min(31) as u8;
-        for turns in g.rotation_resets..63 {
+        for turns in g.rotation_resets..63 + u8::from(saturated) {
+            for &(_, speed, i, _) in slams {
+                if speed == turns && phase[i] > 1 {
+                    phase[i] = 1;
+                    stack.push(i);
+                }
+            }
+            let loss = full_loss + u32::from(63 - turns) * TURN_STEP;
             let boost = u32::from(turns.saturating_sub(30)) * TURN_STEP;
             let fresh = total + (turns - g.rotation_resets) <= 30;
             while let Some(i) = stack.pop() {
                 if self.levels[0].get(i) != Need::NEVER {
                     return true;
                 }
-                if self.limit(i, cut) < Some(turns) {
+                if !graph.boundary && self.limit(i, cut) < Some(turns) {
                     continue;
                 }
                 let v = &graph.vertices[i];
@@ -649,7 +738,7 @@ impl Slice<'_> {
                 };
                 for &(j, e) in graph.exits(v) {
                     let j = usize::from(j);
-                    if matches!(e, Edge::Turn | Edge::Kick) {
+                    if turns < 63 && matches!(e, Edge::Turn | Edge::Kick) {
                         let reset = fresh && matches!(e, Edge::Kick);
                         next[j] = next[j].min(if reset { ROW / 10 } else { from });
                     } else {
@@ -658,6 +747,23 @@ impl Slice<'_> {
                 }
                 let ray = graph.below(v);
                 let Some(&bottom) = ray.last() else { continue };
+                if graph.boundary {
+                    // At most two rows per beat on a productive route.
+                    // After saturation, carry the phase unchanged over
+                    // even falls and charge the entire window's possible
+                    // shortfall only at the next odd one. This also keeps
+                    // a saturated climb from improving forever in a loop.
+                    for (n, &j) in ray.iter().enumerate() {
+                        let rows = n as u32 + 1;
+                        let deficit = if turns < 63 {
+                            rows.div_ceil(2) * loss
+                        } else {
+                            (rows % 2) * cut as u32 * loss
+                        };
+                        offer(j, (from + rows % 2 * ROW).saturating_sub(deficit).max(1));
+                    }
+                    continue;
+                }
                 // Even if the excess would lock, grant the blocked
                 // probe. Its successful steps preserved the fraction.
                 offer(bottom, from);
@@ -674,9 +780,21 @@ impl Slice<'_> {
                     }
                 }
             }
-            phase.fill(ROW);
-            std::mem::swap(&mut phase, &mut next);
-            stack.extend(self.active.iter().copied().filter(|&i| phase[i] < ROW));
+            if graph.boundary {
+                // Every earlier charge grants the same rays and at
+                // least as much loss, even on the last turn: the whole
+                // saturated allowance fits in one boost step.
+                for (i, &p) in next.iter().enumerate() {
+                    if p < phase[i] {
+                        phase[i] = p;
+                        stack.push(i);
+                    }
+                }
+            } else {
+                phase.fill(ROW);
+                std::mem::swap(&mut phase, &mut next);
+                stack.extend(self.active.iter().copied().filter(|&i| phase[i] < ROW));
+            }
         }
         false
     }
@@ -918,7 +1036,7 @@ impl Slice<'_> {
             && skips_air(g, phase, (2. - full) * f64::from(ROW), cut as u64)
             && self.shaft_floor().is_some_and(|low| low >= root.low)
         {
-            return self.before_full(cut, lo);
+            return self.charge_entry(cut, lo, &[], false);
         }
         self.fed(launches)
     }

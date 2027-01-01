@@ -14,11 +14,11 @@ open TurnTravel (row)
 variable {w : World} {root : State} {t n i j charge last : Nat} {z q : Target}
   {b c : Body} {a l : Label} {wanted : Spatial.Signature → Prop}
 
-def rate (root : State) (t : Nat) := OrbitSchedule.rateAt root (here root+t)
+open CoastPrefix (debit rate_inside)
 
 def band (root : State) : Nat → CoastLine.Band
   | 0 => opening root.body
-  | t+1 => (band root t).next (rate root t)
+  | t+1 => (band root t).next (rate root t) (debit root t)
 
 -- The usual 20-beat prefix can see at most two additions to its
 -- binary64 gravity, even when the first beat ends on a frame boundary.
@@ -105,7 +105,7 @@ theorem band_width (valid : Reach.Valid w root.body) (speed : ∀ i, i < t → S
     dsimp only [band,opening,OrbitEntry.upper,OrbitEntry.lower];omega
   | succ i ih =>
     have prior := ih (fun j early => speed j (by omega))
-    have prices := CoastLine.prices (speed i (by omega))
+    have prices := CoastPrefix.width (speed i (by omega))
     rw [band];dsimp only [CoastLine.Band.next] at prior ⊢;omega
 
 def bottom (w : World) (z : Target) := row z (Timed.clearance w 41 z.pose)
@@ -222,7 +222,7 @@ structure Wave (layout : Layout w root wanted) (last : Nat) where
     Tap w z q → Covered marks last t q (l.tap z q)
   wait : ∀ t z l j, t < last → marks t z l → layout.productive (row z j) →
     (1 ≤ j ∧ j ≤ (band root t).limit (rate root t)) → j ≤ Timed.clearance w 41 z.pose →
-    let v := (CoastOpening.charge root t z l).fall (rate root t) (band root t) j
+    let v := (CoastOpening.charge root t z l).fall (rate root t) (debit root t) (band root t) j
     v.phase < 1000000 → ¬layout.gate (row z j) ∧ Covered marks last (t+1) (row z j) v
 
 variable {p : Wave layout last}
@@ -353,7 +353,7 @@ def Wave.of_flood (b : Nat → Bucket)
       Tap w z q → (b t).offered q (l.tap z q))
     (falls : ∀ t z l j, t < last → (b t).expanded z l → layout.productive (row z j) →
       (1 ≤ j ∧ j ≤ (band root t).limit (rate root t)) → j ≤ Timed.clearance w 41 z.pose →
-      let v := (CoastOpening.charge root t z l).fall (rate root t) (band root t) j
+      let v := (CoastOpening.charge root t z l).fall (rate root t) (debit root t) (band root t) j
       v.phase < 1000000 → ¬layout.gate (row z j) ∧ (t+1 < last → (b (t+1)).offered (row z j) v)) :
     Wave layout last := by
   have covered (t z l) (early : t < last) (offer : (b t).offered z l) :
@@ -389,99 +389,90 @@ theorem Outside.wait {x y : Int} (h : Outside p t z ⟨x,charge⟩) (time : t < 
     (kept : layout.productive (row z j)) (track : (band root t).tracks x) (range : 0 ≤ y ∧ y < 1000000)
     (distance : 1 ≤ j ∧ j ≤ (band root t).limit (rate root t)) (fits : j ≤ Timed.clearance w 41 z.pose)
     (step : Bounds (rate root t) charge 1 (y-x+(j:Int)*1000000))
-    (surcharge : natural (rate root t)+boost charge+CoastOpening.bonus root t z ⟨x,charge⟩ ≤
+    (surcharge : debit root t+boost charge+CoastOpening.bonus root t z ⟨x,charge⟩ ≤
       y-x+(j:Int)*1000000) :
     Outside p (t+1) (row z j) ⟨y,charge⟩ ∧ (band root (t+1)).tracks y := by
   obtain ⟨l,mark,low⟩ := h.2 time
-  obtain ⟨next,upper⟩ := CoastLine.project track range.1 step _ surcharge
+  obtain ⟨next,upper⟩ := CoastLine.project track range.1 step (by unfold CoastOpening.bonus;split <;> omega) surcharge
   have cost := (CoastOpening.ordered low root t z (rate root t) (band root t) j).trans upper
   have keep := p.wait t z l j time mark kept distance fits (Int.lt_of_le_of_lt cost.1 range.2)
   exact ⟨Outside.weaken (p:=p) keep cost,next⟩
 
-private def crossed (b c : Body) (n i : Nat) := (point b c n i/1000000).toNat
-private def phase (b c : Body) (n i : Nat) := point b c n i%1000000
-
-private theorem point_le (bound : Bounds (rate root t) charge n (displacement b c))
-    (size : 0 < n) (order : i ≤ j) : point b c n i ≤ point b c n j := by
+private theorem point_le (budget : CoastSplit.Budget root t b c n) (order : i ≤ j) (inside : j ≤ n) :
+    CoastSplit.cut root t b c n i ≤ CoastSplit.cut root t b c n j := by
   induction order with
   | refl => exact Int.le_refl _
   | @step j _ ih =>
-    have down := (interpolate bound size j).down
-    change point b c n i ≤ point b c n (j+1);omega
+    have old := ih (by omega)
+    have down := (CoastSplit.interpolate budget (show j < n by omega)).1.down
+    change CoastSplit.cut root t b c n i ≤ CoastSplit.cut root t b c n (j+1);omega
 
-private theorem index (bound : Bounds (rate root t) charge n (displacement b c))
-    (size : 0 < n) (i : Nat) : (crossed b c n i:Int) = point b c n i/1000000 := by
-  have start := point_le bound size (Nat.zero_le i)
-  rw [(endpoints b c size).1] at start
-  have := cell_range b
-  exact Int.toNat_of_nonneg (by omega)
-
--- Every virtual cut before the end of a legal uncut wait still sees
--- the same gravity, including the last beat before a frame update.
-private theorem rate_inside (frame : (here root+t)%10+n ≤ 10) (early : i < n) :
-    rate root (t+i) = rate root t := by
-  unfold rate OrbitSchedule.rateAt
-  rw [show (here root+(t+i))/10 = (here root+t)/10 by omega]
-
-theorem Outside.uncut (h : Outside p t z ⟨cell b,charge⟩) (track : (band root t).tracks (cell b))
-    (size : 0 < n) (end' : t+n ≤ last) (frame : (here root+t)%10+n ≤ 10)
-    (bound : Bounds (rate root t) charge n (displacement b c)) (cap : charge ≤ 63)
-    (opening : natural (rate root t)+boost charge+CoastOpening.bonus root t z ⟨cell b,charge⟩ ≤
-      point b c n 1-cell b) (speed : Speed (rate root t))
+theorem Outside.uncut (h : Outside p t z ⟨cell b,b.turns.val⟩) (track : (band root t).tracks (cell b))
+    (end' : t+n ≤ last) (budget : CoastSplit.Budget root t b c n)
+    (opening : debit root t+boost b.turns.val+CoastOpening.bonus root t z ⟨cell b,b.turns.val⟩ ≤
+      CoastSplit.cut root t b c n 1-cell b)
     (room : rows b c ≤ (Timed.clearance w 41 z.pose:Int)) (vertex : layout.vertex z)
     (paid : layout.productive (row z (rows b c).toNat)) :
-    Outside p (t+n) (row z (rows b c).toNat) ⟨cell c,charge⟩ ∧ (band root (t+n)).tracks (cell c) := by
-  have start := (endpoints b c size).1
-  have stop := (endpoints b c size).2
+    Outside p (t+n) (row z (rows b c).toNat) ⟨cell c,b.turns.val⟩ ∧ (band root (t+n)).tracks (cell c) := by
+  let point := CoastSplit.cut root t b c n
+  let crossed := fun i => (point i/1000000).toNat
+  let phase := fun i => point i%1000000
+  have start : point 0 = cell b := (CoastSplit.endpoints budget).1
+  have stop : point n = rows b c*1000000+cell c := (CoastSplit.endpoints budget).2
   have x := cell_range b
   have y := cell_range c
-  have atTop : crossed b c n 0 = 0 := by have := index bound size 0;omega
-  have initial : phase b c n 0 = cell b := by unfold phase;omega
+  have index (i : Nat) (early : i ≤ n) : (crossed i:Int) = point i/1000000 := by
+    have order : point 0 ≤ point i := point_le budget (Nat.zero_le _) early
+    exact Int.toNat_of_nonneg (by omega)
+  have atTop : crossed 0 = 0 := by have := index 0 (Nat.zero_le _);omega
+  have initial : phase 0 = cell b := by dsimp only [phase];omega
   have all (i : Nat) (early : i ≤ n) :
-      Outside p (t+i) (row z (crossed b c n i)) ⟨phase b c n i,charge⟩ ∧
-      (band root (t+i)).tracks (phase b c n i) := by
+      Outside p (t+i) (row z (crossed i)) ⟨phase i,b.turns.val⟩ ∧
+      (band root (t+i)).tracks (phase i) := by
     induction i with
     | zero =>
       rw [atTop,initial];exact ⟨h,track⟩
     | succ i ih =>
       obtain ⟨pre,banded⟩ := ih (by omega)
-      let first := crossed b c n i
-      let next := crossed b c n (i+1)
+      let first := crossed i
+      let next := crossed (i+1)
       let count := next-first
-      have ix : (first:Int) = point b c n i/1000000 := index bound size i
-      have iy : (next:Int) = point b c n (i+1)/1000000 := index bound size _
-      have price := interpolate bound size i
-      have moved := CoastLine.Band.tracks.reaches (p:=point b c n i) banded speed cap price
+      have ix : (first:Int) = point i/1000000 := index i (by omega)
+      have iy : (next:Int) = point (i+1)/1000000 := index (i+1) early
+      obtain ⟨price,lower⟩ := CoastSplit.interpolate budget (show i < n by omega)
+      change Bounds (rate root t) b.turns.val 1 (point (i+1)-point i) at price
+      have moved := CoastLine.Band.tracks.reaches (p:=point i) banded budget.speed (by omega) price
+      have same := rate_inside budget.frame (show i < n by omega)
       have length : 1 ≤ count ∧ count ≤ (band root (t+i)).limit (rate root (t+i)) := by
-        rw [rate_inside frame (show i < n by omega)];dsimp only [count];omega
+        rw [same];dsimp only [count];omega
       have rowsEq : first+count = next := by dsimp only [count];omega
-      have enough := point_le bound size (show i+1 ≤ n by omega)
+      have enough : point (i+1) ≤ point n := point_le budget early (Nat.le_refl _)
       have fit : count ≤ Timed.clearance w 41 (row z first).pose := by
         have less := OrbitFrame.remainder (w:=w) z first (count-1) 41 (Nat.le_refl _) (by omega)
         omega
-      have shift : phase b c n (i+1)-phase b c n i+(count:Int)*1000000 =
-          point b c n (i+1)-point b c n i := by unfold phase;omega
-      rw [←shift,←rate_inside frame (show i < n by omega)] at price
+      have shift : phase (i+1)-phase i+(count:Int)*1000000 = point (i+1)-point i := by
+        dsimp only [phase];omega
+      rw [←shift,←same] at price
       have cast := Int.toNat_of_nonneg (show 0 ≤ rows b c by omega)
       have kept : layout.productive (row (row z first) count) := by
         rw [OrbitFrame.row_add,rowsEq]
         exact Layout.prefix vertex (by omega) paid (by omega)
-      have surcharge : natural (rate root (t+i))+boost charge+
-          CoastOpening.bonus root (t+i) (row z first) ⟨phase b c n i,charge⟩ ≤
-          phase b c n (i+1)-phase b c n i+(count:Int)*1000000 := by
+      have surcharge : debit root (t+i)+boost b.turns.val+
+          CoastOpening.bonus root (t+i) (row z first) ⟨phase i,b.turns.val⟩ ≤
+          phase (i+1)-phase i+(count:Int)*1000000 := by
+        rw [shift]
         by_cases begin : i = 0
-        · rw [shift];dsimp only [first];rw [begin,atTop,initial,Nat.add_zero,row,start];exact opening
-        · have base := price.lo
-          simp only [CoastOpening.bonus,show t+i ≠ 0 by omega,false_and,if_false,Int.add_zero]
-          simpa only [Int.ofNat_one,Int.one_mul] using base
-      have nextStep := pre.wait (by omega) kept banded (by unfold phase;omega) length fit price surcharge
+        · dsimp only [first];rw [begin,atTop,initial,Nat.add_zero,row,start];exact opening
+        · simp only [CoastOpening.bonus,show t+i ≠ 0 by omega,false_and,if_false,Int.add_zero]
+          exact lower
+      have nextStep := pre.wait (by omega) kept banded (by dsimp only [phase];omega) length fit price surcharge
       rw [OrbitFrame.row_add] at nextStep
       change Outside p (t+i+1) (row z (first+count)) _ ∧ _ at nextStep
       rw [rowsEq] at nextStep;exact nextStep
   have lastStep := all n (Nat.le_refl _)
-  have target : crossed b c n n = (rows b c).toNat := by
-    unfold crossed;rw [show point b c n n/1000000 = rows b c by omega]
-  have exact : phase b c n n = cell c := by unfold phase;omega
+  have target : crossed n = (rows b c).toNat := by
+    dsimp only [crossed];rw [show point n/1000000 = rows b c by omega]
+  have exact : phase n = cell c := by dsimp only [phase];omega
   rwa [target,exact] at lastStep
 
 end FirstLock.CoastWave
