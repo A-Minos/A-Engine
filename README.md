@@ -76,6 +76,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Handling` 可配置 DAS、ARR、DCD、SDF 和 `may_20g`。开启 May20G 并按住无限软降时，成功横移或换入新块会在同一时间戳落到支撑。初始输入设置支持 `irs = Off`、`ihs = Off`。浏览器接入时，由应用提供 WASM 绑定、键盘映射和棋盘渲染。
 
+### 枚举最早首锁
+
+`RealtimeGame::first_locks()` 从一个实时快照出发，为每个可达的「方块、四格、Spin、是否用过 Hold」组合返回一条最早首锁路径。`state` 是实际锁定姿态，`at` 是绝对时间，`inputs` 包含全部按下和松开事件。每条路径都从原快照开始，执行时选一条：
+
+```rust
+use a_engine::realtime::{Handling, RealtimeGame, RuntimeEvent};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut game = RealtimeGame::new(42, Handling::default())?;
+    let locks = game.first_locks();
+    let target = locks.iter().find(|l| l.used_hold).unwrap();
+    for &event in &target.inputs {
+        for result in game.input(event)? {
+            if let RuntimeEvent::Locked { at, placement, .. } = result {
+                assert_eq!((at, placement.state, placement.spin),
+                           (target.at, target.state, target.spin));
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+搜索采用绝对回放子帧网格（每 5 tick 一次），同一时间戳内允许任意有限次有序操作。起点在网格之间时，已按住的键持续到第一个输入或帧末。它使用实时引擎支持的全部 Handling，包括有限软降和安全锁。搜索期间假定没有外部输入和网络事件。已用过 Hold 的快照沿用该标记。
+
+`first_locks_until(deadline)` 接受包含端点的绝对截止时刻，返回截至该时刻的最早结果。复杂高栈可能需要长时间等待才能避开强制锁定，实时决策可以按剩余时间选择截止时刻。
+
 ### 批量搜索与计时
 
 只关心落点集合时，用 `geometry(board, spawn)` 获取去重后的四格位置，或用 `landings(board, spawn)` 区分 Spin。两种结果都支持 `len()` 和 `iter()`。传入 `game.active()` 可保留 Clutch 抬升或移动后的起点。引擎根据出生净空自动选择 32 位或 64 位列位图。相同四格的等价朝向在位图中统一表示；若需要最短操作对应的朝向、步数和稳定顺序，用 `Game::legal_moves()`。
@@ -142,6 +169,17 @@ cargo build --locked --target wasm32-unknown-unknown
 ```
 
 [实时规则测试](tests/realtime_rules.rs)核对官方客户端 31 个场景的 374 个子帧检查点，并覆盖重力增长起点、长局软降和跨帧首锁。可选的[落点回归测试](tests/movegen_regression.rs)覆盖 3,000 个地形和全部 7 种方块，比较优化前后的落点集合。
+
+[首锁参考模型](experiments/first-lock/Start.lean)在 Lean 4.8 中证明了有限状态搜索的正确性、最优性、完备性和不可达判据。模型用整数实现逐次二进制浮点舍入。每段重力之前的自动横移可以展开成同拍显式操作，按键恢复时松开方向键即可消除额外重复。Rust 使用时序下界、逆向搜索和真实转移来加速求解。[结果检查器](experiments/first-lock/Check.lean)独立验证 Rust 按键，完整闭包模式还检查每个后继和报告中缺失的落点。
+
+```sh
+# LEAN 可指定 Lean 4.8 可执行文件；FIRST_LOCK_PROBE 指向本地离线客户端探针
+bash experiments/first-lock/verify.sh lean
+bash experiments/first-lock/verify.sh replay
+bash experiments/first-lock/verify.sh bench
+```
+
+`lean` 编译模型、核查核心定理的公理清单并检查小状态空间的完整 Rust 菜单。`replay` 对差分集逐条执行 Rust、Lean 和本地官方核心，输出完整闭包检查数量。`bench` 对相同的实战输入样本用单线程 release 构建交替测量两种接口，统计 21 轮每盘平均耗时的中位数，计入两分支的完整按键生成。
 
 ## 来源与许可
 

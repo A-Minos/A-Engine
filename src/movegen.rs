@@ -114,12 +114,12 @@ const NODE_COUNT: usize = MAX_PLACEMENTS_PER_PIECE;
 /// Legal origin heights for this piece, indexed by rotation and origin x.
 /// A bit at y + NODE_Y_OFF means all four active cells are in rows 0..39
 /// and avoid both concrete terrain and unresolved garbage.
-struct CollisionMap {
+pub(crate) struct CollisionMap {
     legal: [[u64; NODE_X_N]; 4],
 }
 
 impl CollisionMap {
-    fn new(board: &Board, piece: Piece) -> Self {
+    pub(crate) fn new(board: &Board, piece: Piece) -> Self {
         let mut legal = [[0; NODE_X_N]; 4];
         for (rot, columns) in legal.iter_mut().enumerate() {
             for (xi, heights) in columns.iter_mut().enumerate() {
@@ -144,7 +144,7 @@ impl CollisionMap {
         Self { legal }
     }
 
-    fn collides(&self, state: &PieceState) -> bool {
+    pub(crate) fn collides(&self, state: &PieceState) -> bool {
         let xi = i32::from(state.x) + i32::from(NODE_X_OFF);
         let yi = i32::from(state.y) + i32::from(NODE_Y_OFF);
         if !(0..NODE_X_N as i32).contains(&xi) || !(0..NODE_Y_N as i32).contains(&yi) {
@@ -154,7 +154,7 @@ impl CollisionMap {
     }
 
     #[inline(always)]
-    fn rotate(&self, s: PieceState, to: u8) -> Option<(PieceState, u8)> {
+    pub(crate) fn rotate(&self, s: PieceState, to: u8) -> Option<(PieceState, u8)> {
         let attempt = PieceState { rot: to, ..s };
         if !self.collides(&attempt) {
             return Some((attempt, 1));
@@ -168,7 +168,7 @@ impl CollisionMap {
         None
     }
 
-    fn drop_y(&self, state: &PieceState) -> i8 {
+    pub(crate) fn drop_y(&self, state: &PieceState) -> i8 {
         // The BFS only drops legal poses. The highest illegal origin
         // below this one is the obstacle immediately under its landing;
         // do not jump through an overhang into a lower free interval.
@@ -219,12 +219,12 @@ fn node_index_for(state: PieceState, visit: Visit) -> usize {
 }
 
 /// Resting cells plus spin class: the identity of a placement.
-type OutputKey = ([(i8, i8); 4], Spin);
+pub(crate) type OutputKey = ([(i8, i8); 4], Spin);
 
 /// Output dedup key: resting cells plus full spin class. Full and Mini
 /// at the same cells are different moves under All-Mini+ (different
 /// attack and B2B effect) and must not collapse together.
-fn output_key(s: &PieceState, spin: Spin) -> OutputKey {
+pub(crate) fn output_key(s: &PieceState, spin: Spin) -> OutputKey {
     let mut cells = s.cells();
     cells.sort_unstable();
     (cells, spin)

@@ -32,7 +32,7 @@ impl Serialize for Command {
 type Keys = Vec<(u16, Command)>;
 
 mod alternatives;
-use alternatives::Alternatives;
+pub(super) use alternatives::Alternatives;
 
 fn rotation_key(from: u8, to: u8) -> InputKey {
     match (to + 4 - from) % 4 {
@@ -50,11 +50,11 @@ struct Step {
 }
 
 impl Step {
-    fn required_y(self, mut clock: Clock, beat: u16) -> f64 {
+    fn required_y(self, mut clock: Clock, beat: u16, sdf: u8) -> f64 {
         let mut raw_y =
             height_origin(self.pose.piece) - f64::from(self.pose.y) - 1.0 + self.min_phase;
         for _ in beat..self.beat {
-            raw_y -= max_fall(clock.gravity);
+            raw_y -= envelope::max_distance(clock.gravity, sdf);
             clock.advance(1);
         }
         raw_y
@@ -75,8 +75,8 @@ impl Step {
         let mut clock = input.clock;
         clock.advance(beat);
         let floor = height_origin(from.piece) - f64::from(from.y) - 1.0;
-        let mut needed = self.required_y(clock, beat) - floor;
-        if input.board.collides_active(&self.pose.offset(0, -1)) {
+        let mut needed = self.required_y(clock, beat, input.sdf) - floor;
+        if input.sdf == 41 && input.board.collides_active(&self.pose.offset(0, -1)) {
             // Infinity can also reach support without spending phase.
             needed = needed.min(self.min_phase - ROUNDING);
         }
@@ -173,6 +173,9 @@ impl MenuSearch {
                 }
             }
         }
+        if input.sdf != 41 {
+            return None;
+        }
         alternatives
             .get_or_insert_with(|| Box::new(Alternatives::new(self, input)))
             .route(input, goal)
@@ -246,6 +249,7 @@ struct Cut {
 
 struct Route<'a> {
     board: &'a Board,
+    sdf: u8,
     deadline: u16,
     keys: Keys,
     failed: std::collections::HashSet<Cut>,
@@ -270,7 +274,7 @@ impl Route<'_> {
         let target = flight.exit.pose;
         let end = flight.exit.beat;
         let goal_y = height_origin(target.piece) - f64::from(target.y);
-        let required = flight.exit.required_y(clock, t);
+        let required = flight.exit.required_y(clock, t, self.sdf);
         if fall.raw_y <= required
             && cycles
                 .iter()
@@ -294,9 +298,14 @@ impl Route<'_> {
             let later = end - t - dt;
             let mut after = clock;
             after.advance(dt);
-            let earliest = required + f64::from(dt) * max_fall(clock.gravity);
+            let earliest =
+                required + f64::from(dt) * envelope::max_distance(clock.gravity, self.sdf);
             let counts = (0..=max_reps).step_by(2).chain((1..odd_limit).step_by(2));
-            for n in counts {
+            for (soft, n) in [false, true]
+                .into_iter()
+                .take(if self.sdf == 41 { 1 } else { 2 })
+                .flat_map(|soft| counts.clone().map(move |n| (soft, n)))
+            {
                 let reps = if t + dt == self.deadline {
                     n
                 } else {
@@ -304,14 +313,28 @@ impl Route<'_> {
                 };
                 let mut charged = fall;
                 charged.rotate(reps);
-                let distance = clock.gravity * frames
-                    + 0.5 * frames * f64::from(charged.turns.saturating_sub(30));
+                let base = clock.gravity * frames;
+                let base = if soft {
+                    (base * f64::from(self.sdf)).max(0.05 * f64::from(self.sdf))
+                } else {
+                    base
+                };
+                let distance = base + 0.5 * frames * f64::from(charged.turns.saturating_sub(30));
                 // In the air the last step may be fractional. On support
                 // that same attempt would force a lock before the next tap.
                 let rows = goal_y - fall.raw_y.ceil();
-                if distance > rows + 1.0 || (flight.landing && distance > rows) {
-                    continue;
-                }
+                let distance = if flight.landing
+                    && self.sdf != 41
+                    && later == 0
+                    && (target.y < charged.low || charged.resets < crate::realtime::MAX_LOCK_RESETS)
+                {
+                    distance.min(rows)
+                } else {
+                    if distance > rows + 1.0 || (flight.landing && distance > rows) {
+                        continue;
+                    }
+                    distance
+                };
                 let mut previous = None;
                 let sites = if reps == 0 { &[] } else { cycles };
                 let odd = reps % 2 == 1;
@@ -343,6 +366,10 @@ impl Route<'_> {
                         continue;
                     }
                     // Insert on unwind so failed cuts never alter the tape.
+                    if soft {
+                        self.keys
+                            .splice(insert..insert, [(t, SoftDown), (t + dt, SoftUp)]);
+                    }
                     if let Some(c) = cycle {
                         let split = if odd { c.split } else { None };
                         let replace = usize::from(odd);
@@ -355,7 +382,7 @@ impl Route<'_> {
                                 .chain(split.into_iter().flatten())
                                 .map(|key| (t, Tap(key))),
                         );
-                    } else if needs_cut {
+                    } else if needs_cut && !soft {
                         // A zero-duration tap creates an integration boundary
                         // without holding soft drop during the fall.
                         self.keys
@@ -487,7 +514,9 @@ impl Route<'_> {
                     tail: steps,
                     prime,
                 };
-                if landing && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
+                if self.sdf == 41
+                    && landing
+                    && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
                 {
                     let mark = self.keys.len();
                     self.keys.extend([(t, SoftDown), (end, SoftUp)]);
@@ -525,6 +554,7 @@ impl Input {
 fn compile(input: &Input, goal: &Landing, root: Node, steps: &[Step], prime: bool) -> Option<Keys> {
     let mut route = Route {
         board: &input.board,
+        sdf: input.sdf,
         deadline: goal.beat,
         keys: Vec::with_capacity(steps.len() + 4),
         failed: Default::default(),

@@ -21,6 +21,10 @@ path = "experiments/kick-frontier.rs"
 name = "lock-frontier"
 path = "experiments/lock-frontier.rs"
 
+[[example]]
+name = "first-lock"
+path = "experiments/first-lock/main.rs"
+
 [[test]]
 name = "movegen_regression"
 required-features = ["slow-movegen-regression"]

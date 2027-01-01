@@ -12,6 +12,9 @@ use crate::rules::{
 };
 use crate::time::Time;
 
+mod first_lock;
+pub use first_lock::FirstLock;
+
 pub const REALTIME_RULES_VERSION: u8 = 2;
 const LOCK_DELAY_FRAMES: f64 = 30.0;
 pub(crate) const MAX_LOCK_RESETS: u8 = 15;
@@ -425,10 +428,12 @@ impl RealtimeGame {
         }
         let mut events = Vec::new();
         while self.now < now {
-            let frame_end = (self.now.logic_frame_floor() + 1) * 50;
-            let end = Time::from_ticks(frame_end.min(now.ticks()));
-            events.extend(self.advance_segment(end)?);
-            if end.ticks() == frame_end {
+            let ticks = (50 - self.now.ticks() % 50).min((now - self.now).ticks());
+            let end = Time::from_ticks(self.now.ticks() + ticks);
+            if self.advance_motion(end) {
+                events.push(self.lock_active(end, true)?);
+            }
+            if end.ticks().is_multiple_of(50) {
                 crate::rules::finish_gravity_frame(&mut self.gravity, end.logic_frame_floor());
             }
             if self.game.is_dead() {
@@ -438,7 +443,8 @@ impl RealtimeGame {
         Ok(events)
     }
 
-    fn advance_segment(&mut self, end: Time) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+    // A search stops at the first lock, before attack and queue settlement.
+    fn advance_motion(&mut self, end: Time) -> bool {
         let subframe_end = if end.ticks().is_multiple_of(50) {
             1.0
         } else {
@@ -449,11 +455,7 @@ impl RealtimeGame {
         let locked = self.process_gravity(frames);
         self.now = end;
         self.grounded = self.is_grounded();
-        if locked && !self.game.is_dead() {
-            Ok(vec![self.lock_active(end, true)?])
-        } else {
-            Ok(Vec::new())
-        }
+        locked
     }
 
     pub fn input(&mut self, event: InputEvent) -> Result<Vec<RuntimeEvent>, RealtimeError> {
@@ -491,18 +493,7 @@ impl RealtimeGame {
                 _ => None,
             };
             if let Some(target) = target_rotation {
-                if let Some(rotation) = rotate(self.game.board(), self.game.active(), target) {
-                    let dy = self.game.active().y - rotation.state.y;
-                    self.falling_y = if rotation.test > 1 && self.total_rotations <= 30 {
-                        self.falling_y.floor() + 0.1 + f64::from(dy)
-                    } else {
-                        self.falling_y + f64::from(dy)
-                    };
-                    self.game.active = rotation.state;
-                    self.spin = rotation.spin;
-                    self.after_successful_rotation();
-                    self.apply_dcd();
-                }
+                self.rotate_to(target);
                 return Ok(events);
             }
         }
@@ -753,14 +744,27 @@ impl RealtimeGame {
         fall(self.game.board(), self.game.active()).is_none()
     }
 
-    fn after_successful_rotation(&mut self) {
+    fn rotate_to(&mut self, target: u8) -> bool {
+        let Some(rotation) = rotate(self.game.board(), self.game.active(), target) else {
+            return false;
+        };
+        let dy = self.game.active().y - rotation.state.y;
+        self.falling_y = if rotation.test > 1 && self.total_rotations <= 30 {
+            self.falling_y.floor() + 0.1 + f64::from(dy)
+        } else {
+            self.falling_y + f64::from(dy)
+        };
+        self.game.active = rotation.state;
+        self.spin = rotation.spin;
         self.lock_resets = (self.lock_resets + 1).min(31);
         self.rotation_resets = (self.rotation_resets + 1).min(63);
-        self.total_rotations += 1;
+        self.total_rotations = self.total_rotations.saturating_add(1);
         if self.lock_resets < MAX_LOCK_RESETS {
             self.locking = 0.0;
         }
         self.grounded = self.is_grounded();
+        self.apply_dcd();
+        true
     }
 
     fn lock_active(&mut self, at: Time, natural: bool) -> Result<RuntimeEvent, RealtimeError> {
@@ -1188,6 +1192,30 @@ fn validate_handling(handling: Handling) -> Result<(), HandlingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_representable_replay_cut_keeps_kick_immunity() {
+        let mut snap = RealtimeGame::new(42, Handling::default())
+            .unwrap()
+            .snapshot();
+        snap.now = Time::from_ticks(u64::MAX - 5);
+        snap.total_rotations = u64::MAX;
+        let mut game = RealtimeGame::restore(snap).unwrap();
+        let end = Time::from_ticks(u64::MAX);
+        assert!(
+            game.input(InputEvent {
+                at: end,
+                key: InputKey::RotateCw,
+                edge: KeyEdge::Down,
+            })
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(game.now(), end);
+        assert_eq!(game.game().active().rot, 1);
+        assert_eq!(game.snapshot().total_rotations, u64::MAX);
+        assert_eq!(game.snapshot().gravity, 0.02);
+    }
 
     #[test]
     fn hard_drop_locks_canonical_move_at_input_time() {

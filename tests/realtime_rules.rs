@@ -201,6 +201,177 @@ fn pocket_start(piece: Piece) -> a_engine::realtime::RealtimeSnapshotV2 {
 }
 
 #[test]
+fn first_locks_can_hold_the_last_queued_piece_without_consuming_the_bag() {
+    for empty_bag in [false, true] {
+        let mut s = pocket_start(Piece::T);
+        s.game.observable.hold = None;
+        s.game.observable.queue.truncate(1);
+        if empty_bag {
+            s.game.bag_remaining.clear();
+        }
+        let game = RealtimeGame::restore(s).unwrap();
+        let mut swapped = game.clone();
+        swapped
+            .input(InputEvent {
+                at: Time::ZERO,
+                key: InputKey::Hold,
+                edge: KeyEdge::Down,
+            })
+            .unwrap();
+        let replacement = swapped.game().active().piece;
+        let before = game.snapshot();
+        let locks = game.first_locks_until(Time::ZERO);
+        assert_eq!(game.snapshot(), before);
+        assert!(
+            locks
+                .iter()
+                .any(|l| l.used_hold && l.state.piece == replacement)
+        );
+        assert_eq!(game.game().hold_piece_opt(), Some(replacement));
+        assert_eq!(game.game().observable_snapshot().hold_piece_opt(), None);
+    }
+}
+
+#[test]
+fn first_locks_use_the_actual_soft_drop_multiplier_and_both_branches() {
+    // Two rows of width at the exit, six rows below the start. From
+    // phase .96, two beats at SDF 6 cover at most .96+2*(1.65+.30)
+    // rows. SDF 20 gives .96+2*(1.65+1), while infinity skips the exit.
+    for (sdf, beats) in [(6., 3), (20., 2), (41., 4)] {
+        let mut s = pocket_start(Piece::O);
+        s.handling.sdf = sdf;
+        s.handling.may_20g = false;
+        s.game.observable.hold = Some(Piece::O);
+        let wall = (1 << 23) - 1;
+        s.game.observable.board[3] = wall;
+        s.game.observable.board[6] = wall ^ (3 << 15);
+        s.game.observable.board[7] = wall;
+        let g = RealtimeGame::restore(s).unwrap();
+        let end = Time::from_frame_subframe(0, beats);
+        let target = Piece::O.spawn().offset(1, -6);
+        assert_eq!(
+            g.first_locks_until(Time::from_frame_subframe(0, beats - 1))
+                .len(),
+            2
+        );
+        let locks = g.first_locks();
+        assert_eq!(locks.len(), 4);
+        for hold in [false, true] {
+            let lock = locks
+                .iter()
+                .find(|l| l.used_hold == hold && l.state.cells() == target.cells())
+                .unwrap();
+            assert_eq!((lock.at, lock.spin), (end, Spin::None));
+            let mut trial = g.clone();
+            let events = lock
+                .inputs
+                .iter()
+                .flat_map(|&e| trial.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(&events[..],[RuntimeEvent::Locked{at,placement,used_hold,..}]
+                if *at==end && *used_hold==hold && placement.state==lock.state && placement.spin==Spin::None)
+            );
+        }
+    }
+}
+
+#[test]
+fn first_locks_preserve_all_first_cuts_when_das_can_beat_a_natural_lock() {
+    // The snapshot falls between two replay cuts. At tick 45 DAS has
+    // not fired yet. Waiting until the frame boundary shifts once before
+    // the forced lock. Releasing keys at tick 42 would lose that outcome.
+    let mut s = pocket_start(Piece::O);
+    s.now = Time::from_ticks(42);
+    s.game.observable.active = Piece::O.spawn().offset(0, -21);
+    s.lowest_y = -1;
+    s.falling_y = Some(38.96);
+    s.grounded = true;
+    s.lock_resets = 15;
+    s.safe_lock_steps = 7;
+    s.handling.das = 1.;
+    s.handling.arr = 0.1;
+    s.left.held = true;
+    s.left.das = Some(0.9);
+    s.left.arr = Some(0.1);
+    s.last_horizontal = Some(InputKey::MoveLeft);
+    let g = RealtimeGame::restore(s).unwrap();
+    assert!(g.first_locks_until(Time::from_ticks(44)).is_empty());
+    let mut actual = Vec::new();
+    for l in g.first_locks() {
+        let mut trial = g.clone();
+        for e in l.inputs {
+            assert!(e.at.ticks().is_multiple_of(5));
+            for result in trial.input(e).unwrap() {
+                if let RuntimeEvent::Locked {
+                    at,
+                    placement,
+                    used_hold,
+                    ..
+                } = result
+                {
+                    assert_eq!(
+                        (at, placement.state, used_hold),
+                        (l.at, l.state, l.used_hold)
+                    );
+                    actual.push((at.ticks(), placement.state.x, used_hold));
+                }
+            }
+        }
+    }
+    actual.sort_unstable();
+    assert_eq!(actual, [(45, 3, false), (50, 2, false)]);
+}
+
+#[test]
+fn full_search_excludes_the_three_unreachable_i_landings() {
+    // lock-frontier independently rules these out even with unlimited
+    // time: leaving the final gate requires carrying at least 50 turns.
+    let mut s = pocket_start(Piece::I);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        69868716032,
+        8593080320,
+        9699328000,
+        21818769408,
+        43486543872,
+        2688548864,
+        16777216,
+        69946310656,
+        4336910336,
+        18522046464,
+    ];
+    let g = RealtimeGame::restore(s).unwrap();
+    let locks = g.first_locks();
+    assert_eq!(locks.len(), 63);
+    let mut missing = g
+        .game()
+        .legal_moves()
+        .into_iter()
+        .filter_map(|m| {
+            let p = m.placement();
+            let mut cells = p.state.cells();
+            cells.sort_unstable();
+            (!locks.iter().any(|l| {
+                let mut actual = l.state.cells();
+                actual.sort_unstable();
+                l.used_hold && l.spin == p.spin && actual == cells
+            }))
+            .then_some(cells)
+        })
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    assert_eq!(
+        missing,
+        [
+            [(0, 29), (1, 29), (2, 29), (3, 29)],
+            [(0, 31), (1, 31), (2, 31), (3, 31)],
+            [(1, 31), (2, 31), (3, 31), (4, 31)],
+        ]
+    );
+}
+
+#[test]
 fn timed_route_crosses_a_gravity_increase_into_the_side_pocket() {
     // Official replay at frame 14400.8: the O must fall six rows in three
     // beats. Freezing gravity at .44 misses the opening by .000003 rows.

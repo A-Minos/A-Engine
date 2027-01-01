@@ -624,7 +624,14 @@ impl Game {
     }
 
     pub fn hold_piece_opt(&self) -> Option<Piece> {
-        self.hold.or_else(|| self.queue.get(1).copied())
+        self.hold
+            .or_else(|| self.queue.get(1).copied())
+            .or_else(|| {
+                // With a one-piece queue, swapping into an empty Hold draws
+                // the replacement during refill. Respect public preview limits.
+                (self.queue.len() == 1 && self.refill_budget != Some(0))
+                    .then(|| self.bag_stream.clone().draw())
+            })
     }
 
     pub fn hold_piece(&self) -> Piece {

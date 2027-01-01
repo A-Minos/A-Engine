@@ -128,7 +128,9 @@ impl Clock {
     }
 }
 
+mod envelope;
 mod route;
+pub(crate) use envelope::Envelope;
 
 #[derive(Clone, Copy)]
 enum Parent {
@@ -224,7 +226,7 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool, start: Sta
         .iter()
         .fold(board.unknown_garbage_rows, |a, b| a | b);
     let top = (64 - terrain.leading_zeros()) as i8;
-    search_layers::<false>(board, spawn, hold, may20g, start, top)
+    search_layers::<false>(board, spawn, hold, may20g, start, top, None)
 }
 
 fn search_layers<const CHECK_LOCK: bool>(
@@ -234,6 +236,7 @@ fn search_layers<const CHECK_LOCK: bool>(
     may20g: bool,
     start: Start,
     top: i8,
+    envelope: Option<envelope::Limits>,
 ) -> MenuSearch {
     let mut clock = start.clock;
     let map = CollisionMap::new(board, spawn.piece);
@@ -264,7 +267,16 @@ fn search_layers<const CHECK_LOCK: bool>(
     };
     let mut projected = NodeSet::new();
     let mut goals = Vec::<Landing>::with_capacity(48);
-    layer.push(spawn, Spin::None, start_phase, Parent::Spawn, 0);
+    let mandatory = envelope.is_some() && clock.gravity >= 20.0;
+    if !hold || !mandatory {
+        layer.push(
+            spawn,
+            envelope.map_or(Spin::None, |e| e.spin),
+            start_phase,
+            Parent::Spawn,
+            0,
+        );
+    }
     if hold && (may20g || clock.gravity >= 20.0) {
         layer.push(land(spawn), Spin::None, start_phase, Parent::HoldSlam, 0);
     }
@@ -275,7 +287,7 @@ fn search_layers<const CHECK_LOCK: bool>(
     // the stack and seed every row that can be crossed on that beat.
     let gap = spawn.y - top;
     // Leave room for all four orientations below the active ceiling (row 39).
-    let mut entry = if gap >= 3 && spawn.y <= 35 {
+    let mut entry = if envelope.is_none() && gap >= 3 && spawn.y <= 35 {
         let mut flight = clock;
         // The compressed band also skips any phase reset from a wall kick.
         let mut deficit = gap as u32 * ROW - start_phase.max(KICK_PHASE);
@@ -352,7 +364,9 @@ fn search_layers<const CHECK_LOCK: bool>(
                     } else {
                         cost
                     };
-                    layer.push(next, Spin::None, phase, parent, moved);
+                    if !mandatory {
+                        layer.push(next, Spin::None, phase, parent, moved);
+                    }
                     if may20g || clock.gravity >= 20.0 {
                         // A slam takes whole steps, preserving subrow progress.
                         layer.push(land(next), Spin::None, phase, parent, moved);
@@ -376,12 +390,22 @@ fn search_layers<const CHECK_LOCK: bool>(
                 }
             }
         }
+        if envelope.is_some_and(|e| beat >= e.beats) {
+            break;
+        }
         for n in &layer.queue[first..head] {
             layer.best[Layer::<CHECK_LOCK>::phase_index(n.pose, n.spin)] = u32::MAX;
         }
         let gravity = clock.gravity;
-        let fall = clock.fall_bound();
-        let phase_limit = start.phase_limit(beat + 1, gravity);
+        let sdf = envelope.map_or(41, |e| e.sdf);
+        let (fall, phase_limit) = if sdf == 41 {
+            (clock.fall_bound(), start.phase_limit(beat + 1, gravity))
+        } else {
+            (
+                (envelope::max_distance(gravity, sdf).min(40.) * f64::from(ROW)).ceil() as u32,
+                ROW,
+            )
+        };
         // The first crossing needs at least this many new turns even
         // granting the best phase and all charge already on the piece.
         let min_turns = |rows: i8| {
@@ -409,7 +433,8 @@ fn search_layers<const CHECK_LOCK: bool>(
             // from different parents. Grant both before ruling out an exit.
             let cost = layer.cost(pose, spin);
             let capped = cost >= crate::realtime::MAX_LOCK_RESETS && rest.y >= layer.low;
-            if beat == 1
+            if sdf == 41
+                && beat == 1
                 && rest.y >= layer.low
                 && pose.y - rest.y == 1
                 && start.clock.now.ticks().is_multiple_of(5)
@@ -420,7 +445,7 @@ fn search_layers<const CHECK_LOCK: bool>(
                     continue;
                 }
                 if !CHECK_LOCK {
-                    return search_layers::<true>(board, spawn, hold, may20g, start, top);
+                    return search_layers::<true>(board, spawn, hold, may20g, start, top, envelope);
                 }
                 // Any excess after the whole step locks before the next
                 // tap. Grant another beat for a slower approach, leaving
@@ -433,17 +458,19 @@ fn search_layers<const CHECK_LOCK: bool>(
             }
             // Infinity can bypass the turn requirement unless hitting
             // support would itself force a lock.
-            layer.push(
-                rest,
-                Spin::None,
-                phase,
-                parent,
-                if beat == 0 && capped {
-                    min_turns(pose.y - rest.y)
-                } else {
-                    0
-                },
-            );
+            if sdf == 41 {
+                layer.push(
+                    rest,
+                    Spin::None,
+                    phase,
+                    parent,
+                    if beat == 0 && capped {
+                        min_turns(pose.y - rest.y)
+                    } else {
+                        0
+                    },
+                );
+            }
             if entry.is_some() && pose.y == spawn.y {
                 continue;
             }
@@ -510,6 +537,7 @@ pub(crate) fn planner(
                 hold,
                 spawn,
                 may20g,
+                sdf: 41,
             };
             let menu = input.search();
             (input, menu, None)
@@ -664,6 +692,7 @@ fn clutch_well_needs_seventeen_beats() {
         spawn: Piece::O.spawn().offset(0, 8),
         hold: true,
         may20g: true,
+        sdf: 41,
         fall: FallState::fresh(28, 9.96),
         clock: Clock::league(Time::ZERO),
     };
@@ -777,6 +806,7 @@ struct Input {
     spawn: PieceState,
     hold: bool,
     may20g: bool,
+    sdf: u8,
     fall: FallState,
     clock: Clock,
 }
@@ -1089,6 +1119,7 @@ fn compare_menus() {
             spawn,
             hold: b.hold,
             may20g: b.may20g,
+            sdf: 41,
             clock: Clock {
                 now: runtime.now(),
                 gravity: b.g,
