@@ -405,6 +405,9 @@ impl Body {
 #[derive(Clone, Copy)]
 enum Action {
     Start,
+    // A replayed flight already includes the initial releases.
+    // This root's parent is its first input, not another link.
+    Replayed(u16),
     Tap(InputKey),
     Slam(InputKey),
     // A zero count reserves a pair. The edge that leaves the batch
@@ -2427,7 +2430,7 @@ impl<'a> Search<'a> {
                 *n = std::mem::take(&mut extra);
             }
             path.push(step);
-            if matches!(step.action, Action::Start) {
+            if matches!(step.action, Action::Start | Action::Replayed(_)) {
                 break;
             }
             link = step.parent;
@@ -2443,6 +2446,9 @@ impl<'a> Search<'a> {
                     Some(prefix) => inputs.extend_from_within(prefix.clone()),
                     None => inputs.extend(self.initial.releases()),
                 },
+                Action::Replayed(len) => {
+                    inputs.extend_from_within(parent..parent + usize::from(len))
+                }
                 Action::Tap(k) => inputs.extend_from_slice(&tap(at, k)),
                 Action::Slam(k) => {
                     let [down, up] = tap(at, SoftDrop);
@@ -2642,6 +2648,15 @@ impl<'a> Search<'a> {
             regular |= root.body.safe > 1
                 && self.boundary.is_empty()
                 && graph.vertex_of(root.body).is_some();
+            // The launch wave already tried a fast descent. When a
+            // contact can expire the inherited timer, try the filtered
+            // speeds at unlock instead of repeating a full-width burst.
+            if self.initial.timing.sdf != 41
+                && !self.initial.is_20g(true)
+                && !root.body.timer_cold(root.body.safe.into())
+            {
+                unlock = None;
+            }
             // A batch at unlock can settle several exits before building
             // the exact first-wait frontier or any reverse labels.
             if unlock == Some(u64::from(beat)) && goals.len() > 1 && self.possible.is_empty() {
@@ -2722,9 +2737,22 @@ impl<'a> Search<'a> {
                     self.initial.total_rotations,
                 ) == root.body.pose.y;
             if current && !projected {
-                // Instant shifts add regular slam arrivals from every tap,
-                // so leave their counters to the filtered search.
-                let reuse = root.body.safe > 1 && !self.initial.is_20g(true);
+                // Before boost, the first probe near the record can
+                // erase many launches at the same speed. If only natural
+                // locks remain to be timed, project the raw entrances but
+                // let reverse labels guide the taps and uncut waits.
+                let safe = root.body.safe;
+                let natural = prepared.is_some()
+                    && root.body.turns <= 30
+                    && root.body.low >= root.body.pose.y - 1
+                    && (deadline < u64::from(safe)
+                        || pending.values().flatten().all(|key| {
+                            self.locks
+                                .get(key)
+                                .is_some_and(|lock| (lock.at - now).ticks() <= u64::from(safe) * 5)
+                        }));
+                // Instant shifts add regular slam arrivals from every tap.
+                let reuse = safe > 1 && !natural && !self.initial.is_20g(true);
                 prefix = self.boundary_landings(root, reuse, &mut entries);
             }
         }
@@ -2795,6 +2823,9 @@ impl<'a> Search<'a> {
         if !deferred && !fly && (!regular || deadline > 1) {
             filter(self, &mut graph, &mut pending);
         }
+        if !priced && root.body.safe == 1 && !self.possible.is_empty() {
+            self.unlock_trial(root, &graph);
+        }
         let square = !priced
             && root.body.safe <= 1
             && root.body.pose.piece == crate::Piece::O
@@ -2815,7 +2846,37 @@ impl<'a> Search<'a> {
                 climbs.retain(|(branch, _)| branch.hold);
                 self.scratch.gravity = self.initial.gravity;
                 graph.price_square(self, root, &mut pending);
-            } else {
+            } else if !regular || !graph.preprice_shaft(self.initial, deadline, &mut pending) {
+                if !fly
+                    && root.body.total == 31
+                    && root.body.resets == super::MAX_LOCK_RESETS
+                    && self.initial.gravity < 3.5
+                    && reverse::minimum_probe(self.initial.gravity, root.body.turns) >= 1.
+                    && !pending.is_empty()
+                    && self.possible.is_empty()
+                {
+                    if deferred {
+                        filter(self, &mut graph, &mut pending);
+                        deferred = false;
+                    }
+                    self.possible.extend(pending.values().flatten().copied());
+                    while !self.possible.is_empty() {
+                        let total = self.possible.len();
+                        let mut window = graph.slice(self.initial, &self.possible, first, first);
+                        window.coast_entry(self);
+                        if self.possible.len() == total {
+                            break;
+                        }
+                    }
+                    if self.possible.is_empty() {
+                        return;
+                    }
+                    pending.retain(|_, group| {
+                        group.retain(|key| self.possible.contains(key));
+                        !group.is_empty()
+                    });
+                    self.possible.clear();
+                }
                 let (prices, openings) = graph.frame_prices(self.initial, deadline);
                 if fly {
                     for (key, price) in prices {
@@ -2993,6 +3054,14 @@ impl<'a> Search<'a> {
                 } else {
                     window.min(beats * 2)
                 };
+                // An entrance with a physical witness can settle the
+                // current batch before building any timed reverse layer.
+                if climb
+                    && self.frontier.is_empty()
+                    && slice.trial_entrance(self, beats as usize, check as usize)
+                {
+                    break 'windows;
+                }
                 // The tightest cut can have a much smaller search cone.
                 // Settle it first, then sweep the remaining interval once.
                 for sweep in [false, true] {
@@ -3347,7 +3416,22 @@ impl<'a> Search<'a> {
             && root.body.resets + 1 >= super::MAX_LOCK_RESETS
             && !root.body.timer_cold(last)
         {
-            root.body.coast_cap(soft_step(self.initial.gravity))
+            let rate = soft_step(self.initial.gravity);
+            root.body.coast_cap(rate).or_else(|| {
+                if last < 3
+                    || root.body.total < 31
+                    || root.body.turns >= 63
+                    || super::free_fall_y(self.initial.falling_y, rate + 1.65)
+                        <= height_origin(root.body.pose.piece) - f64::from(root.body.low)
+                {
+                    return None;
+                }
+                // Aim just across a row boundary on entry to the
+                // final wait. An immune kick keeps the residue of
+                // consecutive full charges.
+                let exit = root.body.phase() + (rate + 1.65) * (last - 1) as f64;
+                Some(63 - (exit.fract() * 20.).round() as u8)
+            })
         } else if let Pass::Sample(slice) = pass
             && safe > 1
             && last > safe
@@ -3777,7 +3861,9 @@ impl<'a> Search<'a> {
             // A tight climb follows the shortest tap chain to the
             // next fall. Leave detours open when it needs a new low.
             let guide = |b| match pass {
-                Pass::Climb(s, paths) if here < last => Some(paths[s.graph.index_of(b)?]),
+                Pass::Climb(s, paths) if here < last => {
+                    Some(paths[s.graph.index_of(b)?].guide(b, last - here))
+                }
                 _ => None,
             };
             let climb = guide(node.body);

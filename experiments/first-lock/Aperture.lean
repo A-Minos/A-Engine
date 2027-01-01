@@ -575,25 +575,49 @@ private theorem vertical (w : World) (s : State) (dt : Scalar) (force : Bool)
       · rw [same];exact Or.inr moved
       · right;rw [next,moved]
 
+-- Unlike fall_ray, identifying a positive vertical displacement needs
+-- no regularity margin. The ray length is checked separately.
+private theorem vertical_row (a b : Target) (step : Vertical a b)
+    (drop : signed a.pose.y-signed b.pose.y = (n:Int)) (pos : 0 < n) :
+    b = TurnTravel.row a n := by
+  induction n generalizing a with
+  | zero => omega
+  | succ n ih =>
+    have move := step.resolve_left (fun eq => by rw [eq] at drop;omega)
+    have y : signed (TurnTravel.below a).pose.y = signed a.pose.y-1 := by
+      have bounds (z : Coord) : -128 ≤ signed z ∧ signed z ≤ 127 := by
+        change -128 ≤ (z.val:Int)-128 ∧ (z.val:Int)-128 ≤ 127;omega
+      have := bounds a.pose.y
+      have := bounds b.pose.y
+      simp only [TurnTravel.below,Pose.move,Pose.make]
+      rw [signed_coord _ (by omega) (by omega)];omega
+    rw [TurnTravel.row]
+    by_cases last : n = 0
+    · have same : coord (signed a.pose.y + -1) = b.pose.y := by
+        rw [show signed a.pose.y + -1 = signed b.pose.y by omega,restore_coord]
+      rw [last,TurnTravel.row]
+      simpa only [TurnTravel.below,Pose.move,Pose.make,Int.add_zero,restore_coord,same] using move
+    apply ih _ _ (by omega) (by omega)
+    right;simpa only [TurnTravel.below,Pose.move,Pose.make,Int.add_zero,restore_coord] using move
+
+theorem fall_location {d : Fin 10} (on' : s.done = false) (cut : legalCut s d)
+    (live : (gravity w s d).done = false)
+    (drop : signed s.body.pose.y-signed (gravity w s d).body.pose.y = (n:Int)) (pos : 0 < n) :
+    (gravity w s d).target = TurnTravel.row s.target n := by
+  apply vertical_row s.target (gravity w s d).target _ drop pos
+  let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
+  simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
+  split at live <;> rename_i cond
+  · rw [if_pos cond];exact vertical w t _ _ _ _ live
+  · rw [if_neg cond];exact vertical w t _ _ _ _ live
+
 private theorem opening (v : Reach.Valid w s.body) (move : Move w s q n kick)
     (mouth : Mouth w s q n) : q.target = TurnTravel.below s.target ∧ Opening w s.target := by
   obtain ⟨time,rows,air⟩ := mouth
   cases move with
   | fall d on' cut _ live _ =>
-    have line : Vertical s.target (gravity w s d).target := by
-      let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
-      simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
-      split at live <;> rename_i cond
-      · rw [if_pos cond];exact vertical w t _ _ _ _ live
-      · rw [if_neg cond];exact vertical w t _ _ _ _ live
-    have step : (gravity w s d).target = TurnTravel.below s.target := by
-      rcases line with same|moved
-      · have eq : (gravity w s d).body.pose = s.body.pose := congrArg Target.pose same
-        rw [eq] at rows;omega
-      · rw [moved]
-        have y : coord (signed s.body.pose.y + -1) = (gravity w s d).body.pose.y := by
-          rw [show signed s.body.pose.y + -1 = signed (gravity w s d).body.pose.y by omega,restore_coord]
-        simp only [TurnTravel.below,Pose.move,Pose.make,State.target,Int.add_zero,restore_coord,y]
+    have step : (gravity w s d).target = TurnTravel.below s.target :=
+      fall_location (n:=1) on' cut live rows (by decide)
     have free : blocked w.board (gravity w s d).target.pose = false := (Reach.step v (.wait d)).valid.free
     exact ⟨step,by unfold Opening;rw [←step];exact ⟨by rwa [step] at free,air⟩⟩
   | _ => omega
@@ -659,17 +683,25 @@ private theorem column (v : TurnTravel.Active w s.body) (dt : Scalar) (force : B
         · rw [Timed.clearance,if_neg (Bool.eq_false_iff.mp ground)];omega
         · simp only [Pose.row,Pose.move,Pose.make] at span step;omega
 
+-- The vertical closure is indexed by rows actually crossed, not by
+-- the number of clock beats or successful probes.
+theorem fall_ray {d : Fin 10} (active : TurnTravel.Active w s.body)
+    (on' : s.done = false) (cut : legalCut s d) (live : (gravity w s d).done = false) :
+    let q := gravity w s d
+    ∃ n : Nat, n ≤ Timed.clearance w 41 s.body.pose ∧ q.target = TurnTravel.row s.target n ∧
+      signed s.body.pose.y-signed q.body.pose.y = (n:Int) := by
+  change Column w s (gravity w s d) 41
+  let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
+  simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
+  split at live <;> rename_i cond
+  · rw [if_pos cond];exact column (s:=t) active _ _ _ _ live
+  · rw [if_neg cond];exact column (s:=t) active _ _ _ _ live
+
 private theorem fall_arc {d : Fin 10} (v : Reach.Valid w s.body) (g : Grid s.body)
     (on' : s.done = false) (cut : legalCut s d) (live : (gravity w s d).done = false) :
     Arc w s.target (gravity w s d).target 0 (pairs s (gravity w s d) (d.val+1)) := by
-  have path : Column w s (gravity w s d) 41 := by
-    let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
-    have active := TurnTravel.regular_active v.free (interior_regular _ g.inside)
-    simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
-    split at live <;> rename_i cond
-    · rw [if_pos cond];exact column (s:=t) active _ _ _ _ live
-    · rw [if_neg cond];exact column (s:=t) active _ _ _ _ live
-  obtain ⟨rows,fits,pose,span⟩ := path
+  have active := TurnTravel.regular_active v.free (interior_regular _ g.inside)
+  obtain ⟨rows,fits,pose,span⟩ := fall_ray active on' cut live
   rw [pose]
   refine Arc.fall s.target rows _ fits ?_
   simp only [pairs,gap,span,Int.toNat_ofNat,Nat.succ_ne_zero,false_or]
@@ -1059,6 +1091,21 @@ theorem trial_le (v : Reach.Valid w b) (path : Raw b.y b.pose.row c.y c.pose.row
   change _ ≤ ((c.y+1)*1000000+frac 1 2).floor-c.pose.row*1000000 at h
   change max 1 _ ≤ max 1 (((c.y+1)*1000000+frac 1 2).floor-c.pose.row*1000000)
   omega
+
+theorem trial_gap (v : Reach.Valid w b) :
+    trial b (frac 4999 10000) ≤ trial b (frac 5001 10000) ∧
+    trial b (frac 5001 10000) ≤ trial b (frac 4999 10000)+1 := by
+  have h := unwrapped v .start
+  dsimp only [trial] at h ⊢;omega
+
+-- On a raw shift the first whole probe can be evaluated in another
+-- column. The upper trial covers every translation, even when the raw
+-- height could have taken a double probe in an unrelated column.
+theorem cell_le_trial (v : Reach.Valid w b) (path : Raw b.y b.pose.row c.y c.pose.row) :
+    cell c ≤ trial b (frac 5001 10000) := by
+  have h := unwrapped v path
+  change max 1 ((((c.y+1)*1000000+frac 1 2).floor)%1000000) ≤ _
+  dsimp only [trial] at h ⊢;omega
 
 theorem bracket (reg : Regular b) (free : blocked w.board b.pose = false) : Bracket b := by
   have valid := TurnTravel.regular_active free reg

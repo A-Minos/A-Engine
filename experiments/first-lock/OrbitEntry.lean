@@ -82,43 +82,71 @@ private theorem fractional (v : Reach.Valid w b) (p : Grid b)
       simp only [scale,Nat.reducePow] at upper ⊢;omega
   · dsimp only [m] at exactRow eq;dsimp only;omega
 
--- The final reset count is enough: a blocked probe either locks, or
--- leaves a count strictly below 15. Whole probes subtract one exactly.
-private theorem descend_live (dt : Scalar) (fuel : Nat) (a : Active w s.body)
+-- Overrunning the column preserves the phase: only whole probes
+-- succeeded. A live blocked probe also leaves a count below 15.
+def ProbeResult (w : World) (b c : Body) (x : Scalar) :=
+  let room := (Timed.clearance w 41 b.pose:Int)*scale
+  (x.units ≤ room ∧ Flight w b c x) ∨
+    (room < x.units ∧ cell c = cell b ∧ c.resets.val < 15)
+
+-- Positive clearance really buys one whole probe per row, as in
+-- the boundary table's steps == clearance check. An imported height
+-- need not satisfy the stronger regular margin.
+def Aligned (w : World) (b : Body) :=
+  grounded w.board b.pose = false → ∃ c, fallStep w b 1 = some c ∧ rows b c = 1
+
+theorem aligned (a : Active w b) : Aligned w b := by
+  intro air
+  obtain ⟨c,hit,_,_,place⟩ := clear_step a air 1 (by decide) (by decide)
+  have whereAt := (place.resolve_left fun e => e.1 rfl).1
+  have low := clear_y _ _ a.1
+  refine ⟨c,hit,?_⟩
+  rw [rows,whereAt];simp only [Pose.move,Pose.make]
+  rw [signed_coord _ (by omega) (by omega)];omega
+
+private theorem descend_live (dt : Scalar) (fuel : Nat) (v : Reach.Valid w s.body)
+    (single : Aligned w s.body)
     (space : Timed.clearance w 41 s.body.pose < fuel) (size : fuel ≤ 41)
     (pos : 0 ≤ x.units) (first : Grid s.body ∨ 1 ≤ x)
-    (live : (descend w dt false fuel x s).done = false)
-    (cap : (descend w dt false fuel x s).body.resets.val = 15) :
-    x.units ≤ (fuel:Int)*scale ∧ Flight w s.body (descend w dt false fuel x s).body x := by
+    (live : (descend w dt false fuel x s).done = false) :
+    ProbeResult w s.body (descend w dt false fuel x s).body x := by
   induction fuel generalizing s x with
   | zero => omega
   | succ n ih =>
-    have v := Reach.restored a.1 (Window.cell a.good).2.1
     by_cases stop : x ≤ 0
     · rw [descend,if_pos stop]
       have grid := first.resolve_right (fun one => Int.not_lt.mpr one (Int.lt_of_le_of_lt stop (by decide)))
       change x.units ≤ (0:Scalar).units at stop;rw [unit_zero] at stop
       have span := cell_range s.body
-      refine ⟨?_,grid,fun _ => ?_,0,?_,?_,?_⟩ <;>
+      left;refine ⟨?_,grid,fun _ => ?_,0,?_,?_,?_⟩ <;>
         simp only [rows,sharp,scale,Nat.reducePow] <;> omega
-    rw [descend,if_neg stop] at live cap ⊢;dsimp only at live cap ⊢
+    rw [descend,if_neg stop] at live ⊢;dsimp only at live ⊢
     cases ground : grounded w.board s.body.pose with
     | true =>
-      rw [supported w s.body a.good ground] at live cap
-      dsimp only at live cap;split at live
+      have miss : fallStep w s.body (if x < 1 then x else 1) = none := by
+        split
+        · rename_i short
+          exact grounded_stop w s.body (first.resolve_right (Int.not_le.mpr short)).inside ground _
+        · exact Impact.supported_edge v.band ground
+      rw [miss] at live ⊢
+      dsimp only at live ⊢;split at live
       · cases live
       · rename_i no
-        rw [if_neg no] at cap
+        rw [if_neg no]
         simp only [Bool.or_eq_true,decide_eq_true_eq,not_or] at no
-        exact False.elim (no.2 (Nat.le_of_eq cap.symm))
+        right;refine ⟨?_,rfl,Nat.lt_of_not_ge no.2⟩
+        rw [Timed.clearance,if_pos ground,Int.ofNat_zero,Int.zero_mul,←unit_zero]
+        exact Int.lt_of_not_ge stop
     | false =>
       by_cases short : x < 1
-      · obtain ⟨c,hit,_,_,place⟩ := clear_step a ground x (Int.lt_of_not_ge stop) (Int.le_of_lt short)
-        have g := first.resolve_right (Int.not_le.mpr short)
+      · have g := first.resolve_right (Int.not_le.mpr short)
+        have a := regular_active v.free (interior_regular _ g.inside)
+        obtain ⟨c,hit,_,_,place⟩ := clear_step a ground x (Int.lt_of_not_ge stop) (Int.le_of_lt short)
         have step := fractional v g ground (Int.lt_of_not_ge stop) short hit
           (place.imp And.right And.left)
-        have small : x.units ≤ (↑(n+1:Nat):Int)*scale := by
+        have small : x.units ≤ (Timed.clearance w 41 s.body.pose:Int)*scale := by
           change x.units < (1:Scalar).units at short;rw [unit_one] at short
+          rw [Timed.clearance,if_neg (by simp [ground])]
           simp only [scale,Nat.reducePow] at short ⊢;omega
         have empty : x-x ≤ 0 := by
           change (round (x.units-x.units) 1).units ≤ (0:Scalar).units
@@ -127,10 +155,10 @@ private theorem descend_live (dt : Scalar) (fuel : Nat) (a : Active w s.body)
         have erased : Flight w s.body (Timed.erased s.body c) x := by
           unfold Timed.erased;split <;> exact ⟨step.1.copy rfl rfl,step.2⟩
         cases n with
-        | zero => exact ⟨small,erased⟩
-        | succ n => rw [descend,if_pos empty];exact ⟨small,erased⟩
-      obtain ⟨c,hit,next,_,place⟩ := clear_step a ground 1 (by decide) (by decide)
-      have whereAt := (place.resolve_left fun e => e.1 rfl).1
+        | zero => exact Or.inl ⟨small,erased⟩
+        | succ n => rw [descend,if_pos empty];exact Or.inl ⟨small,erased⟩
+      obtain ⟨c,hit,drop⟩ := single ground
+      obtain ⟨next,_,_,room⟩ := BoundaryFlight.full v hit
       obtain ⟨p,same,_⟩ := whole v hit
       let t := {s with body:=Timed.erased s.body c}
       have active : Active w t.body := by dsimp only [t,Timed.erased];split <;> exact next
@@ -138,25 +166,29 @@ private theorem descend_live (dt : Scalar) (fuel : Nat) (a : Active w s.body)
       have grid : Grid c := by unfold Grid;rw [same];exact p
       have kept : Grid t.body ∧ cell t.body = cell s.body := by
         dsimp only [t,Timed.erased];split <;> exact ⟨grid.copy rfl rfl,same⟩
-      have moved : signed s.body.pose.y-signed t.body.pose.y = 1 := by
-        have low := clear_y _ _ a.1
-        rw [loc,whereAt];simp only [Pose.move,Pose.make]
-        rw [signed_coord _ (by omega) (by omega)];omega
-      have room := (BoundaryFlight.full v hit).2.2.2
-      rw [if_neg short,hit] at live cap ⊢
+      have moved : signed s.body.pose.y-signed t.body.pose.y = 1 := by rw [loc];exact drop
+      rw [if_neg short,hit] at live ⊢
       have whole' : (scale:Int) ≤ x.units := by rw [←unit_one];exact Int.not_lt.mp short
       have after : 0 ≤ (x-1).units := by
         change 0 ≤ (round (x.units-(1:Scalar).units) 1).units
         rw [unit_one];exact Int.le_trans (by decide : 0 ≤ (round 0 1).units) (ordered (by omega) (by decide))
-      obtain ⟨small,flight⟩ := ih (s:=t) active (by rw [loc] at moved ⊢;omega) (by omega) after
-        (.inl kept.1) live cap
-      have fit := Int.not_lt.mp (mt (Overrun.excess_step x short n (by omega)).mpr (Int.not_lt.mpr small))
+      let k := Timed.clearance w 41 t.body.pose
+      have span : (Timed.clearance w 41 s.body.pose:Int) = (k:Int)+1 := by
+        dsimp only [k];rw [loc] at moved ⊢;omega
+      have more := Overrun.excess_step x short k (by omega)
+      have tail := ih (s:=t) (Reach.restored active.1 (Window.cell active.good).2.1)
+        (aligned active) (by omega) (by omega) after (.inl kept.1) live
+      by_cases over : (k:Int)*scale < (x-1).units
+      · obtain ⟨_,eq,low⟩ := tail.resolve_left fun h => Int.not_lt.mpr h.1 over
+        right;exact ⟨by rw [span];exact more.mp over,eq.trans kept.2,low⟩
+      obtain ⟨small,flight⟩ := tail.resolve_right fun h => over h.1
+      have fit := Int.not_lt.mp (mt more.mpr (Int.not_lt.mpr small))
       have sub := Overrun.subtract x whole' (by simp only [scale,Nat.reducePow] at fit ⊢;omega)
       let z := (descend w dt false n (x-1) t).body
       have diff : rows s.body z = rows t.body z+1 := by unfold rows;omega
-      change _ ∧ Flight w s.body z x
+      left;change _ ∧ Flight w s.body z x
       obtain ⟨g,floor,k,lo,hi,carry⟩ := flight
-      refine ⟨by simpa only [Int.ofNat_succ] using fit,g,fun h => ?_,k+1000000,?_,?_,?_⟩
+      refine ⟨by rwa [span],g,fun h => ?_,k+1000000,?_,?_,?_⟩
       · have le : (x-1).units ≤ rows t.body z*scale := floor h
         rw [diff,Int.add_mul,Int.one_mul];omega
       · simp only [sharp,scale,Nat.reducePow] at sub lo ⊢;omega
@@ -164,18 +196,26 @@ private theorem descend_live (dt : Scalar) (fuel : Nat) (a : Active w s.body)
       · dsimp only;rw [show cell s.body+(k+1000000)-rows s.body z*1000000 =
             cell t.body+k-rows t.body z*1000000 by rw [kept.2,diff];omega];exact carry
 
+theorem forced_one (w : World) (s : State) (d : Fin 10) :
+    1 ≤ fallDistance w s (duration s d) true := by
+  have extra := mul_nonneg (mul_nonneg (x:=frac 1 2) (by decide) (elapsed s d))
+    (y:=int (s.body.turns.val-30:Nat)) (by
+      rw [integral _ (by omega) (by omega)];exact Int.mul_nonneg (by omega) (by decide))
+  exact Int.le_trans (by decide : (1:Scalar).units ≤ (round ((20:Scalar).units+0) 1).units)
+    (ordered (Int.add_le_add_left extra _) (by decide))
+
 -- An already-supported forced wait cannot be a live approach.
-theorem capped_wait (a : Active w s.body) (on' : s.done = false) (legal : legalCut s d)
-    (one : 1 ≤ distance w s d) (live : (gravity w s d).done = false)
-    (cap : (gravity w s d).body.resets.val = 15) :
-    Flight w s.body (gravity w s d).body (distance w s d) := by
+theorem aligned_probe (v : Reach.Valid w s.body) (single : Aligned w s.body)
+    (on' : s.done = false) (legal : legalCut s d)
+    (one : 1 ≤ distance w s d) (live : (gravity w s d).done = false) :
+    ProbeResult w s.body (gravity w s d).body (distance w s d) := by
   let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=FirstLock.cap 7 (s.safe.val-1)}
   let run := fun f => descend w (duration s d) f 41 (fallDistance w s (duration s d) f) t
   let f := decide (s.body.resets.val ≥ 15) && grounded w.board s.body.pose
   have eq : (gravity w s d).done = (run f).done ∧ (gravity w s d).body = (run f).body := by
     simp only [gravity,on',legal,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false]
     split <;> exact ⟨rfl,rfl⟩
-  rw [eq.1] at live;rw [eq.2] at cap ⊢
+  rw [eq.1] at live;rw [eq.2]
   cases force : f with
   | true =>
     have ground := ((Bool.and_eq_true ..).mp force).2
@@ -183,12 +223,25 @@ theorem capped_wait (a : Active w s.body) (on' : s.done = false) (legal : legalC
     dsimp only [run] at live
     rw [descend,if_neg (forced_positive w s d)] at live
     dsimp only [t] at live
-    rw [supported w s.body a.good ground] at live
+    have blocked : fallStep w s.body 1 = none := Impact.supported_edge v.band ground
+    have whole : ¬fallDistance w s (duration s d) true < 1 := Int.not_lt.mpr (forced_one w s d)
+    rw [if_neg whole,blocked] at live
     simp [State.done,lock] at live
   | false =>
-    rw [force] at live cap
+    rw [force] at live
     have pos : 0 ≤ (distance w s d).units := Int.le_trans (by decide : 0 ≤ (1:Scalar).units) one
-    exact (descend_live (s:=t) _ 41 a (room _ a.1) (by decide) pos (.inr one) live cap).2
+    exact descend_live (s:=t) _ 41 v single (room _ v.free) (by decide) pos (.inr one) live
+
+theorem live_probe (a : Active w s.body) (on' : s.done = false) (legal : legalCut s d)
+    (one : 1 ≤ distance w s d) (live : (gravity w s d).done = false) :
+    ProbeResult w s.body (gravity w s d).body (distance w s d) :=
+  aligned_probe (Reach.restored a.1 (Window.cell a.good).2.1) (aligned a) on' legal one live
+
+theorem capped_wait (a : Active w s.body) (on' : s.done = false) (legal : legalCut s d)
+    (one : 1 ≤ distance w s d) (live : (gravity w s d).done = false)
+    (cap : (gravity w s d).body.resets.val = 15) :
+    Flight w s.body (gravity w s d).body (distance w s d) :=
+  ((live_probe a on' legal one live).resolve_right fun over => by have := over.2.2;omega).2
 
 variable {m drift n : Nat} {g : Scalar}
 
@@ -244,6 +297,54 @@ private theorem speed_error (range : 0 ≤ g ∧ g < 20) :
   change _ ≤ (speed g).units*_ ∧ (speed g).units*_ ≤ _ at step
   rw [show (10:Scalar).units.natAbs = 10*scale by decide] at step
   simp only [half,scale,Nat.reducePow] at step sum range ⊢;omega
+
+-- The fed_late scan multiplies the excess *after* subtracting the
+-- whole step. This is not the same binary expression as padded.
+def halfTie (g : Scalar) (m n : Nat) :=
+  let delta := (speed g-int m)*1000000
+  (delta*int n-frac 1 2).units.natAbs ≤ (frac 1 10000).units.natAbs
+
+-- Leave a wide margin: below this length even a .51 microcell
+-- total cannot reach a half cell. One more beat than this length
+-- must cross it even from .49. Neither comparison decides the tie.
+theorem half_band (range : 0 ≤ g ∧ g < 20) (whole : m ≤ 3) (size : n ≤ 10)
+    (tie : halfTie g m n) :
+    49*(scale:Int) ≤ (n:Int)*excess g m*5000000 ∧
+    (n:Int)*excess g m*5000000 ≤ 51*(scale:Int) := by
+  obtain ⟨dist,lo,hi⟩ := speed_error range
+  let d := speed g-int m
+  have sub := rounding 1030 (by decide) ((speed g).units-(int m).units) 1 (by decide)
+    (by rw [integral _ (by omega) (by omega)]
+        simp only [scale,Nat.reducePow] at lo hi ⊢;omega)
+  change _ ≤ d.units*1 ∧ d.units*1 ≤ _ at sub
+  rw [integral _ (by omega) (by omega)] at sub
+  let delta := d*1000000
+  have mul := precision (d.units*(1000000:Scalar).units) scale (by decide)
+    (by rw [million];simp only [scale,Nat.reducePow] at lo hi sub ⊢;omega)
+  change _ ≤ delta.units*scale ∧ delta.units*scale ≤ _ at mul
+  rw [million] at mul
+  have close : (delta.units-excess g m*50000).natAbs*100000 ≤ scale := by
+    simp only [excess,scale,quantum,Nat.reducePow] at dist sub mul ⊢;omega
+  have error : ((n:Int)*(delta.units-excess g m*50000)).natAbs*100000 ≤ 10*scale := by
+    rw [Int.natAbs_mul,Int.natAbs_ofNat,Nat.mul_assoc];exact Nat.mul_le_mul size close
+  rw [Int.mul_sub,←Int.mul_assoc] at error
+  have span : delta.units.natAbs ≤ 5000000*scale := by
+    simp only [scale,quantum,Nat.reducePow] at lo hi sub mul ⊢;omega
+  have bound : ((n:Int)*delta.units).natAbs ≤ 50000000*scale := by
+    rw [Int.natAbs_mul,Int.natAbs_ofNat];have := Nat.mul_le_mul size span;omega
+  let y := delta*int n
+  have prod := precision (delta.units*(int n).units) scale (by decide)
+    (by rw [integral _ (by omega) (by omega),←Int.mul_assoc,Int.mul_comm delta.units]
+        simp only [scale,Nat.reducePow] at bound ⊢;omega)
+  change _ ≤ y.units*scale ∧ y.units*scale ≤ _ at prod
+  rw [integral _ (by omega) (by omega),←Int.mul_assoc delta.units,Int.mul_comm delta.units] at prod
+  have half : 2*(frac 1 2).units = (scale:Int) := by decide
+  have last := precision (y.units-(frac 1 2).units) 1 (by decide)
+    (by simp only [scale,quantum,Nat.reducePow] at prod bound half ⊢;omega)
+  change _ ≤ (y-frac 1 2).units*1 ∧ (y-frac 1 2).units*1 ≤ _ at last
+  change (y-frac 1 2).units.natAbs ≤ _ at tie
+  have slack : (frac 1 10000).units.natAbs*9000 ≤ scale := by decide
+  simp only [scale,quantum,Nat.reducePow] at error prod half last slack ⊢;omega
 
 private theorem padded_error (range : 0 ≤ g ∧ g < 20) (len : 1 ≤ n ∧ n ≤ 10) :
     let v := (n:Int)*(2*g.units+33*scale)*50000
@@ -328,7 +429,7 @@ private theorem estimate {dt : Scalar} {k : Nat} (clock : Span dt n)
     (base : 0 ≤ g.units ∧ g.units ≤ 400*(scale:Int)) :
     let x := Probe g dt k
     let u := (n:Int)*(2*g.units+(k:Int)*scale)
-    (20*x.units-u).natAbs*10000000000 ≤ 9*scale := by
+    (20*x.units-u).natAbs*100000000000 ≤ 3*scale := by
   obtain ⟨time,half⟩ := clock
   have lo := Int.mul_le_mul_of_nonneg_left (show (1:Int) ≤ n by omega) base.1
   have hi := Int.mul_le_mul_of_nonneg_left (show (n:Int) ≤ 10 by omega) base.1
@@ -348,20 +449,20 @@ private theorem estimate {dt : Scalar} {k : Nat} (clock : Span dt n)
   rw [Int.mul_add,←Int.mul_assoc g.units (n:Int),Int.mul_left_comm g.units 10] at b'
   rw [Int.sub_mul,Int.mul_right_comm (n:Int),Int.mul_assoc 20] at c
   rw [Int.add_mul,Int.mul_right_comm (n:Int),Int.mul_assoc 20] at e
-  have grav := accurate (g.units*dt.units) scale (by decide)
+  have grav := rounding 1032 (by decide) (g.units*dt.units) scale (by decide)
     (by simp only [scale,Nat.reducePow] at a b' base hi ⊢;omega)
   change _ ≤ (g*dt).units*scale ∧ (g*dt).units*scale ≤ _ at grav
-  have power := accurate (u.units*(int k).units) scale (by decide)
+  have power := rounding 1032 (by decide) (u.units*(int k).units) scale (by decide)
     (by rw [integral _ (by omega) (by omega),←Int.mul_assoc]
         simp only [scale,Nat.reducePow] at c e top bot ⊢;omega)
   change _ ≤ (u*int k).units*scale ∧ (u*int k).units*scale ≤ _ at power
   rw [integral _ (by omega) (by omega),←Int.mul_assoc u.units] at power
-  have sum := accurate ((g*dt).units+(u*int k).units) 1 (by decide)
-    (by simp only [scale,Micro.fine,Nat.reducePow] at a b' c e top bot base lo hi grav power ⊢;omega)
+  have sum := rounding 1032 (by decide) ((g*dt).units+(u*int k).units) 1 (by decide)
+    (by simp only [scale,Nat.reducePow] at a b' c e top bot base lo hi grav power ⊢;omega)
   change _ ≤ (Probe g dt k).units*1 ∧ (Probe g dt k).units*1 ≤ _ at sum
   dsimp only
   rw [Int.mul_add,Int.mul_left_comm (n:Int) 2,Int.mul_comm (n:Int) g.units,←Int.mul_assoc (n:Int) (k:Int)]
-  simp only [scale,Micro.fine,Nat.reducePow] at a b' c e base grav power sum ⊢;omega
+  simp only [scale,Nat.reducePow] at a b' c e base grav power sum ⊢;omega
 
 -- Exact shortest difference of adjacent rounded frame endpoints.
 def shortest := frac 3 10-frac 2 10
@@ -372,14 +473,28 @@ theorem shortest_le : ∀ i : Fin 10, shortest ≤ frac (i.val+1) 10-frac i.val 
 -- need not be applied to infer these lower tests.
 def minimum (g : Scalar) (turns : Nat) := Probe g shortest (turns-30)
 
+-- The capacity scan compares a repeated shortest probe to one long
+-- wait. Bound both binary products before taking that difference.
+theorem probe_error {i : Nat} (count : i ≤ 63) (base : 0 ≤ g.units ∧ g.units ≤ 400*(scale:Int)) :
+    (20*(minimum g i).units-(2*g.units+((i-30:Nat):Int)*scale)).natAbs*100000000000 ≤ 3*scale := by
+  simpa only [Int.ofNat_one,Int.one_mul] using estimate (dt:=shortest) (n:=1) (k:=i-30)
+    (by unfold Span;decide) (by decide) (by omega) base
+
+theorem travel_error (aligned : s.now.val%5 = 0) (legal : legalCut s d)
+    (natural : s.soft = false) (base : 0 ≤ s.gravity.units ∧ s.gravity.units ≤ 400*(scale:Int)) :
+    (20*(distance w s d).units-(d.val+1:Int)*BoundaryFlight.Stride.rate s).natAbs*100000000000 ≤ 3*scale := by
+  have eq : distance w s d = Probe s.gravity (duration s d) (boost s) := by
+    simp [distance,fallDistance,Probe,boost,natural]
+  rw [eq,BoundaryFlight.Stride.rate,show min s.gravity.units (400*(scale:Int)) = s.gravity.units by omega]
+  exact estimate (n:=d.val+1) (k:=boost s) (span aligned legal) (by omega) (by unfold boost;omega) base
+
 private theorem probe_bound {i : Nat} (speed : Rate g m drift) (count : i ≤ 63) :
     20*(minimum g i).units < (20*(m:Int)-33+((i-30:Nat):Int)+1)*scale := by
   obtain ⟨pos,small,_,_,_,step,_,upper⟩ := speed
   have base : 0 ≤ g.units ∧ g.units ≤ 400*(scale:Int) :=
     ⟨Int.le_trans (by decide : 0 ≤ (0:Scalar).units) pos,Int.le_trans (Int.le_of_lt small) (by decide)⟩
-  have near := estimate (dt:=shortest) (n:=1) (k:=i-30)
-    (by unfold Span;decide) (by decide) (by omega) base
-  simp only [minimum,excess,scale,Nat.reducePow,Int.ofNat_one,Int.one_mul] at near upper ⊢;omega
+  have near := probe_error count base
+  simp only [excess,scale,Nat.reducePow] at near upper ⊢;omega
 
 theorem minimum_turns {i : Nat} (speed : Rate g m drift) (count : i ≤ 63)
     (fast : int m < minimum g i) : i = 63 := by
@@ -401,6 +516,19 @@ def Sample (s : State) (m drift n : Nat) (x : Scalar) :=
     -sharp (-x.units) ≤ (n:Int)*lane s m*50000+(n:Int)*drift ∧
     Accurate s n x)
 
+theorem infinite_floor (sdf : w.handling.sdf = 41) (soft : s.soft)
+    (aligned : s.now.val%5 = 0) (legal : legalCut s d) :
+    39*(scale:Int) ≤ (distance w s d).units := by
+  have eq : distance w s d = Probe 400 (duration s d) (boost s) := by
+    simp [distance,fallDistance,Probe,boost,sdf,soft]
+  have high := estimate (span aligned legal) (n:=d.val+1) (k:=boost s)
+    (by omega) (by unfold boost;omega) (g:=400) (by decide)
+  have extra := Int.mul_nonneg (Int.ofNat_nonneg (d.val+1)) (Int.ofNat_nonneg (boost s))
+  rw [eq];dsimp only at high
+  rw [show (400:Scalar).units = 400*(scale:Int) by decide,Int.mul_add,
+    ←Int.mul_assoc (↑(d.val+1:Nat):Int) (boost s : Int)] at high
+  simp only [scale,Nat.reducePow] at high ⊢;omega
+
 set_option maxHeartbeats 800000 in
 theorem sample (sdf : w.handling.sdf = 41) (speed : Rate s.gravity m drift)
     (enough : 20 ≤ lane s m) (aligned : s.now.val%5 = 0) (legal : legalCut s d) :
@@ -411,17 +539,7 @@ theorem sample (sdf : w.handling.sdf = 41) (speed : Rate s.gravity m drift)
   have count : boost s ≤ 33 := by unfold boost;omega
   cases soft : s.soft with
   | true =>
-    have eq : distance w s d = Probe 400 (duration s d) (boost s) := by
-      simp [distance,fallDistance,Probe,boost,sdf,soft]
-    have high := estimate clock length count (g:=400) (by decide)
-    have extra := Int.mul_nonneg (Int.ofNat_nonneg n) (Int.ofNat_nonneg (boost s))
-    have floor : 39*(scale:Int) ≤ (distance w s d).units := by
-      rw [eq];dsimp only at high
-      rw [show (400:Scalar).units = 400*(scale:Int) by decide,Int.mul_add,
-        ←Int.mul_assoc (↑(d.val+1:Nat):Int) (boost s : Int)] at high
-      change _ ≤ (Probe 400 (duration s d) (boost s)).units
-      dsimp only [n] at extra
-      simp only [scale,Nat.reducePow] at high ⊢;omega
+    have floor := infinite_floor sdf soft aligned legal
     exact ⟨Int.le_trans (by decide : (1:Scalar).units ≤ 39*(scale:Int)) floor,
       fun _ => floor,fun h => by rw [soft] at h;cases h⟩
   | false =>
@@ -433,7 +551,7 @@ theorem sample (sdf : w.handling.sdf = 41) (speed : Rate s.gravity m drift)
     let x := distance w s d
     have close := estimate clock length count base
     rw [←eq] at close
-    change (20*x.units-(n:Int)*(2*s.gravity.units+(boost s:Int)*scale)).natAbs*10000000000 ≤ 9*scale at close
+    change (20*x.units-(n:Int)*(2*s.gravity.units+(boost s:Int)*scale)).natAbs*100000000000 ≤ 3*scale at close
     have identity : (n:Int)*(2*s.gravity.units+(boost s:Int)*scale) =
         (n:Int)*excess s.gravity m+(n:Int)*lane s m*scale := by
       rw [Int.mul_assoc (n:Int) (lane s m),←Int.mul_add];congr 1

@@ -18,7 +18,9 @@ import StageCost
 import Aperture
 import Carry
 import RawLaunch
-import OrbitSchedule
+import OrbitFrame
+import RowBudget
+import CoastEntry
 import Three
 import AirFloor
 import AirStart
@@ -173,6 +175,18 @@ import Buried
 #print axioms FirstLock.RawLaunch.Covers.step
 #print axioms FirstLock.RawLaunch.Covers.follow
 #print axioms FirstLock.RawLaunch.launch
+#print axioms FirstLock.Aperture.fall_ray
+#print axioms FirstLock.Aperture.fall_location
+#print axioms FirstLock.Aperture.trial_gap
+#print axioms FirstLock.Aperture.cell_le_trial
+#print axioms FirstLock.OrbitEntry.aligned
+#print axioms FirstLock.OrbitEntry.forced_one
+#print axioms FirstLock.OrbitEntry.aligned_probe
+#print axioms FirstLock.OrbitEntry.infinite_floor
+#print axioms FirstLock.OrbitEntry.half_band
+#print axioms FirstLock.OrbitEntry.live_probe
+#print axioms FirstLock.OrbitEntry.probe_error
+#print axioms FirstLock.OrbitEntry.travel_error
 #print axioms FirstLock.OrbitEntry.capped_wait
 #print axioms FirstLock.OrbitEntry.rate_of_samples
 #print axioms FirstLock.OrbitEntry.shortest_le
@@ -185,6 +199,11 @@ import Buried
 #print axioms FirstLock.OrbitEntry.lock_time
 #print axioms FirstLock.OrbitEntry.calibration
 #print axioms FirstLock.OrbitEntry.shaft_lock
+#print axioms FirstLock.OrbitFeeder.Tie.upper
+#print axioms FirstLock.OrbitFeeder.Tie.lower
+#print axioms FirstLock.OrbitFeeder.Tie.travel
+#print axioms FirstLock.OrbitFeeder.Tie.gain
+#print axioms FirstLock.OrbitFeeder.Tie.outcome
 #print axioms FirstLock.OrbitSchedule.exact_height
 #print axioms FirstLock.OrbitSchedule.ordered_height
 #print axioms FirstLock.OrbitSchedule.project
@@ -197,6 +216,80 @@ import Buried
 #print axioms FirstLock.OrbitSchedule.first_entry
 #print axioms FirstLock.OrbitSchedule.entry_time
 #print axioms FirstLock.OrbitSchedule.lower_bound
+#print axioms FirstLock.OrbitSchedule.Filtered.no_raise
+#print axioms FirstLock.OrbitSchedule.Filtered.first_entry
+#print axioms FirstLock.OrbitSchedule.lower_sample_le
+#print axioms FirstLock.OrbitSchedule.Filtered.entry_time
+#print axioms FirstLock.OrbitSchedule.Filtered.lower_bound
+#print axioms FirstLock.OrbitFrame.envelope_step
+#print axioms FirstLock.OrbitFrame.envelope_rise
+#print axioms FirstLock.OrbitFrame.Stall.repeat_frame
+#print axioms FirstLock.OrbitFrame.Stall.lower_bound
+#print axioms FirstLock.OrbitFrame.merged
+#print axioms FirstLock.OrbitFrame.across
+#print axioms FirstLock.OrbitFrame.calibration
+#print axioms FirstLock.OrbitFrame.row_add
+#print axioms FirstLock.OrbitFrame.remainder
+#print axioms FirstLock.RowBudget.probe_mono
+#print axioms FirstLock.RowBudget.least
+#print axioms FirstLock.RowBudget.change
+#print axioms FirstLock.RowBudget.budget
+#print axioms FirstLock.RowBudget.no_lift
+#print axioms FirstLock.RowBudget.pays_rows
+#print axioms FirstLock.RowBudget.capped_entry
+#print axioms FirstLock.CoastLine.prices
+#print axioms FirstLock.CoastLine.physical
+#print axioms FirstLock.CoastLine.extra
+#print axioms FirstLock.CoastLine.opening_surplus
+#print axioms FirstLock.CoastLine.endpoints
+#print axioms FirstLock.CoastLine.interpolate
+#print axioms FirstLock.CoastLine.first
+#print axioms FirstLock.CoastLine.project
+#print axioms FirstLock.CoastLine.Band.tracks.floor_le
+#print axioms FirstLock.CoastLine.Band.limit_two
+#print axioms FirstLock.CoastLine.Band.tracks.ceiling
+#print axioms FirstLock.CoastLine.Band.tracks.crossing
+#print axioms FirstLock.CoastLine.Band.tracks.reaches
+#print axioms FirstLock.CoastLine.Label.range
+#print axioms FirstLock.CoastLine.Label.sorted
+#print axioms FirstLock.CoastLine.Label.covers.trans
+#print axioms FirstLock.CoastLine.Label.covers.tap
+#print axioms FirstLock.CoastLine.Label.covers.fall
+#print axioms FirstLock.CoastOpening.single
+#print axioms FirstLock.CoastOpening.ordered
+#print axioms FirstLock.CoastOpening.opening_price
+#print axioms FirstLock.CoastOpening.calibration
+#print axioms FirstLock.CoastWave.two_rises
+#print axioms FirstLock.CoastWave.twenty_peak
+#print axioms FirstLock.CoastWave.Guard.narrow
+#print axioms FirstLock.CoastWave.Guard.twenty
+#print axioms FirstLock.CoastWave.rise_sample
+#print axioms FirstLock.CoastWave.third_sample
+#print axioms FirstLock.CoastWave.band_width
+#print axioms FirstLock.CoastWave.Layout.to_drop
+#print axioms FirstLock.CoastWave.Layout.prefix
+#print axioms FirstLock.CoastWave.Layout.natural
+#print axioms FirstLock.CoastWave.Flood.drained
+#print axioms FirstLock.CoastWave.Wave.of_flood
+#print axioms FirstLock.CoastWave.Outside.weaken
+#print axioms FirstLock.CoastWave.Outside.press
+#print axioms FirstLock.CoastWave.Outside.wait
+#print axioms FirstLock.CoastWave.Outside.uncut
+#print axioms FirstLock.CoastMotion.active_probes
+#print axioms FirstLock.CoastMotion.hard_target
+#print axioms FirstLock.CoastMotion.natural_target
+#print axioms FirstLock.CoastMotion.tap
+#print axioms FirstLock.CoastMotion.checked
+#print axioms FirstLock.CoastMotion.finish
+#print axioms FirstLock.CoastMotion.ProbeMap.regular
+#print axioms FirstLock.CoastMotion.ProbeMap.checked
+#print axioms FirstLock.CoastEntry.reached
+#print axioms FirstLock.CoastEntry.no_return
+#print axioms FirstLock.CoastEntry.no_goal
+#print axioms FirstLock.CoastEntry.no_hit
+#print axioms FirstLock.CoastEntry.lower_bound
+#print axioms FirstLock.CoastEntry.verified
+#print axioms FirstLock.CoastEntry.calibration
 #print axioms FirstLock.Three.steady
 #print axioms FirstLock.Three.Back.ray
 #print axioms FirstLock.Three.Excluded.step

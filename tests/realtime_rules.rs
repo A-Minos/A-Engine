@@ -778,6 +778,33 @@ fn a_one_row_airborne_exit_can_require_a_new_low_before_the_climb() {
             "{now} {total} {gravity}"
         );
     }
+
+    // At 8.625G the first slam leaves .174994. Two one-row waits
+    // reach 11.000001 after the gravity rise. One ULP less misses.
+    // At 8.500015G the slam must round .199996 before either wait.
+    s.handling.sdf = 23.;
+    s.safe_lock_steps = 4;
+    s.locking = Some(30.);
+    s.lowest_y = 18;
+    s.lock_resets = 1;
+    s.rotation_resets = 63;
+    s.total_rotations = 0;
+    let tie = 17.1749935_f64;
+    for (now, gravity, y, expected) in [
+        (360095, 8.625, tie.next_down(), None),
+        (360095, 8.625, tie, Some(360110)),
+        (360100, 8.500015, 17.199995999999995, Some(360115)),
+    ] {
+        s.now = Time::from_ticks(now);
+        s.gravity = gravity;
+        s.falling_y = Some(y);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let lock = game
+            .first_locks_until(Time::from_ticks(now + 15))
+            .into_iter()
+            .find(|l| l.state == upper && l.spin == Spin::None);
+        assert_eq!(lock.map(|l| l.at.ticks()), expected, "height {y}");
+    }
 }
 
 #[test]
@@ -833,6 +860,101 @@ fn two_airborne_entrances_can_require_eleven_beats() {
 }
 
 #[test]
+fn a_full_speed_gate_can_open_on_the_first_microcell_after_rounding() {
+    let mut s = pocket_start(Piece::J);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        159_987_532_298,
+        285_212_676,
+        268_435_464,
+        1_166_082_048,
+        2_499_806_304,
+        276_955_136,
+        8_409_216,
+        1_112_023_040,
+        18_253_611_012,
+        268_435_456,
+    ];
+    s.now = Time::from_ticks(5);
+    s.gravity = 3.499975;
+    s.lowest_y = 3;
+    s.lock_resets = 14;
+    s.total_rotations = 60;
+    let target = PieceState {
+        piece: Piece::J,
+        x: 6,
+        y: 23,
+        rot: 2,
+    };
+    // It takes two or three beats to spend the nine .05 steps.
+    // Rounding onto a whole row nudges to cell one. At full charge
+    // the next beat then stops at .999999 instead of skipping the gate.
+    for (turns, y, expected) in [
+        (57, 17.450003, None),
+        (57, 17.450004, Some(20)),
+        (59, 17.450005, None),
+        (59, 17.450006, Some(25)),
+    ] {
+        s.rotation_resets = turns;
+        s.falling_y = Some(y);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let lock = game
+            .first_locks_until(Time::from_ticks(35))
+            .into_iter()
+            .find(|l| l.state == target && l.spin == Spin::None && l.used_hold);
+        assert_eq!(lock.map(|l| l.at.ticks()), expected, "height {y}");
+    }
+}
+
+#[test]
+fn a_gravity_rise_can_reach_the_third_row_of_a_shaft() {
+    let mut s = pocket_start(Piece::L);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        416_680_257_024,
+        4_718_630,
+        295_557_922_902,
+        104_589_230_336,
+        17_205_100_544,
+        79_458_076_676,
+        81_604_657_424,
+        277_990_123_616,
+        4_362_293_762,
+        69_258_793_488,
+    ];
+    s.grounded = true;
+    s.lowest_y = -2;
+    s.gravity = 3.499999;
+    s.lock_resets = 15;
+    s.rotation_resets = 63;
+    s.total_rotations = 31;
+
+    // Two rows retain .999994 on the first beat. After the rise,
+    // the second beat advances from 3.999994 to 6.000001. One
+    // microcell less, or the same wait before the rise, misses.
+    for (now, y, expected) in [
+        (359945, 17.999994, None),
+        (360045, 17.999993, None),
+        (360045, 17.999994, Some(360055)),
+    ] {
+        s.now = Time::from_ticks(now);
+        s.falling_y = Some(y);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let locks = game.first_locks_until(Time::from_ticks(now + 10));
+        for (x, rot, spin) in [(0, 1, Spin::None), (1, 3, Spin::Mini)] {
+            let state = PieceState {
+                piece: Piece::L,
+                x,
+                y: 35,
+                rot,
+            };
+            let lock = locks.iter().find(|l| l.state == state && l.spin == spin);
+            assert_eq!(lock.map(|l| l.at.ticks()), expected, "{now} {y} {spin:?}");
+        }
+    }
+}
+
+#[test]
 fn a_repeated_climb_can_enter_a_shaft_one_beat_earlier_after_gravity_rises() {
     let mut s = pocket_start(Piece::I);
     s.game.observable.hold_used = true;
@@ -848,26 +970,33 @@ fn a_repeated_climb_can_enter_a_shaft_one_beat_earlier_after_gravity_rises() {
         13_053_198_704,
         21_474_936_962,
     ];
-    s.falling_y = Some(17.000000499999995);
     s.grounded = true;
     s.lowest_y = -1;
     s.lock_resets = 15;
-    s.rotation_resets = 61;
-    s.total_rotations = 28;
     s.locking = Some(29.75);
-    s.gravity = 3.52172;
 
-    // Two kicks can recover the two rows spent on each wait. At the
-    // opening rate, 23 beats add only 49,956 of the 50,000 microcells
-    // needed. A frame ending after the first beat advances the entry.
     let mut table = a_engine::realtime::FirstLockTable::default();
-    for (now, entrance) in [(90, 24), (360045, 23)] {
+    for (now, height, gravity, turns, total, entrance) in [
+        // At the opening rate, 23 beats add only 49,956 of the 50,000
+        // microcells needed. A frame ending after one beat advances entry.
+        (90, 17.000000499999995, 3.52172, 61, 28, 24),
+        (360045, 17.000000499999995, 3.52172, 61, 28, 23),
+        // A three-beat fall is on a rounding tie. Some launch rows
+        // require the preceding beat to feed them. After twelve frames
+        // the best fractions are .999993 and .999995; the rise adds six.
+        (359450, 17.999958, 3.500001666666666, 63, 31, 122),
+        (359450, 17.999959, 3.500001666666666, 63, 31, 121),
+    ] {
         s.now = Time::from_ticks(now);
+        s.falling_y = Some(height);
+        s.gravity = gravity;
+        s.rotation_resets = turns;
+        s.total_rotations = total;
         let game = RealtimeGame::restore(s.clone()).unwrap();
         let at = |n: u64| Time::from_ticks(now + 5 * n);
         for (cut, count) in [(entrance - 1, 71), (entrance, 82), (entrance + 1, 95)] {
             game.first_locks_into(at(cut), &mut table);
-            assert_eq!(table.iter_parts().len(), count, "{now} {cut}");
+            assert_eq!(table.iter_parts().len(), count, "{height} {now} {cut}");
         }
         let owned = game.first_locks_until(at(entrance + 1));
         assert_eq!(owned.len(), table.iter().len());
@@ -1280,24 +1409,72 @@ fn timed_route_does_not_refill_phase_when_slamming() {
     );
 }
 
+const S_WELL: [u64; 10] = [
+    0,
+    0,
+    0,
+    4362076160,
+    20711473152,
+    171801331072,
+    283536068608,
+    21777127680,
+    69793218560,
+    1140850752,
+];
+
+#[test]
+fn the_last_spare_reset_can_keep_an_infinite_drop_alive_in_a_six_row_well() {
+    let mut s = pocket_start(Piece::S);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = S_WELL;
+    s.game.observable.board[1] = 1 << 13;
+    s.game.observable.board[2] = (1 << 25) - (1 << 16);
+    s.game.observable.active = PieceState {
+        piece: Piece::S,
+        x: -1,
+        y: 20,
+        rot: 1,
+    };
+    s.falling_y = Some(17.1);
+    s.lowest_y = 0;
+    s.rotation_resets = 30;
+    s.total_rotations = 31;
+    s.gravity = 8.;
+
+    // A natural wait raises the phase to .9. Soft drop then descends
+    // six rows in one beat without setting a record. With all resets
+    // spent that same overrun locks at tick 10, before the climb.
+    let end = Time::from_ticks(25);
+    for (resets, expected) in [(14, Some(end)), (15, None)] {
+        s.lock_resets = resets;
+        let mut game = RealtimeGame::restore(s.clone()).unwrap();
+        let found = game.first_locks_until(end).into_iter().find(|l| {
+            let mut cells = l.state.cells();
+            cells.sort_unstable();
+            l.spin == Spin::None && cells == [(7, 16), (7, 17), (8, 15), (8, 16)]
+        });
+        assert_eq!(found.as_ref().map(|l| l.at), expected);
+        if let Some(lock) = found {
+            let events = lock
+                .inputs
+                .into_iter()
+                .flat_map(|e| game.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(matches!(&events[..],
+                [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+                    if *at == end && placement.state == lock.state && placement.spin == Spin::None
+            ));
+        }
+    }
+}
+
 #[test]
 fn timed_route_preserves_a_mini_after_climbing_out_of_the_well() {
     // S terrain from lock-frontier. The official core locks this Mini
     // above spawn after six beats, including the descent and climb back.
     let mut snapshot = pocket_start(Piece::S);
     snapshot.grounded = true;
-    snapshot.game.observable.board = [
-        0,
-        0,
-        0,
-        4362076160,
-        20711473152,
-        171801331072,
-        283536068608,
-        21777127680,
-        69793218560,
-        1140850752,
-    ];
+    snapshot.game.observable.board = S_WELL;
     check_pocket(
         RealtimeGame::restore(snapshot).unwrap(),
         Piece::S.spawn().offset(1, 3),

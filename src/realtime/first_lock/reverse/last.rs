@@ -202,14 +202,14 @@ pub(super) struct Gates {
     any: OnceCell<Vec<Turns>>,
     low: OnceCell<Vec<Turns>>,
     shaft: OnceCell<Option<(u64, u64)>>,
-    safety: [OnceCell<Safety>; 2],
+    safety: [OnceCell<Safety>; 3],
     visits: Cell<usize>,
 }
 
 impl super::Slice<'_> {
     pub(super) fn safety_live(&self, i: usize, b: Body, here: usize, cut: usize) -> bool {
         let g = self.game;
-        if !(2..=3).contains(&cut) {
+        if !(1..=3).contains(&cut) {
             return true;
         }
         // Until a raw integer kick regularizes the height, the lowered
@@ -236,7 +236,7 @@ impl super::Slice<'_> {
             gate,
             phase_locked,
             micro,
-        } = self.last.safety[cut - 2].get_or_init(|| self.safety_layers(end));
+        } = self.last.safety[cut - 1].get_or_init(|| self.safety_layers(end));
         // With no phase-changing approach, even a fresh kick to .1
         // is too high. A whole slam preserves the rounded fraction;
         // only a raw double probe can still wrap it to one microcell.
@@ -261,25 +261,105 @@ impl super::Slice<'_> {
         layers[left][i].allows(b, if left == 1 { *gate } else { None })
     }
 
+    // On regular rows, integer shifts, kick resets and whole slams
+    // are monotone in the absolute height. Keep their maximum at each
+    // launch, including the rounding of any new record before it.
+    fn opening_heights(&self) -> Vec<f64> {
+        let graph = self.graph;
+        let mut heights = vec![f64::NEG_INFINITY; graph.len()];
+        let mut queue = VecDeque::from([0]);
+        heights[0] = self.game.falling_y;
+        while let Some(i) = queue.pop_front() {
+            let v = &graph.vertices[i];
+            let y = heights[i];
+            for &(j, edge) in graph.exits(v) {
+                let j = usize::from(j);
+                let drop = f64::from(v.pose.0.y - graph.vertices[j].pose.0.y);
+                let next = match edge {
+                    Edge::Slam => crate::realtime::free_fall_y(y, drop),
+                    Edge::Kick if self.game.total_rotations <= 30 => y.max(y.floor() + 0.1) + drop,
+                    _ => y + drop,
+                };
+                if next > heights[j] {
+                    heights[j] = next;
+                    queue.push_back(j);
+                }
+            }
+        }
+        heights
+    }
+
     fn safety_layers(&self, cut: usize) -> Safety {
         let g = self.game;
         let graph = self.graph;
         // Until the first whole slam a double probe pays one fewer
         // step. Afterwards the rounded phase is one microcell, or .1
         // after a fresh kick. Keep separate launch labels for the two.
-        let start = Body::read(g, true).phase();
+        let root = Body::read(g, true);
+        let start = root.phase();
         let high = graph.boundary && start >= Body::DOUBLE_PROBE;
-        let opening = if high && g.total_rotations > 30 {
-            0.00000151
-        } else {
-            let phase = if high { 0. } else { start };
-            phase.max(if g.total_rotations > 30 { 0. } else { 0.1 }) + 0.00000251
-        };
-        // Below one row per beat, a regularized launch can need more
-        // charge to reach support than it could survive there. Keep
-        // the one-microcell exit separate from the .1 kick route.
-        let tiny = g.gravity * 0.1 + 0.00000161 < 1. && (cut > 1 || opening > 0.00000161);
-        let mut layers = Vec::with_capacity(cut + 1 + usize::from(high) + usize::from(tiny));
+        let mut opening = if high { 0.00000151 } else { start + 0.00000251 };
+        let first = super::flight(g.now.ticks(), g.gravity, 1);
+        // Include half a microcell for endpoint rounding. Whole
+        // translations of a .1 kick preserve the same microcell.
+        const KICK: f64 = 0.1 + 0.5001 / super::ROW as f64;
+        if g.total_rotations <= 30 {
+            opening = opening.max(KICK);
+        }
+        // If a fresh kick is short, charge just enough to cross.
+        // A suffix capped at this speed inherits at most that residue.
+        let boosted = first(30) + KICK < 1.;
+        let mut cap = 30;
+        if cut == 2 && boosted {
+            while first(cap) + opening < 1. {
+                cap += 1;
+            }
+        }
+        // Each lift costs a turn per two rows. A boosted fresh kick
+        // also has to retain its opening charge: after a record the
+        // next boost would already require 31 lifetime turns.
+        let mut fresh_ceiling = i8::MIN;
+        if g.total_rotations <= 30 {
+            let mut fresh = 30 - g.total_rotations as u8;
+            if boosted {
+                fresh = if first(cap) + KICK < 1. {
+                    0
+                } else {
+                    fresh.min(cap.saturating_sub(g.rotation_resets))
+                };
+            }
+            fresh_ceiling = g.game.active().y + 2 * fresh as i8;
+        }
+        // Before a one-row entry the opening is either raw, rounded
+        // once by a whole slam, or reset to .1 by a fresh kick. Keep
+        // the largest of those phases, not the rounding allowance
+        // from every possible approach. The landing is on the grid.
+        let unit = f64::from(super::ROW);
+        let mut residue = 1.;
+        let mut tied = false;
+        if cut == 2 {
+            let raw = if high { 1. } else { start * unit };
+            let mut launch = (raw + 0.5001).floor();
+            if g.rotation_resets <= cap {
+                // Without a compulsory new record the launch can
+                // still use the unrounded snapshot.
+                launch = launch.max(raw);
+            }
+            launch = launch.max(1.);
+            if g.total_rotations <= 30 {
+                launch = launch.max(unit / 10.);
+            }
+            let arrival = launch + first(cap) * unit;
+            residue = (arrival + 0.5001).floor() - unit;
+            // Only an ambiguous round needs the actual tap rows.
+            let tie = |x: f64| (x + 0.4999).floor() != (x + 0.5001).floor();
+            tied = root.regular() && residue > 1. && (tie(raw) || tie(arrival));
+        }
+        // Include the one-microcell nudge and every raw phase
+        // accepted by safety_live, then allow rounding at the exit.
+        let low_phase = (residue.max(1.1) + 0.5001) / unit;
+        let tiny = g.gravity * 0.1 + low_phase < 1. && (cut > 1 || opening > low_phase);
+        let mut layers = Vec::with_capacity(cut + 1 + usize::from(high));
         let mut queue = VecDeque::new();
         // All taps are free in time, but the final positive segment
         // consumes a safety step. Only the approach to this closure
@@ -322,19 +402,73 @@ impl super::Slice<'_> {
             && 2. - self.peak * 0.1 > 0.00000151
             && 3. * (2. - g.gravity * 0.1) < 0.04999
             && graph.vertices.iter().all(|v| (v.below.len() as f64) < soft);
+        // Before the first wait only a slam to a new low can shed
+        // charge. Grant every such support for free and count just
+        // the turns needed to climb back to a launch. In three beats
+        // an unspent contact still has to keep this charge for the
+        // two following gates.
+        let mut opening_turns = Vec::new();
+        if cut == 3 && g.rotation_resets > 0 {
+            opening_turns.resize(graph.len(), g.rotation_resets);
+            for (i, v) in graph.vertices.iter().enumerate() {
+                if v.below.is_empty() && v.pose.1 == crate::Spin::None && v.pose.0.y < g.lowest_y {
+                    opening_turns[i] = 0;
+                    queue.push_back(i);
+                }
+            }
+            while let Some(i) = queue.pop_front() {
+                for &(j, edge) in graph.exits(&graph.vertices[i]) {
+                    let j = usize::from(j);
+                    let turns =
+                        opening_turns[i] + u8::from(matches!(edge, Edge::Turn | Edge::Kick));
+                    if turns < opening_turns[j] {
+                        opening_turns[j] = turns;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
         let mut gate = None;
         let terminal = inside
             .iter()
             .map(|&hit| if hit { Live::ALL } else { Live::NONE })
             .collect::<Vec<_>>();
         layers.push(terminal);
-        let ordinary = (1..=cut).map(|left| {
-            let phase = if left == cut { opening } else { 1.000003 };
-            (left, phase, false)
-        });
+        let stage = |left| (left, if left == cut { opening } else { 1.000003 }, false);
+        let ordinary = (2..=cut).map(stage);
         let raw = high.then_some((cut, 0.00000151, true));
-        let micro = tiny.then_some((1, 0.00000161, false));
-        for (left, phase, double) in ordinary.chain(raw).chain(micro) {
+        let small = tiny.then_some((1, low_phase, false));
+        let mut micro: Option<Vec<Live>> = None;
+        let gate_entry = |v: &super::Vertex, j: usize, dest: Live| {
+            dest.turns <= cap + 1
+                && graph.vertices[j].pose.0.y >= v.highest_low
+                && v.pose.0.y > fresh_ceiling
+        };
+        // First price the last wait at any phase. This identifies
+        // the entrances to check before repeating it at low phase.
+        for (left, mut phase, double) in std::iter::once(stage(1))
+            .chain(small)
+            .chain(ordinary)
+            .chain(raw)
+        {
+            let micro_pass = left == 1 && !double && layers.len() > 1;
+            if micro_pass && tied {
+                let heights = self.opening_heights();
+                let mut exact = 1.1_f64;
+                for (i, v) in graph.vertices.iter().enumerate() {
+                    if heights[i].is_finite()
+                        && let Some(&j) = graph.below(v).first()
+                        && layers[1][j].turns > 0
+                        && gate_entry(v, j, layers[1][j])
+                    {
+                        let row =
+                            super::super::height_origin(v.pose.0.piece) - f64::from(v.pose.0.y);
+                        let landed = crate::realtime::free_fall_y(heights[i], first(cap));
+                        exact = exact.max(((landed - row) * unit).round());
+                    }
+                }
+                phase = phase.min((exact + 0.5001) / unit);
+            }
             let here = cut - left;
             let mut clock = g.clock();
             clock.advance(here as u16);
@@ -372,6 +506,7 @@ impl super::Slice<'_> {
                     gate = Some((cap, (2 * super::ROW + 3).saturating_sub(step)));
                 }
                 let after = &layers[left - dt];
+                let tiny_arrival = here == 0 && !double && left == 2 && dt == 1;
                 for (i, v) in graph.vertices.iter().enumerate() {
                     if live[i] == Live::ALL {
                         continue;
@@ -383,7 +518,7 @@ impl super::Slice<'_> {
                             break;
                         }
                         let contact = n == ray.len();
-                        let dest = after[j];
+                        let mut dest = after[j];
                         if dest == Live::NONE {
                             continue;
                         }
@@ -402,6 +537,21 @@ impl super::Slice<'_> {
                             continue;
                         }
                         let y = graph.vertices[j].pose.0.y;
+                        // A one-row entry without a new record pays
+                        // its full charge against the suffix cap.
+                        // A soft overrun can instead preserve the old
+                        // phase, but requires a spare lock reset.
+                        let unspent = dest.turns > 0;
+                        if tiny_arrival
+                            && n == 1
+                            && gate_entry(v, j, dest)
+                            && let Some(low) = &micro
+                        {
+                            let m = low[j];
+                            dest.turns = dest.turns.min(m.turns);
+                            dest.resets = dest.resets.max(m.resets);
+                            dest.recharge = dest.recharge.min(m.recharge);
+                        }
                         // A later recharge can relax this charge bound,
                         // but cannot rescue a forced lock on this very
                         // landing. Only a record here can do that.
@@ -409,6 +559,13 @@ impl super::Slice<'_> {
                             && (n != 0 || step < super::ROW)
                             && (dest.turns > 0 || dest.resets > 0 || y > dest.recharge);
                         let clears = record || dest.recharge < v.highest_low;
+                        if here == 0
+                            && !clears
+                            && dest.resets == 0
+                            && opening_turns.get(i).is_some_and(|&min| min >= dest.turns)
+                        {
+                            continue;
+                        }
                         // A slow suffix needs a compatible incoming
                         // charge, not just a landing at some faster rate.
                         let speeds = if clears || dest.turns == 64 {
@@ -418,7 +575,7 @@ impl super::Slice<'_> {
                         };
                         live[i].merge(Live {
                             turns: (64 - speeds.leading_zeros()) as u8,
-                            resets: if hit && (dest.turns > 0 || clears) {
+                            resets: if hit && (unspent || clears) {
                                 MAX_LOCK_RESETS
                             } else {
                                 dest.resets
@@ -471,9 +628,12 @@ impl super::Slice<'_> {
                     }
                 }
             }
-            layers.push(live);
+            if micro_pass {
+                micro = Some(live);
+            } else {
+                layers.push(live);
+            }
         }
-        let micro = if tiny { layers.pop() } else { None };
         Safety {
             layers,
             gate,
