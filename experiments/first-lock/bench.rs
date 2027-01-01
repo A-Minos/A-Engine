@@ -135,36 +135,143 @@ fn measure(games: &[RealtimeGame], solve: fn(&RealtimeGame) -> Vec<FirstLock>) -
 
 pub(super) fn run() {
     let games = sample();
+    batch(&games);
+    // Keep the boards and phases fixed. Compare finite rates in the
+    // opening, then at the last cut before gravity increases in frame 7201.
+    for (sdf, may_20g, late) in [
+        (6., false, None),
+        (5., false, None),
+        (20., false, None),
+        (39., true, None),
+        (40., false, None),
+        (40., true, None),
+        (40., true, Some(0.4999)),
+        (40., false, Some(0.49996)),
+        (40., true, Some(0.49996)),
+        (40., true, Some(0.5)),
+    ] {
+        let group: Vec<_> = games
+            .iter()
+            .map(|game| {
+                let mut s = game.snapshot();
+                s.handling = Handling {
+                    sdf,
+                    may_20g,
+                    ..Handling::default()
+                };
+                if let Some(gravity) = late {
+                    s.now = Time::from_frame_subframe(7200, 9);
+                    s.gravity = gravity;
+                }
+                RealtimeGame::restore(s).unwrap()
+            })
+            .collect();
+        batch(&group);
+    }
+}
+
+fn batch(games: &[RealtimeGame]) {
+    let handling = games[0].handling();
+    let legacy = handling.sdf == 41.;
     let mut paths = 0;
     let mut events = 0;
-    for g in &games {
+    let mut buffer = a_engine::realtime::FirstLockTable::default();
+    let deadline = Time::from_ticks(u64::MAX);
+    for g in games {
         let locks = g.first_locks();
-        assert_eq!(validate(g, &old_menu(g)), validate(g, &locks));
+        g.first_locks_into(deadline, &mut buffer);
+        assert_eq!(buffer.iter().len(), locks.len());
+        for (a, b) in buffer.iter().zip(&locks) {
+            assert_eq!(
+                (a.at, a.state, a.spin, a.used_hold, a.inputs),
+                (b.at, b.state, b.spin, b.used_hold, b.inputs.as_slice())
+            );
+        }
+        let keys = validate(g, &locks);
+        if legacy {
+            assert_eq!(validate(g, &old_menu(g)), keys);
+        }
+        let mut geometry = g
+            .game()
+            .legal_moves()
+            .into_iter()
+            .map(|mv| {
+                let p = mv.placement();
+                let mut cells = p.state.cells();
+                cells.sort_unstable();
+                (mv.uses_hold(), p.state.piece.index(), cells, p.spin)
+            })
+            .collect::<Vec<_>>();
+        geometry.sort_unstable();
+        let mut actual = keys
+            .into_iter()
+            .map(|(_, h, p, c, s)| (h, p, c, s))
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, geometry);
         assert!(locks.iter().any(|l| l.used_hold) && locks.iter().any(|l| !l.used_hold));
         paths += locks.len();
         events += locks.iter().map(|l| l.inputs.len()).sum::<usize>();
     }
     let mut old = [0u128; 21];
     let mut new = [0u128; 21];
+    let mut reused = [0u128; 21];
+    let mut scanned = [0u128; 21];
     for i in 0..21 {
+        let packed = |scan: bool| {
+            let start = Instant::now();
+            // Include installing the fixed taps once per batch, then
+            // overwrite the active timestamps and routes on every board.
+            let mut buffer = a_engine::realtime::FirstLockTable::default();
+            for g in games {
+                black_box(g).first_locks_into(deadline, &mut buffer);
+                black_box(&buffer);
+                if scan {
+                    // Include reading every result and borrowing its tape.
+                    for lock in buffer.iter() {
+                        black_box(lock);
+                    }
+                }
+            }
+            drop(buffer);
+            start.elapsed().as_nanos()
+        };
         if i % 2 == 0 {
-            old[i] = measure(&games, old_menu);
-            new[i] = measure(&games, RealtimeGame::first_locks);
+            if legacy {
+                old[i] = measure(games, old_menu);
+            }
+            new[i] = measure(games, RealtimeGame::first_locks);
+            reused[i] = packed(false);
+            scanned[i] = packed(true);
         } else {
-            new[i] = measure(&games, RealtimeGame::first_locks);
-            old[i] = measure(&games, old_menu);
+            scanned[i] = packed(true);
+            reused[i] = packed(false);
+            new[i] = measure(games, RealtimeGame::first_locks);
+            if legacy {
+                old[i] = measure(games, old_menu);
+            }
         }
     }
     old.sort_unstable();
     new.sort_unstable();
+    reused.sort_unstable();
+    scanned.sort_unstable();
     let per_board = |ns: u128| ns as f64 / games.len() as f64;
     println!(
-        "{} boards, {paths} locks, {events} input edges per round, 21 rounds, one thread",
+        "SDF {} May20G {} {}G: {} boards, {paths} locks, {events} input edges per round, 21 rounds, one thread",
+        handling.sdf,
+        handling.may_20g,
+        games[0].snapshot().gravity,
         games.len()
     );
+    print!("median ns/board: ");
+    if legacy {
+        print!("timed_moves + paths {:.1}, ", per_board(old[10]));
+    }
     println!(
-        "median ns/board: timed_moves + paths {:.1}, first_locks {:.1}",
-        per_board(old[10]),
-        per_board(new[10])
+        "first_locks {:.1}, first_locks_into {:.1}, first_locks_into + iter {:.1}",
+        per_board(new[10]),
+        per_board(reused[10]),
+        per_board(scanned[10])
     );
 }

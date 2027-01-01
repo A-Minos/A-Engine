@@ -152,7 +152,7 @@ pub(super) fn time_extras(
         free,
         starts,
         instant,
-        two_rows: start.phase + start.clock.fall_bound() > 2 * timed::ROW,
+        two_rows: start.phase + start.clock.fall_bound(41) > 2 * timed::ROW,
     };
     for (r, v) in free.iter().enumerate() {
         for x in 0..W {

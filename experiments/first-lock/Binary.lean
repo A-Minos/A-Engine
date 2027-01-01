@@ -14,9 +14,9 @@ structure Scalar where
   deriving DecidableEq, Repr
 
 namespace Scalar
-private def scale : Nat := 2^1074
-private def hidden : Nat := 2^52
-private def sign : Nat := 2^63
+def scale : Nat := 2^1074
+def hidden : Nat := 2^52
+def sign : Nat := 2^63
 
 def units (x : Scalar) : Int :=
   let b := x.bits.val
@@ -25,11 +25,42 @@ def units (x : Scalar) : Int :=
   let mag := if e == 0 then f else (hidden + f) <<< (e-1)
   if b < sign then Int.ofNat mag else -(Int.ofNat mag)
 
+-- Binary search keeps reduction of the scaled integers shallow enough
+-- to check concrete snapshots with kernel evaluation. Compiled code
+-- uses Nat.log2 via the equality below.
+private def exponent (x : Nat) : Nat → Nat → Nat
+  | 0, lo => lo
+  | k+1, lo =>
+    let mid := lo + 2^k
+    exponent x k (if 2^mid ≤ x then mid else lo)
+
+private theorem exponent_eq (x : Nat) (hx : x ≠ 0) (k lo : Nat)
+    (a : lo ≤ x.log2) (b : x.log2 < lo + 2^k) : exponent x k lo = x.log2 := by
+  induction k generalizing lo with
+  | zero => rw [exponent]; simp only [Nat.pow_zero] at b; omega
+  | succ k ih =>
+    simp only [exponent, ← Nat.le_log2 hx]
+    rw [Nat.pow_succ] at b
+    split <;> apply ih <;> omega
+
+def floorLog (n : Nat) :=
+  if n = 0 then 0 else if n < 2^4096 then exponent n 12 0 else n.log2
+
+@[csimp] theorem floorLog_eq : floorLog = Nat.log2 := by
+  funext n
+  unfold floorLog
+  split
+  · next h => subst n; decide
+  · next h =>
+    split
+    · next he => exact exponent_eq n h 12 0 (Nat.zero_le _) ((Nat.log2_lt h).mpr he)
+    · rfl
+
 -- Round n/d in units of the smallest subnormal, ties to even. If the
 -- significand carries, adding it directly to the exponent advances the binade.
-private def round (n : Int) (d : Nat) : Scalar :=
+def round (n : Int) (d : Nat) : Scalar :=
   let m := n.natAbs
-  let shift := (m / d).log2 - 52
+  let shift := floorLog (m / d) - 52
   let den := d <<< shift
   let q := m / den
   let twice := 2 * (m % den)

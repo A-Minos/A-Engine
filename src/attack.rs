@@ -96,8 +96,31 @@ impl Meta {
         // controller ticks therefore observe the last completed logic frame.
         let frame = now.logic_frame_floor();
         let first_increment = self.multiplier_logic_frame.max(MARGIN);
-        for _ in first_increment..frame {
+        let mut left = frame.saturating_sub(first_increment);
+        while left != 0 {
+            let before = self.garbage_multiplier;
             self.garbage_multiplier += INCREASE_PER_FRAME;
+            left -= 1;
+            if left == 0 || self.garbage_multiplier == before {
+                break;
+            }
+            // A restored motion clock can be far ahead of the last lock.
+            // Within a binary exponent the rounded increment has a fixed
+            // stride in representable values. The first addition also
+            // resolves a possible half-way tie to an even significand.
+            const FRACTION: u64 = (1 << (f64::MANTISSA_DIGITS - 1)) - 1;
+            let bits = self.garbage_multiplier.to_bits();
+            let last = bits | FRACTION;
+            if before.to_bits() | FRACTION != last {
+                continue;
+            }
+            let stride = (self.garbage_multiplier + INCREASE_PER_FRAME).to_bits() - bits;
+            if stride == 0 {
+                break;
+            }
+            let steps = left.min((last - bits) / stride);
+            self.garbage_multiplier = f64::from_bits(bits + stride * steps);
+            left -= steps;
         }
         self.multiplier_logic_frame = self.multiplier_logic_frame.max(frame);
         self.garbage_multiplier
@@ -665,11 +688,26 @@ mod tests {
     /// both the update order and accumulation semantics.
     #[test]
     fn multiplier_preserves_per_frame_binary64_accumulation() {
+        let mut meta = Meta::default();
         let out = resolve_lock(
-            &mut Meta::default(),
+            &mut meta,
             &clear(4, Spin::None),
             Time::from_logic_frame(18_300),
         );
         assert_eq!(out.total, 7);
+
+        // Resume immediately before the first exponent change and cross
+        // several more boundaries in the interval between two locks.
+        let frame = 145_901;
+        let expected = (10_800..frame).fold(1.0_f64, |m, _| m + 0.008 / 60.0);
+        resolve_lock(
+            &mut meta,
+            &clear(0, Spin::None),
+            Time::from_logic_frame(frame),
+        );
+        assert_eq!(
+            meta.snapshot_v1().garbage_multiplier.to_bits(),
+            expected.to_bits()
+        );
     }
 }

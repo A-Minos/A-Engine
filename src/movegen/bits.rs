@@ -170,39 +170,46 @@ struct Timing<'a> {
     late: &'a mut Vec<(OutputKey, u16)>,
 }
 
+// Tell the open-column consumer which masks can contain anything
+// besides its direct drops.
+enum Extras {
+    None,
+    VerticalMinis,
+    General,
+}
+
 #[inline(always)]
-fn generate<const N: usize, const SPIN: bool>(
+fn generate<const N: usize, const SPIN: bool, Out>(
     board: &[u32; 10],
     piece: Piece,
     timing: Option<Timing<'_>>,
-) -> [Planes; 3] {
+    collect: impl FnOnce([&Planes; 3], Extras) -> Out,
+) -> Out {
     let mut padded = [u32::MAX; 16];
     padded[2..12].copy_from_slice(board);
     let board = &padded;
     let mut free = [[0; W]; 4];
-    let mut seen = [[0; W]; 4];
     let mut goals = [[0; W]; 4];
     let mut missing = 0;
     #[inline(always)]
-    fn process(board: &[u32; 16], piece: Piece, r: u8) -> (Mask, Mask, Mask, u32) {
+    fn process(board: &[u32; 16], piece: Piece, r: u8) -> (Mask, Mask, u32) {
         let valid = legal(board, piece, r);
         let mut missing = 0;
-        let top = ray(valid);
         let mut rest = [0; W];
         for x in 0..W {
             rest[x] = valid[x] & !(valid[x] << 1);
+            // A legal origin with an obstructed row above it is in a
+            // buried interval. Test it in parallel with the supports.
+            missing |= valid[x] & (!valid[x] >> 1);
         }
-        for x in 0..W {
-            missing |= rest[x] & !top[x];
-        }
-        (valid, top, rest, missing)
+        (valid, rest, missing)
     }
     // Constant rotations let LLVM fold the cell tables and shifts into
     // vector operations. A loop here leaves the offsets dynamic.
     macro_rules! add {
         ($r:literal) => {{
             let m;
-            (free[$r], seen[$r], goals[$r], m) = process(board, piece, $r);
+            (free[$r], goals[$r], m) = process(board, piece, $r);
             missing |= m;
         }};
     }
@@ -214,11 +221,34 @@ fn generate<const N: usize, const SPIN: bool>(
         add!(2);
         add!(3);
     }
-    // A direct ray covers its first support. An uncovered support may
-    // still be on another orientation's ray at the same origin.
+    // Each free interval contributes one support. A single interval is
+    // open to the sky, so none of these placements can be immobile.
+    // T corners can still give a spin even with room to move up.
+    if missing == 0 {
+        if !SPIN || piece != Piece::T {
+            return collect([&goals, &[[0; W]; 4], &[[0; W]; 4]], Extras::None);
+        }
+        if timing.is_none() {
+            // With every legal pose open above, a horizontal T has
+            // both upper corners clear. A vertical T needs both lower
+            // corners and the one behind it. Only the sideways kick
+            // from rotation 0 can enter; the front upper corner is free.
+            let mut mini = [[0; W]; 4];
+            for x in 1..W - 1 {
+                let lower = (board[x] & board[x + 2]) << 2;
+                mini[1][x] = goals[1][x] & board[x] & lower & free[0][x + 1];
+                mini[3][x] = goals[3][x] & board[x + 2] & lower & free[0][x - 1];
+            }
+            return collect([&goals, &mini, &[[0; W]; 4]], Extras::VerticalMinis);
+        }
+    }
+    let mut seen = free;
     let mut union = [0; W];
     let mut complete = false;
     if missing != 0 {
+        for r in 0..N {
+            seen[r] = ray(free[r]);
+        }
         if N == 2 {
             opposite(&mut free);
             opposite(&mut seen);
@@ -302,7 +332,7 @@ fn generate<const N: usize, const SPIN: bool>(
             time_extras(piece, timing, &free, &direct, [&goals, &mini, &full], board);
         }
     }
-    [goals, mini, full]
+    collect([&goals, &mini, &full], Extras::General)
 }
 
 fn t_spins<T: Column>(
@@ -351,19 +381,20 @@ fn t_spins<T: Column>(
 }
 
 #[inline(always)]
-fn masks<const SPIN: bool>(
+fn masks<const SPIN: bool, Out>(
     cols: &[u32; 10],
     piece: Piece,
     timing: Option<Timing<'_>>,
-) -> [Planes; 3] {
+    collect: impl FnOnce([&Planes; 3], Extras) -> Out,
+) -> Out {
     match piece {
-        Piece::I => generate::<2, SPIN>(cols, Piece::I, timing),
-        Piece::O => generate::<1, SPIN>(cols, Piece::O, timing),
-        Piece::S => generate::<2, SPIN>(cols, Piece::S, timing),
-        Piece::Z => generate::<2, SPIN>(cols, Piece::Z, timing),
-        Piece::J => generate::<4, SPIN>(cols, Piece::J, timing),
-        Piece::L => generate::<4, SPIN>(cols, Piece::L, timing),
-        Piece::T => generate::<4, SPIN>(cols, Piece::T, timing),
+        Piece::I => generate::<2, SPIN, _>(cols, Piece::I, timing, collect),
+        Piece::O => generate::<1, SPIN, _>(cols, Piece::O, timing, collect),
+        Piece::S => generate::<2, SPIN, _>(cols, Piece::S, timing, collect),
+        Piece::Z => generate::<2, SPIN, _>(cols, Piece::Z, timing, collect),
+        Piece::J => generate::<4, SPIN, _>(cols, Piece::J, timing, collect),
+        Piece::L => generate::<4, SPIN, _>(cols, Piece::L, timing, collect),
+        Piece::T => generate::<4, SPIN, _>(cols, Piece::T, timing, collect),
     }
 }
 
@@ -409,15 +440,104 @@ impl Positions {
                     }
                     let y = bits.trailing_zeros() as i8 - 2;
                     bits &= bits - 1;
-                    Some(PieceState {
+                    let s = PieceState {
                         piece: self.piece,
                         x: x as i8 - 2,
                         y,
                         rot: r as u8,
-                    })
+                    };
+                    Some(s)
                 })
             })
         })
+    }
+}
+
+pub(crate) type Heights = [[i8; W]; 4];
+
+// With clear spawn height each wall-legal column has a top hard drop.
+// Only buried supports and spins need a separate timing calculation.
+pub(crate) struct OpenLandings {
+    pub(crate) vertical_minis: bool,
+    pub(crate) extras: smallvec::SmallVec<[(PieceState, Spin); 4]>,
+}
+
+impl OpenLandings {
+    pub(crate) const fn rotations(piece: Piece) -> u8 {
+        match piece {
+            Piece::O => 1,
+            Piece::I | Piece::S | Piece::Z => 2,
+            _ => 4,
+        }
+    }
+
+    pub(crate) const fn slot(hold: bool, rot: u8, x: i8) -> u8 {
+        (hold as u8 * 4 + rot) * W as u8 + (x + 2) as u8
+    }
+
+    // Write the common case straight into the reusable table. Construct
+    // a separate list only when a column can require additional inputs.
+    pub(crate) fn scan(cols: &[u32; 10], piece: Piece, heights: &mut Heights) -> Option<Self> {
+        masks::<true, _>(cols, piece, None, |masks, scan| {
+            // Open origins are at most 20, so all support masks fit in
+            // 23 bits. The binary32 exponent gives the exact highest bit
+            // for a vector of columns; unused columns are never read.
+            let height = |bits: u32| {
+                let exponent = (bits as i32 as f32).to_bits() >> 23;
+                (exponent as u8).wrapping_sub(127 + 2) as i8
+            };
+            // Only the rotations represented in the direct program
+            // have consumers. Keep the fixed-size maps vectorizable.
+            let n = Self::rotations(piece);
+            heights[0] = masks[0][0].map(height);
+            if n >= 2 {
+                heights[1] = masks[0][1].map(height);
+                if n == 4 {
+                    heights[2] = masks[0][2].map(height);
+                    heights[3] = masks[0][3].map(height);
+                }
+            }
+            let mut out = Self {
+                vertical_minis: matches!(scan, Extras::VerticalMinis),
+                extras: smallvec::SmallVec::new(),
+            };
+            match scan {
+                Extras::None => return None,
+                Extras::VerticalMinis => {
+                    for rot in [1, 3] {
+                        out.collect(piece, rot, Spin::Mini, &masks[1][rot]);
+                    }
+                }
+                Extras::General => {
+                    for spin in [Spin::None, Spin::Mini, Spin::Full] {
+                        for (rot, plane) in masks[spin as usize].iter().enumerate() {
+                            out.collect(piece, rot, spin, plane);
+                        }
+                    }
+                }
+            }
+            (!out.extras.is_empty()).then_some(out)
+        })
+    }
+
+    fn collect(&mut self, piece: Piece, rot: usize, spin: Spin, plane: &Mask) {
+        if spin != Spin::None && plane.iter().all(|&v| v == 0) {
+            return;
+        }
+        for (x, &mask) in plane.iter().enumerate() {
+            let mut bits = mask;
+            // The highest normal bit is already in the direct table.
+            while bits != 0 && (spin != Spin::None || !bits.is_power_of_two()) {
+                let state = PieceState {
+                    piece,
+                    rot: rot as u8,
+                    x: x as i8 - 2,
+                    y: bits.trailing_zeros() as i8 - 2,
+                };
+                self.extras.push((state, spin));
+                bits &= bits - 1;
+            }
+        }
     }
 }
 
@@ -530,7 +650,7 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
     let piece = spawn.piece;
     let map = CollisionMap::new(board, piece);
     let free: Planes<u64> = std::array::from_fn(|r| {
-        std::array::from_fn(|x| map.legal[r][x + NODE_X_OFF as usize - 2] >> (NODE_Y_OFF - 2))
+        std::array::from_fn(|x| map.legal[r][x + MAP_X_OFF as usize - 2] >> (NODE_Y_OFF - 2))
     });
     let union = flood(spawn, &free);
     for r in 0..4 {
@@ -585,7 +705,9 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
                     sx < W
                         && src.y >= -2
                         && (union[sx] & free[from as usize][sx] & (1u64 << (src.y + 2))) != 0
-                        && map.rotate(src, spawn.rot).is_some_and(|(p, _)| p == spawn)
+                        && map
+                            .rotate(board, src, spawn.rot)
+                            .is_some_and(|turn| turn.state == spawn)
                 })
             })
         {
@@ -616,7 +738,7 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
 pub fn geometry(board: &Board, spawn: PieceState) -> Positions {
     let piece = spawn.piece;
     let masks = match low(board, spawn) {
-        Some(cols) => Storage::Narrow(masks::<false>(&cols, piece, None)[0]),
+        Some(cols) => Storage::Narrow(masks::<false, _>(&cols, piece, None, |m, _| *m[0])),
         None => Storage::Wide(wide::<false>(board, spawn)[0]),
     };
     Positions { piece, masks }
@@ -627,10 +749,12 @@ pub fn geometry(board: &Board, spawn: PieceState) -> Positions {
 pub fn landings(board: &Board, spawn: PieceState) -> LandingSet {
     let piece = spawn.piece;
     let sets = match low(board, spawn) {
-        Some(cols) => masks::<true>(&cols, piece, None).map(|m| Positions {
-            piece,
-            masks: Storage::Narrow(m),
-        }),
+        Some(cols) => {
+            masks::<true, _>(&cols, piece, None, |m, _| m.map(|v| *v)).map(|m| Positions {
+                piece,
+                masks: Storage::Narrow(m),
+            })
+        }
         None => wide::<true>(board, spawn).map(|m| Positions {
             piece,
             masks: Storage::Wide(m),
@@ -697,7 +821,7 @@ pub(crate) fn timed_landings_at(
     let piece = spawn.piece;
     // The reverse fast path checks zero beats and one beat crossing up
     // to two rows. Longer paths need the actual clock even in a low stack.
-    if start.clock.fall_bound() <= 2 * timed::ROW
+    if start.clock.fall_bound(41) <= 2 * timed::ROW
         && let Some(cols) = low(board, spawn)
     {
         let mut late = Vec::new();
@@ -706,7 +830,7 @@ pub(crate) fn timed_landings_at(
             start: start.branch(hold),
             late: &mut late,
         };
-        let planes = masks::<true>(&cols, piece, Some(timing));
+        let planes = masks::<true, _>(&cols, piece, Some(timing), |m, _| m.map(|v| *v));
         let landings = LandingSet {
             sets: planes.map(|m| Positions {
                 piece,

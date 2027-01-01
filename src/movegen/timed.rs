@@ -23,7 +23,7 @@ use {
 pub(super) const ROW: u32 = 1_000_000;
 const KICK_PHASE: u32 = 100_000;
 const TURN_STEP: u32 = ROW / 20;
-const ROUNDING: f64 = 0.000002;
+pub(crate) const ROUNDING: f64 = 0.000002;
 
 // Allow for rounding and the integer nudge even at the end of a slam.
 // Whole steps preserve an already rounded fraction.
@@ -72,12 +72,79 @@ impl Start {
         if hold { Self::fresh(self.clock) } else { self }
     }
 
+    // First possible crossing and remaining subrow budget. Until a kick
+    // can lower the origin, the only other gain is a reset to phase .1.
+    // A split every beat grants the finite soft drop minimum each time.
+    pub(crate) fn air_entry(self, from: i8, rows: i8, sdf: u8, beats: u16) -> Option<(u16, u32)> {
+        let mut flight = self.clock;
+        let mut progress = self.phase.max(KICK_PHASE);
+        let goal = rows as u32 * ROW;
+        let boosted_kick = self.kick_resets_phase && self.turns > 30;
+        // With a nonzero residue on the .05 grid no cut can hit an
+        // integer. Jump directly to the crossing within this frame.
+        if !boosted_kick
+            && sdf != 41
+            && flight.gravity <= 0.5
+            && !progress.is_multiple_of(TURN_STEP)
+        {
+            let step = (33 + u32::from(sdf)) * TURN_STEP;
+            let arrival = (goal - progress) / step + 1;
+            if u64::from(arrival) * 5 <= 50 - flight.now.ticks() % 50 {
+                return (arrival <= u32::from(beats))
+                    .then_some((arrival as u16, progress + arrival * step - goal));
+            }
+        }
+        // A restored piece may have boost left while its lifetime count
+        // is still low enough to reset phase. Only a descent launched
+        // above the first record low can retain that combination.
+        let before_record = self.low.map_or(0, |low| {
+            (i16::from(from) - i16::from(low) + 1).max(1) as u32 * ROW
+        });
+        let mut uncut = 0;
+        for beat in 1..=beats {
+            // Below .5G both finite soft drop and the largest boost are
+            // exact multiples of .05 at a replay cut. The rounded maximum
+            // can only gain a millionth at an integer, not at every cut.
+            let grid = sdf != 41 && flight.gravity <= 0.5;
+            let step = if grid {
+                (33 + u32::from(sdf)) * TURN_STEP
+            } else {
+                flight.fall_bound(sdf)
+            };
+            let advance = |y: u32| y + u32::from(grid && y.is_multiple_of(ROW));
+            if boosted_kick {
+                // Inside one unbroken segment the rotation rate persists,
+                // but the soft-drop minimum is granted only once.
+                let launch = advance(progress.min(before_record) + step);
+                uncut = if beat == 1 || flight.now.ticks().is_multiple_of(50) {
+                    launch
+                } else {
+                    let extra = if grid {
+                        33 * TURN_STEP + (flight.gravity * f64::from(sdf) * 100_000.).ceil() as u32
+                    } else {
+                        step
+                    };
+                    launch.max(advance(uncut + extra))
+                };
+                let kick = uncut + KICK_PHASE.saturating_sub(uncut % ROW);
+                progress = advance(progress + step).max(kick);
+            } else {
+                progress = advance(progress + step);
+            }
+            if progress > goal {
+                return Some((beat, progress - goal));
+            }
+            flight.advance(1);
+        }
+        None
+    }
+
     // A turn above 30 adds exactly .05 rows per beat. Whole-row slams
     // preserve the residue modulo .05, and a kick can restart it at .1.
     // Only base gravity and rounding move this grid. Bound that drift
     // using the first and last gravity, including any skipped air layers.
-    fn phase_limit(self, beats: u16, gravity: f64) -> u32 {
-        if !self.clock.now.ticks().is_multiple_of(5) {
+    fn phase_limit(self, beats: u16, gravity: f64, sdf: u8) -> u32 {
+        if sdf != 41 || !self.clock.now.ticks().is_multiple_of(5) {
             return ROW;
         }
         let residue = (self.phase - 1) % TURN_STEP + 1;
@@ -122,15 +189,26 @@ impl Clock {
         self.now = end;
     }
 
-    pub(super) fn fall_bound(self) -> u32 {
+    pub(super) fn fall_bound(self, sdf: u8) -> u32 {
+        // At the soft minimum, SDF 7 and 27 give exactly two and
+        // three rows per fully charged beat. Whole steps preserve an
+        // interior phase. Adding drift here would invent an extra row
+        // from a phase that the projection already rounded up to ROW.
+        if sdf != 41 && self.gravity <= 0.5 {
+            let step = (33 + u32::from(sdf)) * TURN_STEP;
+            if step.is_multiple_of(ROW) {
+                return step;
+            }
+        }
         // No legal flight spans more than the whole playfield.
-        (max_fall(self.gravity).min(40.0) * f64::from(ROW)).ceil() as u32
+        (envelope::max_distance(self.gravity, sdf).min(40.0) * f64::from(ROW)).ceil() as u32
     }
 }
 
 mod envelope;
 mod route;
 pub(crate) use envelope::Envelope;
+pub(crate) use route::{charge_pair, charge_site, rotation_key};
 
 #[derive(Clone, Copy)]
 enum Parent {
@@ -151,6 +229,7 @@ struct Node {
 
 struct Landing {
     key: OutputKey,
+    rest: PieceState,
     beat: u16,
     node: usize,
 }
@@ -163,7 +242,13 @@ struct MenuSearch {
 
 // Only legal poses reach the queue. A 4×4 origin can extend three cells
 // left or below the board. Keep the per-search phase table within 27 KiB.
-const PHASE_SLOTS: usize = 4 * 13 * 43 * VERDICT_N;
+pub(crate) const PHASE_SLOTS: usize = 4 * 13 * 43 * VERDICT_N;
+
+pub(crate) fn phase_index(pose: PieceState, spin: Spin) -> usize {
+    let x = (pose.x + 3) as usize;
+    let y = (pose.y + 3) as usize;
+    ((pose.rot as usize * 13 + x) * 43 + y) * VERDICT_N + spin as usize
+}
 
 // Keep both optimistic extremes: a faster approach can be worse if it
 // forces an early lock. Below the historical low grant a free reset.
@@ -178,22 +263,16 @@ struct Layer<const CHECK_LOCK: bool> {
 }
 
 impl<const CHECK_LOCK: bool> Layer<CHECK_LOCK> {
-    fn phase_index(pose: PieceState, spin: Spin) -> usize {
-        let x = (pose.x + 3) as usize;
-        let y = (pose.y + 3) as usize;
-        ((pose.rot as usize * 13 + x) * 43 + y) * VERDICT_N + spin as usize
-    }
-
     fn cost(&self, pose: PieceState, spin: Spin) -> u8 {
         if CHECK_LOCK {
-            self.cheapest[Self::phase_index(pose, spin)]
+            self.cheapest[phase_index(pose, spin)]
         } else {
             0
         }
     }
 
     fn push(&mut self, pose: PieceState, spin: Spin, phase: u32, parent: Parent, cost: u8) {
-        let index = Self::phase_index(pose, spin);
+        let index = phase_index(pose, spin);
         let slot = &mut self.best[index];
         let cost = if !CHECK_LOCK || pose.y < self.low || self.beat > 1 {
             0
@@ -220,13 +299,7 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool, start: Sta
     if board.collides_active(&spawn) {
         return MenuSearch::default();
     }
-    let start = start.branch(hold);
-    let terrain = board
-        .cols
-        .iter()
-        .fold(board.unknown_garbage_rows, |a, b| a | b);
-    let top = (64 - terrain.leading_zeros()) as i8;
-    search_layers::<false>(board, spawn, hold, may20g, start, top, None)
+    search_layers::<false>(board, spawn, hold, may20g, start.branch(hold), None)
 }
 
 fn search_layers<const CHECK_LOCK: bool>(
@@ -235,7 +308,6 @@ fn search_layers<const CHECK_LOCK: bool>(
     hold: bool,
     may20g: bool,
     start: Start,
-    top: i8,
     envelope: Option<envelope::Limits>,
 ) -> MenuSearch {
     let mut clock = start.clock;
@@ -266,7 +338,16 @@ fn search_layers<const CHECK_LOCK: bool>(
         beat: 0,
     };
     let mut projected = NodeSet::new();
-    let mut goals = Vec::<Landing>::with_capacity(48);
+    let extras = envelope.and_then(|e| e.extra_count);
+    // A restored Spin may give the initial hard drop a verdict that
+    // cannot be earned by rotating here. Otherwise the spatial set
+    // bounds the number of distinct terminals on every layer.
+    let count = extras.or_else(|| {
+        envelope
+            .filter(|e| e.spin == Spin::None && e.beats != 0)
+            .map(|_| landings(board, spawn).len())
+    });
+    let mut goals = Vec::<Landing>::with_capacity(count.unwrap_or(48));
     let mandatory = envelope.is_some() && clock.gravity >= 20.0;
     if !hold || !mandatory {
         layer.push(
@@ -277,33 +358,79 @@ fn search_layers<const CHECK_LOCK: bool>(
             0,
         );
     }
-    if hold && (may20g || clock.gravity >= 20.0) {
-        layer.push(land(spawn), Spin::None, start_phase, Parent::HoldSlam, 0);
-    }
 
     // Above the stack all wall-legal poses at a given height communicate
     // by taps through the middle columns. The first layer already includes
     // their hard drops and slams. Jump to the first beat that can reach
     // the stack and seed every row that can be crossed on that beat.
+    let sdf = envelope.map_or(41, |e| e.sdf);
+    let terrain = board
+        .cols
+        .iter()
+        .fold(board.unknown_garbage_rows, |a, b| a | b);
+    let top = (64 - terrain.leading_zeros()) as i8;
     let gap = spawn.y - top;
-    // Leave room for all four orientations below the active ceiling (row 39).
-    let mut entry = if envelope.is_none() && gap >= 3 && spawn.y <= 35 {
-        let mut flight = clock;
-        // The compressed band also skips any phase reset from a wall kick.
-        let mut deficit = gap as u32 * ROW - start_phase.max(KICK_PHASE);
-        let mut beat = 1;
-        while flight.fall_bound() <= deficit {
-            deficit -= flight.fall_bound();
-            flight.advance(1);
-            beat += 1;
-        }
-        Some((beat, flight.fall_bound() - deficit))
+    // With infinite soft drop each soft segment from open air goes
+    // straight to support, already seeded below. The band then covers
+    // natural flight. With finite SDF it covers both kinds of flight.
+    // A wall kick can improve a low starting phase. A restored piece
+    // can even carry boost into that kick. Keep the actual airborne
+    // predecessors when a witness may need to schedule the reset.
+    let air_kick = start.kick_resets_phase && (start.phase < KICK_PHASE || start.turns > 30);
+    let compress =
+        envelope.is_none_or(|e| e.extra_count.is_some() && (sdf == 41 || !may20g && !air_kick));
+    let mut entry = if compress && gap >= 3 && spawn.y <= 35 {
+        start.air_entry(spawn.y, gap, sdf, envelope.map_or(u16::MAX, |e| e.beats))
     } else {
         None
     };
+    // With no initial charge or slam, a flight through this band has
+    // to earn its own boost. The first possible kick down is at the stack.
+    let air_rows = if entry.is_some() && sdf != 41 && start.turns == 0 {
+        gap as u16
+    } else {
+        0
+    };
     let mut head = 0;
+    if extras.is_some() && may20g && sdf == 41 && gap >= 3 && spawn == spawn.piece.spawn() {
+        // Preserve the open columns for route recovery, but start the
+        // zero-time closure at support. Every wall-legal pose has an
+        // adjacent column from which the last shift can slam.
+        let phase = start_phase.max(KICK_PHASE);
+        for rot in 0..4 {
+            let center = PieceState { rot, ..spawn };
+            if rot != 0 {
+                layer.push(center, Spin::None, phase, Parent::From(0), 0);
+            }
+            let middle = layer.queue.len() - 1;
+            for dx in [-1, 1] {
+                let mut p = center.offset(dx, 0);
+                let mut parent = middle;
+                while !map.collides(&p) {
+                    layer.push(p, Spin::None, phase, Parent::From(parent), 0);
+                    parent = layer.queue.len() - 1;
+                    p.x += dx;
+                }
+            }
+        }
+        head = layer.queue.len();
+        for i in 0..head {
+            let n = layer.queue[i];
+            let from = if n.pose.x == spawn.x {
+                i + 1
+            } else if let Parent::From(parent) = n.parent {
+                parent
+            } else {
+                unreachable!()
+            };
+            layer.best[phase_index(n.pose, Spin::None)] = u32::MAX;
+            layer.push(land(n.pose), Spin::None, phase, Parent::From(from), 0);
+        }
+    } else if hold && (may20g || clock.gravity >= 20.0) {
+        layer.push(land(spawn), Spin::None, start_phase, Parent::HoldSlam, 0);
+    }
     let mut deferred = Vec::new();
-    while head < layer.queue.len() || entry.is_some() || !deferred.is_empty() {
+    'layers: while head < layer.queue.len() || entry.is_some() || !deferred.is_empty() {
         if head == layer.queue.len() && deferred.is_empty() {
             let (arrival, _) = entry.unwrap();
             clock.advance(arrival - layer.beat);
@@ -314,7 +441,7 @@ fn search_layers<const CHECK_LOCK: bool>(
             && arrival == beat
         {
             entry = None;
-            let phase_limit = start.phase_limit(beat, clock.gravity);
+            let phase_limit = start.phase_limit(beat, clock.gravity, sdf);
             for rot in 0..4 {
                 for x in -NODE_X_OFF..NODE_X_N as i8 - NODE_X_OFF {
                     let mut pose = PieceState {
@@ -336,6 +463,11 @@ fn search_layers<const CHECK_LOCK: bool>(
             }
         }
         let first = head;
+        let fall = clock.fall_bound(sdf);
+        // If unboosted fall is at most one row per beat, arriving sooner
+        // than that proves the piece has already spent over 30 turns.
+        // Its later kicks preserve the phase, even after a new low.
+        let boosted = beat > 0 && beat < air_rows && fall <= ROW + 33 * TURN_STEP;
         // Close same-timestamp moves before committing a positive-time edge.
         while head < layer.queue.len() {
             let parent = head;
@@ -345,14 +477,24 @@ fn search_layers<const CHECK_LOCK: bool>(
             let cost = layer.cost(pose, spin);
             head += 1;
             let rest = land(pose);
-            if projected.insert(node_index(rest.rot, rest.x, rest.y, spin)) {
+            // An open-spawn caller already emitted every direct drop.
+            // Their poses still supply routes to the remaining chambers.
+            if projected.insert(node_index(rest.rot, rest.x, rest.y, spin))
+                && (extras.is_none()
+                    || spin != Spin::None
+                    || map.drop_y(&PieceState { y: spawn.y, ..rest }) != rest.y)
+            {
                 let key = output_key(&rest, spin);
                 if !goals.iter().any(|g| g.key == key) {
                     goals.push(Landing {
                         key,
+                        rest,
                         beat,
                         node: parent,
                     });
+                    if count == Some(goals.len()) {
+                        break 'layers;
+                    }
                 }
             }
             let parent = Parent::From(parent);
@@ -374,19 +516,14 @@ fn search_layers<const CHECK_LOCK: bool>(
                 }
             }
             for to in rotation_targets(pose.rot) {
-                if let Some((next, test)) = map.rotate(pose, to) {
+                if let Some(turn) = map.rotate(board, pose, to) {
                     // A kick can reset the fraction to 0.1 or leave it unchanged.
-                    let p = if test > 1 {
+                    let p = if turn.test > 1 && !boosted {
                         phase.max(KICK_PHASE)
                     } else {
                         phase
                     };
-                    let spin = if map.collides(&next.offset(0, -1)) {
-                        rotation_verdict(board, &next, test)
-                    } else {
-                        Spin::None
-                    };
-                    layer.push(next, spin, p, parent, (cost + 1).min(63));
+                    layer.push(turn.state, turn.spin, p, parent, (cost + 1).min(63));
                 }
             }
         }
@@ -394,18 +531,10 @@ fn search_layers<const CHECK_LOCK: bool>(
             break;
         }
         for n in &layer.queue[first..head] {
-            layer.best[Layer::<CHECK_LOCK>::phase_index(n.pose, n.spin)] = u32::MAX;
+            layer.best[phase_index(n.pose, n.spin)] = u32::MAX;
         }
         let gravity = clock.gravity;
-        let sdf = envelope.map_or(41, |e| e.sdf);
-        let (fall, phase_limit) = if sdf == 41 {
-            (clock.fall_bound(), start.phase_limit(beat + 1, gravity))
-        } else {
-            (
-                (envelope::max_distance(gravity, sdf).min(40.) * f64::from(ROW)).ceil() as u32,
-                ROW,
-            )
-        };
+        let phase_limit = start.phase_limit(beat + 1, gravity, sdf);
         // The first crossing needs at least this many new turns even
         // granting the best phase and all charge already on the piece.
         let min_turns = |rows: i8| {
@@ -441,11 +570,11 @@ fn search_layers<const CHECK_LOCK: bool>(
             {
                 // Track counters only if an elevated second contact can
                 // open a new pose. Direct locks were already projected.
-                if layer.best[Layer::<CHECK_LOCK>::phase_index(rest, Spin::None)] == u32::MAX {
+                if layer.best[phase_index(rest, Spin::None)] == u32::MAX {
                     continue;
                 }
                 if !CHECK_LOCK {
-                    return search_layers::<true>(board, spawn, hold, may20g, start, top, envelope);
+                    return search_layers::<true>(board, spawn, hold, may20g, start, envelope);
                 }
                 // Any excess after the whole step locks before the next
                 // tap. Grant another beat for a slower approach, leaving
@@ -545,20 +674,23 @@ pub(crate) fn planner(
         let target = output_key(&p.state, p.spin);
         let goal = menu.goals.iter().find(|g| g.key == target)?;
         let keys = menu.route(input, goal, alternatives)?;
-        Some(input_events(clock.now, releases, keys))
+        let mut inputs = Vec::new();
+        append_events(clock.now, releases, &keys, &mut inputs);
+        Some(inputs)
     }
 }
 
-fn input_events(
+fn append_events(
     now: crate::Time,
     releases: &[InputEvent],
-    keys: Vec<(u16, route::Command)>,
-) -> Vec<InputEvent> {
+    keys: &[(u16, route::Command)],
+    events: &mut Vec<InputEvent>,
+) {
     use crate::realtime::KeyEdge;
     use route::Command;
-    let mut events = Vec::with_capacity(releases.len() + keys.len() * 2);
+    events.reserve(releases.len() + keys.len() * 2);
     events.extend_from_slice(releases);
-    for (beat, command) in keys {
+    for &(beat, command) in keys {
         let at = now + crate::Duration::from_subframes(beat.into());
         let (key, edge) = match command {
             Command::Tap(key) => {
@@ -574,7 +706,6 @@ fn input_events(
         };
         events.push(InputEvent { at, key, edge });
     }
-    events
 }
 
 #[cfg(test)]
@@ -747,6 +878,7 @@ struct Branch {
     g: f64,
     hold: bool,
     may20g: bool,
+    soft: bool,
     start: Pose,
 }
 
@@ -778,7 +910,8 @@ struct Menu<T> {
 pub(crate) struct FallState {
     pub(crate) raw_y: f64,
     pub(crate) low: i8,
-    pub(crate) total: u64,
+    // All counts above 30 preserve phase on a kick.
+    pub(crate) total: u8,
     pub(crate) turns: u8,
     pub(crate) resets: u8,
 }
@@ -795,7 +928,7 @@ impl FallState {
     }
 
     fn rotate(&mut self, count: u8) {
-        self.total += u64::from(count);
+        self.total = (self.total + count).min(31);
         self.turns = (self.turns + count).min(63);
         self.resets = (self.resets + count).min(31);
     }
@@ -1034,6 +1167,8 @@ fn compare_menus() {
     let lines = |name| BufReader::new(std::fs::File::open(dir.join(name)).unwrap()).lines();
     let mut menus = lines("menus.jsonl");
     let mut cases = Vec::new();
+    let mut births = Vec::new();
+    let mut expected = Vec::new();
     let mut counts = [0; 3];
     let mut blocked = 0;
     let mut current = None;
@@ -1089,6 +1224,25 @@ fn compare_menus() {
         snapshot.lowest_y = active.y;
         snapshot.grounded = board.collides_active(&active.offset(0, -1));
         snapshot.now = crate::Time::from_ticks((b.clock * 10.).round() as u64 * 5);
+        // Both records describe the same pre-Hold root. Keep the actual
+        // incoming key and the replacement even on a blocked swap.
+        if let Some(targets) = &m.targets {
+            for &(x, y, rot, spin, beat, _) in targets {
+                let p = PieceState {
+                    piece: b.piece,
+                    x,
+                    y,
+                    rot,
+                };
+                expected.push(((b.hold, b.piece.index(), output_key(&p, spin)), beat));
+            }
+        }
+        if b.hold {
+            let mut birth = snapshot.clone();
+            birth.soft_drop_held = b.soft;
+            expected.sort_unstable();
+            births.push((birth, std::mem::take(&mut expected)));
+        }
         let runtime = RealtimeGame::restore(snapshot).unwrap();
         let mut actions = runtime
             .timed_moves()
@@ -1195,6 +1349,78 @@ fn compare_menus() {
         (cases.len(), blocked, counts),
         (23150, 2, [559168, 1676, 46])
     );
+    assert_eq!(births.len(), 11576);
+    for sdf in (5u8..=41).rev() {
+        use crate::realtime::{FirstLockTable, RealtimeGame, RuntimeEvent};
+        let mut games = Vec::with_capacity(births.len());
+        let mut buffer = FirstLockTable::default();
+        let end = Time::from_ticks(u64::MAX);
+        let mut paths = 0;
+        let mut edges = 0;
+        for (snapshot, expected) in &mut births {
+            snapshot.handling.sdf = f32::from(sdf);
+            let game = RealtimeGame::restore(snapshot.clone()).unwrap();
+            game.first_locks_into(end, &mut buffer);
+            let mut actual = Vec::with_capacity(expected.len());
+            for lock in buffer.iter() {
+                let mut trial = game.clone();
+                let mut seen = None;
+                for &input in lock.inputs {
+                    for event in trial.input(input).unwrap() {
+                        if let RuntimeEvent::Locked {
+                            at,
+                            placement,
+                            used_hold,
+                            ..
+                        } = event
+                        {
+                            assert!(
+                                seen.replace((at, placement.state, placement.spin, used_hold))
+                                    .is_none()
+                            );
+                        }
+                    }
+                }
+                assert_eq!(seen, Some((lock.at, lock.state, lock.spin, lock.used_hold)));
+                let key = (
+                    lock.used_hold,
+                    lock.state.piece.index(),
+                    output_key(&lock.state, lock.spin),
+                );
+                actual.push((key, lock.at));
+                edges += lock.inputs.len();
+            }
+            actual.sort_unstable();
+            // The frozen times belong to SDF infinity. The geometric
+            // signatures and the input replay apply to all 37 rates.
+            assert_eq!(actual.len(), expected.len());
+            for (&(key, at), &(want, beat)) in actual.iter().zip(expected.iter()) {
+                assert_eq!(key, want);
+                if sdf == 41 {
+                    assert_eq!(at, game.now() + Duration::from_subframes(beat.into()));
+                }
+            }
+            paths += actual.len();
+            games.push(game);
+        }
+        let mut times = [0; 21];
+        for ns in &mut times {
+            let start = Instant::now();
+            let mut buffer = FirstLockTable::default();
+            for game in &games {
+                black_box(game).first_locks_into(end, &mut buffer);
+                black_box(&buffer);
+            }
+            drop(buffer);
+            *ns = start.elapsed().as_nanos();
+        }
+        times.sort_unstable();
+        println!(
+            "SDF {sdf} {} births, {paths} locks, {edges} edges, median {:.1} ns/board",
+            games.len(),
+            times[10] as f64 / games.len() as f64
+        );
+    }
     for high in [false, true] {
         let group = cases
             .iter()

@@ -16,10 +16,11 @@ use a_engine::{
 };
 use std::collections::{BTreeSet, HashSet};
 
+mod frontier_cases;
 mod garbage;
 mod lock_bits;
 mod reverse_z;
-const Z_COLUMNS: [u64; 10] = [0, 0, 512, 4352, 33856, 4464656, 2163460, 524496, 9, 75776];
+use frontier_cases::Z_COLUMNS;
 
 type Cells = [(i8, i8); 4];
 fn cells(p: PieceState) -> Cells {
@@ -186,18 +187,7 @@ fn runtime(board: &Board, state: State) -> RealtimeGame {
 
 fn long_route() {
     let board = Board {
-        cols: [
-            13438617617,
-            138521608321,
-            360849687824,
-            73706648252,
-            69794553877,
-            305647585344,
-            644940936,
-            427492122640,
-            377957681440,
-            413465059336,
-        ],
+        cols: frontier_cases::CLUTCH_J,
         ..Board::default()
     };
     let Spawn::Clutched(lift) = resolve_spawn(&board, Piece::J, true, true) else {
@@ -273,84 +263,7 @@ fn main() {
     }
     long_route();
     // Occupied columns, bit zero at the bottom. No Clutch or garbage needed.
-    for (piece, cols) in [
-        (
-            Piece::I,
-            [
-                69868716032,
-                8593080320,
-                9699328000,
-                21818769408,
-                43486543872,
-                2688548864,
-                16777216,
-                69946310656,
-                4336910336,
-                18522046464,
-            ],
-        ),
-        (
-            Piece::T,
-            [
-                332199362561,
-                70145540098,
-                17222623993,
-                16626482433,
-                11476666060,
-                309443568834,
-                452067491861,
-                26877169795,
-                153815933343,
-                113510445076,
-            ],
-        ),
-        (
-            Piece::L,
-            [
-                17481859072,
-                40811102208,
-                316669952,
-                314807681024,
-                193849196544,
-                16777216,
-                78051803136,
-                16777216,
-                55834574848,
-                33554432,
-            ],
-        ),
-        (
-            Piece::J,
-            [
-                12,
-                0,
-                68772,
-                603997009,
-                5648384,
-                84451588,
-                20947928400,
-                176291844,
-                5369758088,
-                34410071040,
-            ],
-        ),
-        (
-            Piece::S,
-            [
-                0,
-                0,
-                0,
-                4362076160,
-                20711473152,
-                171801331072,
-                283536068608,
-                21777127680,
-                69793218560,
-                1140850752,
-            ],
-        ),
-        (Piece::Z, Z_COLUMNS),
-    ] {
+    for (piece, cols) in frontier_cases::GATES {
         let board = Board {
             cols,
             ..Board::default()

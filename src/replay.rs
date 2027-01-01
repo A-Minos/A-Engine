@@ -1,8 +1,8 @@
 use crate::attack::Spin;
 pub use crate::bag::ReplayPieceStream;
 use crate::board::Board;
-use crate::kicks::kick_offsets;
-use crate::movegen::{placements_from, rotation_verdict};
+use crate::movegen::placements_from;
+use crate::movement::rotate;
 use crate::piece::{Piece, PieceState};
 use crate::rules::{Spawn, resolve_spawn};
 
@@ -240,32 +240,9 @@ impl ReplayInput {
     }
 
     fn rotate(&mut self, delta: u8) {
-        let from = self.pose.rot;
-        let to = (from + delta) % 4;
-        let in_place = PieceState {
-            rot: to,
-            ..self.pose
-        };
-        let mut placed = None;
-        if !self.board.collides_active(&in_place) {
-            placed = Some((in_place, 1));
-        } else {
-            for (index, (dx, dy)) in kick_offsets(self.pose.piece, from, to).enumerate() {
-                let kicked = PieceState {
-                    x: self.pose.x + dx,
-                    y: self.pose.y + dy,
-                    rot: to,
-                    ..self.pose
-                };
-                if !self.board.collides_active(&kicked) {
-                    placed = Some((kicked, index as u8 + 2));
-                    break;
-                }
-            }
-        }
-        if let Some((pose, test)) = placed {
-            self.pose = pose;
-            self.verdict = rotation_verdict(&self.board, &pose, test);
+        if let Some(turn) = rotate(&self.board, self.pose, (self.pose.rot + delta) % 4) {
+            self.pose = turn.state;
+            self.verdict = turn.spin;
         }
     }
 

@@ -3,19 +3,25 @@ import Search
 namespace FirstLock.Space
 variable {A B : Type}
 
-private theorem fins (n : Nat) : ∃ xs : List (Fin n), xs.length ≤ n ∧ ∀ s, s ∈ xs := by
-  induction n with
-  | zero => exact ⟨[], Nat.le_refl 0, fun ⟨_,h⟩ => False.elim (Nat.not_lt_zero _ h)⟩
-  | succ n ih =>
-    obtain ⟨xs,len,mem⟩ := ih
-    refine ⟨0 :: xs.map Fin.succ, ?_, ?_⟩
-    · rw [List.length_cons, List.length_map]; omega
-    · rintro ⟨k,h⟩
-      cases k with
-      | zero => exact List.mem_cons_self ..
-      | succ k => exact List.mem_cons.mpr (.inr (List.mem_map_of_mem Fin.succ (mem ⟨k,by omega⟩)))
+def values : (n : Nat) → List (Fin n)
+  | 0 => []
+  | n+1 => 0 :: (values n).map Fin.succ
 
-def fin (n) : Space (Fin n) := ⟨n, fins n⟩
+theorem mem_values {n : Nat} (s : Fin n) : s ∈ values n := by
+  induction n with
+  | zero => exact False.elim (Nat.not_lt_zero _ s.isLt)
+  | succ n ih =>
+    obtain ⟨k,h⟩ := s
+    rw [values]
+    cases k with
+    | zero => exact List.mem_cons_self ..
+    | succ k => exact List.mem_cons.mpr (.inr (List.mem_map_of_mem Fin.succ (ih ⟨k,by omega⟩)))
+
+def fin (n) : Space (Fin n) := by
+  refine ⟨n,values n,?_,mem_values⟩
+  induction n with
+  | zero => exact Nat.le_refl 0
+  | succ n ih => rw [values,List.length_cons,List.length_map];omega
 
 def bool : Space Bool := ⟨2, ⟨[true,false], by decide, by decide⟩⟩
 

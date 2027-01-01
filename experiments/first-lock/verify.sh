@@ -6,7 +6,8 @@ out=target/first-lock
 mkdir -p "$out"
 
 proofs() {
-    local module audit
+    local module
+    local -a sources=()
     lean=${LEAN:-lean}
     if [[ -z ${LEAN:-} ]] && ! command -v lean >/dev/null; then
         lean=../../Teronya/.scratch/lean-4.8-tool/lean-4.8.0-linux/bin/lean
@@ -17,12 +18,25 @@ proofs() {
         exit 1
     fi
     export LEAN_PATH="$out"
-    for module in Controls Search Space Binary Geometry Physics Handling Start Check Replay; do
-        "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" "$src/$module.lean"
+    for module in Controls Search Space Binary Rounding Height Drift Geometry Physics Projection \
+                  Handling Start Charge Clock Orbit Terminal Check Spatial Flight Pressure Gates Boundary \
+                  Micro Band Travel Buttons Cuts Schedule Propagate Replay; do
+        "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" \
+            -c "$out/$module.c" "$src/$module.lean"
+        sources+=("$out/$module.c")
     done
-    audit=$("$lean" -DwarningAsError=true --root="$src" "$src/Audit.lean")
-    printf '%s\n' "$audit"
-    awk -v expected="$(grep -c '^#print axioms ' "$src/Audit.lean")" '
+    audit Audit
+    "$("$lean" --print-prefix)/bin/leanc" -O2 -o "$out/validate" "${sources[@]}"
+}
+
+audit() {
+    local file="$src/$1.lean" report
+    report=$("$lean" -DwarningAsError=true --root="$src" "$file") || {
+        printf '%s\n' "$report" >&2
+        return 1
+    }
+    printf '%s\n' "$report"
+    awk -v expected="$(grep -c '^#print axioms ' "$file")" '
         / depends on axioms: / {
             sub(/^.*depends on axioms: /, ""); gsub(/[][ ,]/, " ")
             for (i=1;i<=NF;i++) if ($i!="propext" && $i!="Quot.sound" && $i!="Classical.choice") bad=1
@@ -31,7 +45,7 @@ proofs() {
         / does not depend on any axioms/ {count++; next}
         NF {bad=1}
         END {exit bad || !expected || count!=expected}
-    ' <<<"$audit"
+    ' <<<"$report"
 }
 
 generate() {
@@ -41,14 +55,20 @@ generate() {
 case ${1:-} in
     lean)
         proofs
-        generate closure | "$lean" --run "$src/Replay.lean" -- --full
+        generate closure > "$out/closure.jsonl"
+        "$out/validate" --timeline < "$out/closure.jsonl"
+        audit Kernel
         ;;
     replay)
         proofs
         generate replay > "$out/replay.jsonl"
-        "$lean" --run "$src/Replay.lean" < "$out/replay.jsonl"
+        "$out/validate" < "$out/replay.jsonl"
         node "$src/replay.mjs" "${FIRST_LOCK_PROBE:-../../Teronya/.scratch/v110-waiting-investigation/official-probe.mjs}" < "$out/replay.jsonl"
         ;;
+    check)
+        proofs
+        generate check | "$out/validate" --full
+        ;;
     bench) generate bench ;;
-    *) echo "usage: bash $src/verify.sh {lean|replay|bench}" >&2; exit 2 ;;
+    *) echo "usage: bash $src/verify.sh {lean|replay|check|bench}" >&2; exit 2 ;;
 esac

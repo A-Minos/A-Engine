@@ -11,7 +11,7 @@ structure Body where
   y : Scalar
   low : Coord
   spin : Spin
-  resets : Fin 32
+  resets : Fin 16
   turns : Fin 64
   total : Fin 32
   locking : Scalar
@@ -46,7 +46,7 @@ structure World where
 def scalarSpace := (Space.fin (2^64)).image Scalar.mk (by rintro ⟨n⟩; exact ⟨n,rfl⟩)
 
 def bodySpace : Space Body :=
-  (poseSpace ×ₛ scalarSpace ×ₛ Space.fin 256 ×ₛ spinSpace ×ₛ Space.fin 32 ×ₛ
+  (poseSpace ×ₛ scalarSpace ×ₛ Space.fin 256 ×ₛ spinSpace ×ₛ Space.fin 16 ×ₛ
     Space.fin 64 ×ₛ Space.fin 32 ×ₛ scalarSpace).image
       (fun (p,y,l,s,r,t,u,k) => ⟨p,y,l,s,r,t,u,k⟩)
       (by rintro ⟨p,y,l,s,r,t,u,k⟩; exact ⟨(p,y,l,s,r,t,u,k),rfl⟩)
@@ -64,14 +64,25 @@ def cap (n : Nat) (x : Nat) : Fin (n+1) := ⟨min n x, by omega⟩
 theorem kick_threshold (n : Nat) : (cap 31 n).val ≤ 30 ↔ n ≤ 30 := by
   simp only [cap]; omega
 
-theorem kick_increment (n : Nat) : cap 31 (n+1) = cap 31 ((cap 31 n).val+1) := by
+theorem kick_increment (n : Nat) :
+    cap 31 (min (2^64-1) (n+1)) = cap 31 ((cap 31 n).val+1) := by
+  apply Fin.ext; simp only [cap]; omega
+
+-- The runtime retains up to 31 resets, but the only observations are
+-- the two delay tests at 15. A new low and Hold set both counts to zero.
+theorem reset_threshold (n : Nat) :
+    ((cap 15 n).val < 15 ↔ n < 15) ∧ ((cap 15 n).val ≥ 15 ↔ n ≥ 15) := by
+  simp only [cap]; omega
+
+theorem reset_increment (n : Nat) :
+    cap 15 (min 31 (n+1)) = cap 15 ((cap 15 n).val+1) := by
   apply Fin.ext; simp only [cap]; omega
 
 def World.instant (w : World) (s : State) : Bool :=
   s.gravity ≥ 20 || (s.soft && w.handling.may20g &&
     (w.handling.sdf == 41 || s.gravity * w.handling.sdf ≥ 20))
 
-def Body.moved (b : Body) : Body := { b with resets := cap 31 (b.resets.val+1) }
+def Body.moved (b : Body) : Body := { b with resets := cap 15 (b.resets.val+1) }
 
 def Body.resetDelay (b : Body) := if b.resets.val < 15 then { b with locking := 0 } else b
 
@@ -85,18 +96,23 @@ def Body.turn (b : Body) (w : World) (p : Pose) (test : Nat) : Body :=
     total := cap 31 (b.total.val + 1) }
   next.resetDelay
 
-def Body.project (b : Body) (y : Scalar) : Pose :=
-  { b.pose with y := coord (b.pose.piece.origin - y.ceil) }
+def Pose.project (p : Pose) (y : Scalar) : Pose :=
+  { p with y := coord (p.piece.origin - y.ceil) }
+
+def Body.recordFall (b : Body) (p : Pose) (y : Scalar) :=
+  if y > int (p.piece.origin - signed b.low) then
+    { b with y, pose := p, low := p.y, resets := 0, turns := 0 }
+  else { b with y, pose := p }
+
+def fallMotion (w : World) (pose : Pose) (rawY byY : Scalar) : Option (Pose × Scalar) :=
+  let y := advanceY rawY byY
+  let probe := rawY + 1
+  let check := if probe.isInt then probe - frac 2 1000000 else probe
+  let p := pose.project y
+  if blocked w.board p || blocked w.board (pose.project check) then none else some (p,y)
 
 def fallStep (w : World) (b : Body) (byY : Scalar) : Option Body :=
-  let y := advanceY b.y byY
-  let probe := b.y + 1
-  let check := if probe.isInt then probe - frac 2 1000000 else probe
-  let p := b.project y
-  if blocked w.board p || blocked w.board (b.project check) then none
-  else if y > int (p.piece.origin - signed b.low) then
-    some { b with y, pose := p, low := p.y, resets := 0, turns := 0 }
-  else some { b with y, pose := p }
+  (fallMotion w b.pose b.y byY).map fun (p,y) => b.recordFall p y
 
 -- At most 39 legal cell rows. Each full step crosses at least one row;
 -- the last iteration can be a partial step or a blocked probe.

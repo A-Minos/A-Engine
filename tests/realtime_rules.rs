@@ -237,8 +237,11 @@ fn first_locks_use_the_actual_soft_drop_multiplier_and_both_branches() {
     // Two rows of width at the exit, six rows below the start. From
     // phase .96, two beats at SDF 6 cover at most .96+2*(1.65+.30)
     // rows. SDF 20 gives .96+2*(1.65+1), while infinity skips the exit.
-    for (sdf, beats) in [(6., 3), (20., 2), (41., 4)] {
+    // Recharging through the opening must also work when a restored
+    // lifetime turn counter has already saturated.
+    for (sdf, beats, total) in [(6., 3, 0), (6., 3, u64::MAX), (20., 2, 0), (41., 4, 0)] {
         let mut s = pocket_start(Piece::O);
+        s.total_rotations = total;
         s.handling.sdf = sdf;
         s.handling.may_20g = false;
         s.game.observable.hold = Some(Piece::O);
@@ -271,6 +274,49 @@ fn first_locks_use_the_actual_soft_drop_multiplier_and_both_branches() {
             assert!(
                 matches!(&events[..],[RuntimeEvent::Locked{at,placement,used_hold,..}]
                 if *at==end && *used_hold==hold && placement.state==lock.state && placement.spin==Spin::None)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_restored_boost_can_still_reset_phase_on_a_wall_kick() {
+    // Two 2.65-row beats from .7 reach an integer. The kick into the
+    // shaft restarts at .1, enough for the last three beats. Without
+    // that reset, .7 + 5 * 2.65 = 13.95 cannot cross all fourteen rows.
+    for (total, tick) in [(11, 25), (31, 30)] {
+        let mut s = pocket_start(Piece::T);
+        s.game.observable.hold_used = true;
+        s.game.observable.board = [0, 0, 0, 0, 0, 0, 0, 127, 127, 63];
+        s.handling.sdf = 20.;
+        s.falling_y = Some(17.7);
+        s.lowest_y = 16;
+        s.lock_resets = 6;
+        s.rotation_resets = 48;
+        s.total_rotations = total;
+        let g = RealtimeGame::restore(s).unwrap();
+        let target = PieceState {
+            piece: Piece::T,
+            x: 8,
+            y: 6,
+            rot: 3,
+        };
+        let at = Time::from_ticks(tick);
+        for menu in [g.first_locks_until(at), g.first_locks()] {
+            let lock = menu
+                .iter()
+                .find(|l| l.state == target && l.spin == Spin::Mini)
+                .unwrap();
+            assert_eq!(lock.at, at);
+            let mut replay = g.clone();
+            let events = lock
+                .inputs
+                .iter()
+                .flat_map(|&e| replay.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(&events[..], [RuntimeEvent::Locked { at: time, placement, .. }]
+                if *time == at && placement.state == target && placement.spin == Spin::Mini)
             );
         }
     }
@@ -321,6 +367,52 @@ fn first_locks_preserve_all_first_cuts_when_das_can_beat_a_natural_lock() {
     }
     actual.sort_unstable();
     assert_eq!(actual, [(45, 3, false), (50, 2, false)]);
+}
+
+#[test]
+fn crossing_an_entire_window_leaves_no_later_exit() {
+    // The only opening is exactly one row down. At 10.4G the first
+    // positive cut reaches an integer, which the client nudges into the
+    // next row. No later cut or in-place O rotation can get back up.
+    for (gravity, expected) in [(10.39, 2), (10.4, 1), (19., 1), (20., 1)] {
+        let mut s = pocket_start(Piece::O);
+        s.handling = Handling::default();
+        s.gravity = gravity;
+        s.game.observable.hold_used = true;
+        let wall = (1 << 24) - 1;
+        let board = &mut s.game.observable.board;
+        board[3] = wall;
+        board[7] = wall;
+        board[6] = wall ^ (3 << 20);
+        board[4] = 1 << 18;
+        let g = RealtimeGame::restore(s).unwrap();
+        assert_eq!(g.game().legal_moves().len(), 2);
+        let result = g.first_locks();
+        assert_eq!(result.len(), expected);
+        assert!(result.iter().any(|l| l.state.x == 3 && l.at == Time::ZERO));
+        assert_eq!(
+            result.iter().any(|l| l.state.x == 4 && l.at.ticks() == 5),
+            gravity < 10.4
+        );
+    }
+}
+
+#[test]
+fn off_grid_deadline_before_any_contact_or_safe_lock_release() {
+    let mut s = pocket_start(Piece::O);
+    s.handling = Handling::default();
+    s.safe_lock_steps = 7;
+    s.now = Time::from_ticks(1);
+    s.game.observable.hold_used = true;
+    let g = RealtimeGame::restore(s).unwrap();
+    assert!(g.first_locks_until(Time::from_ticks(30)).is_empty());
+    let locks = g.first_locks_until(Time::from_ticks(35));
+    assert_eq!(locks.len(), 9);
+    assert!(
+        locks
+            .iter()
+            .all(|l| l.at.ticks() == 35 && l.inputs[0].at.ticks() == 5)
+    );
 }
 
 #[test]

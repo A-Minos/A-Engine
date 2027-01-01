@@ -63,7 +63,7 @@ impl Alternatives {
         let map = CollisionMap::new(&input.board, pose.piece);
         let root = Entry {
             pose,
-            fall: input.start_fall(),
+            fall: input.fall.branch(input.hold, input.spawn),
             parent: 0,
             action: Action::Start,
             beat: 0,
@@ -221,33 +221,31 @@ impl Alternatives {
                 }
             }
             for to in rotation_targets(p.rot) {
-                let Some((turned, test)) = map.rotate(p, to) else {
+                let Some(turn) = map.rotate(&input.board, p, to) else {
                     continue;
                 };
                 let mut next = fall;
-                next.turn(p, turned);
+                next.turn(p, turn.state);
                 let key = rotation_key(p.rot, to);
-                let spin = rotation_verdict(&input.board, &turned, test);
-                emit(turned, next, Action::Tap(key), spin);
+                emit(turn.state, next, Action::Tap(key), turn.spin);
                 // A reversible kick pair can build charge in a shaft where
                 // every in-place turn collides. The first pair determines
                 // whether the fraction resets; subsequent pairs repeat it.
                 if terminal || fall.turns == 63 {
                     continue;
                 }
-                let Some((back, back_test)) = map.rotate(turned, p.rot) else {
+                let Some(back) = map.rotate(&input.board, turn.state, p.rot) else {
                     continue;
                 };
-                if back != p {
+                if back.state != p {
                     continue;
                 }
-                next.turn(turned, p);
+                next.turn(turn.state, p);
                 let pair = [key, rotation_key(to, p.rot)];
-                let spin = rotation_verdict(&input.board, &p, back_test);
                 for count in [32, 64] {
                     let mut charged = next;
                     charged.rotate(count - 2);
-                    emit(p, charged, Action::Pump(pair, count), spin);
+                    emit(p, charged, Action::Pump(pair, count), back.spin);
                 }
             }
             if terminal {
@@ -281,7 +279,9 @@ impl Alternatives {
                 }
             }
         }
-        self.clock.advance(1);
+        if !terminal {
+            self.clock.advance(1);
+        }
         self.beat += 1;
     }
 }

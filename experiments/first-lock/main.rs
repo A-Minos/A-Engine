@@ -1,6 +1,8 @@
 //! Offline first-lock verification and whole-menu timings. No network or
 //! client code is required by the Rust library.
 mod bench;
+#[path = "../frontier_cases.rs"]
+mod frontier_cases;
 use a_engine::{
     Board, PIECES, Piece, PieceState, Time,
     realtime::{FirstLock, Handling, InputKey, RealtimeGame, RealtimeSnapshotV2, RuntimeEvent},
@@ -31,17 +33,29 @@ struct Bits {
 struct Scenario<'a> {
     name: &'a str,
     snapshot: &'a RealtimeSnapshotV2,
+    deadline: Option<Time>,
     replacement: Option<Piece>,
     bits: Bits,
     locks: &'a [FirstLock],
 }
 
+#[derive(serde::Deserialize)]
+struct Query {
+    snapshot: RealtimeSnapshotV2,
+    deadline: Option<Time>,
+}
+
 fn emit(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2) {
+    let locks = solve(out, name, s, None);
+    assert!(locks > 0, "empty case: {name}");
+}
+
+fn solve(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2, deadline: Option<Time>) -> usize {
     let game = RealtimeGame::restore(s).unwrap();
     let snapshot = game.snapshot();
     // Obtain the replacement from the real swap, independently of the
     // search's preview. A short canonical queue can refill during Hold.
-    let replacement = if game.game().hold_used() {
+    let replacement = if game.game().is_dead() || game.game().hold_used() {
         None
     } else {
         let mut trial = game.clone();
@@ -54,7 +68,11 @@ fn emit(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2) {
             .unwrap();
         Some(trial.game().current())
     };
-    let locks = game.first_locks();
+    let locks = if let Some(t) = deadline {
+        game.first_locks_until(t)
+    } else {
+        game.first_locks()
+    };
     let mut seen = HashSet::new();
     for lock in &locks {
         let mut cells = lock.state.cells();
@@ -85,7 +103,6 @@ fn emit(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2) {
             "{name} {lock:?}"
         );
     }
-    assert!(!locks.is_empty(), "empty case: {name}");
     let frames = |v: f32| (f64::from((v * 10.).round()) / 10.).to_bits();
     let bits = Bits {
         gravity: snapshot.gravity.to_bits(),
@@ -104,6 +121,7 @@ fn emit(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2) {
         &Scenario {
             name,
             snapshot: &snapshot,
+            deadline,
             replacement,
             bits,
             locks: &locks,
@@ -111,6 +129,7 @@ fn emit(out: &mut impl Write, name: &str, s: RealtimeSnapshotV2) {
     )
     .unwrap();
     writeln!(out).unwrap();
+    locks.len()
 }
 
 fn position(p: PieceState, cols: [u64; 10], h: Handling) -> RealtimeSnapshotV2 {
@@ -143,6 +162,121 @@ fn infinite() -> Handling {
 
 fn replay() {
     let mut out = io::BufWriter::new(io::stdout().lock());
+    // Exercise every combination that shares a fixed column program,
+    // including absent Hold and a non-flat surface with Minis.
+    for active in PIECES {
+        for other in std::iter::once(None).chain(PIECES.map(Some)) {
+            let mut s = position(active.spawn(), [0, 1, 3, 7, 7, 15, 3, 1, 3, 0], infinite());
+            s.game.observable.hold = other;
+            s.game.observable.hold_used = other.is_none();
+            s.now = Time::from_frame_subframe(7200, 7);
+            emit(&mut out, &format!("columns-{active:?}-{other:?}"), s);
+        }
+    }
+    // The Mini needs eleven beats. A charge just before frame 7201
+    // expires during the fall, so the last beat needs its own charge.
+    let mut s = position(
+        Piece::T.spawn(),
+        [7, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        Handling {
+            sdf: 5.,
+            ..Handling::default()
+        },
+    );
+    s.now = Time::from_logic_frame(7200);
+    let before = s.now + a_engine::Duration::from_ticks(54);
+    solve(&mut out, "window-cross-frame-mini", s.clone(), Some(before));
+    emit(&mut out, "cross-frame-mini", s);
+    // At 0.55G, five fully charged SDF 40 beats add 19.25 rows.
+    // The first whole step rounds these two starts to opposite sides
+    // of the Mini's entry boundary.
+    for (raw, count) in [(17.74999949, 34), (17.74999951, 35)] {
+        let mut s = position(
+            Piece::T.spawn(),
+            [7, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            Handling {
+                sdf: 40.,
+                ..Handling::default()
+            },
+        );
+        s.now = Time::from_frame_subframe(7199, 2);
+        s.gravity = 0.55;
+        s.falling_y = Some(raw);
+        s.total_rotations = 31;
+        let end = s.now + a_engine::Duration::from_subframes(5);
+        assert_eq!(
+            solve(&mut out, &format!("window-sdf40-{raw}"), s, Some(end)),
+            count
+        );
+    }
+    // With an expiring timer a single charge would lock before the
+    // final turn. Reaching a new low first lets the next tap clear it.
+    let mut s = position(
+        Piece::T.spawn(),
+        [7, 0, 1, 0, 1, 1, 15, 1, 63, 31],
+        Handling {
+            sdf: 40.,
+            may_20g: true,
+            safelock: false,
+            ..Handling::default()
+        },
+    );
+    s.now = Time::from_frame_subframe(7201, 2);
+    s.gravity = 0.48;
+    s.falling_y = Some(17.39999949);
+    s.lowest_y = 19;
+    s.total_rotations = 53;
+    s.rotation_resets = 25;
+    s.lock_resets = 23;
+    s.locking = Some(29.95);
+    s.left.held = true;
+    s.left.das = Some(9.99);
+    s.left.arr = Some(1.99);
+    s.last_horizontal = Some(InputKey::MoveLeft);
+    assert_eq!(solve(&mut out, "sdf40-stale", s, None), 37);
+    // From the benchmark: enter below the shelf after a sideways slam
+    // and a charged kick, or reach the same opening by finite soft drop.
+    for handling in [infinite(), Handling::default()] {
+        let mut s = position(
+            Piece::L.spawn(),
+            [15, 0, 15, 447, 511, 255, 127, 255, 127, 7],
+            handling,
+        );
+        s.now = Time::from_logic_frame(32);
+        s.falling_y = Some(17.98);
+        s.game.observable.hold = Some(Piece::I);
+        s.game.observable.hold_used = false;
+        if handling.may_20g {
+            // The L can kick into row 5 now. Row 6 has no incoming
+            // slam or kick and needs one gravity segment.
+            assert_eq!(solve(&mut out, "window-shelf", s.clone(), Some(s.now)), 53);
+        } else {
+            // At SDF 40 the next gravity increment enables a slam.
+            // Two paths arrive at that cut, but row 6 still needs a fall.
+            let end = Time::from_logic_frame(7201);
+            let mut late = s.clone();
+            late.now = Time::from_frame_subframe(7200, 9);
+            late.gravity = 0.49996;
+            late.handling.sdf = 40.;
+            let after = end + a_engine::Duration::from_subframes(1);
+            assert_eq!(
+                solve(&mut out, "window-shelf-finite", late.clone(), Some(after)),
+                51
+            );
+            late.handling.may_20g = true;
+            let before = end - a_engine::Duration::from_ticks(1);
+            assert_eq!(
+                solve(&mut out, "window-shelf-before", late.clone(), Some(before)),
+                51
+            );
+            assert_eq!(
+                solve(&mut out, "window-shelf-slam", late.clone(), Some(end)),
+                53
+            );
+            assert_eq!(solve(&mut out, "shelf-40", late, None), 54);
+        }
+        emit(&mut out, &format!("shelf-{}", handling.sdf), s);
+    }
     for n in 5..=41 {
         let h = Handling {
             sdf: n as f32,
@@ -166,7 +300,7 @@ fn replay() {
         emit(&mut out, &format!("sdf-{n}"), s);
     }
     let wall = (1 << 23) - 1;
-    for sdf in [5, 6, 20, 40, 41] {
+    for sdf in 5..=41 {
         let h = Handling {
             sdf: sdf as f32,
             ..Handling::default()
@@ -179,8 +313,222 @@ fn replay() {
         s.now = Time::from_frame_subframe(14400, 8);
         s.gravity = 0.4399999999999588;
         s.falling_y = Some(17.917997);
+        if sdf == 5 {
+            // The side exit opens at +15 ticks, after this window.
+            let before = s.now + a_engine::Duration::from_ticks(14);
+            solve(&mut out, "window-well", s.clone(), Some(before));
+        }
         emit(&mut out, &format!("well-{sdf}"), s);
     }
+    // The O needs to cross the open shaft between two windows. Both
+    // descents reach the same row, but after frame 7201 a horizontal
+    // tap drops the O into the shaft before it can reach the far side.
+    let mut gates = [0; 10];
+    gates[3] = wall;
+    gates[6] = wall ^ (3 << 19);
+    gates[9] = gates[6];
+    for (frame, count) in [(7199, 5), (7200, 4)] {
+        let mut s = position(
+            Piece::O.spawn(),
+            gates,
+            Handling {
+                sdf: 41.,
+                ..Handling::default()
+            },
+        );
+        s.now = Time::from_frame_subframe(frame, 9);
+        s.gravity = 19.999997;
+        let end = Time::from_logic_frame(frame + 1);
+        assert_eq!(
+            solve(&mut out, &format!("window-20g-{frame}"), s, Some(end)),
+            count
+        );
+    }
+    // On this surface the Mini needs a final turn near the left wall.
+    // The third case crosses the effective 20G threshold at frame end.
+    for (sdf, may_20g, gravity) in [(6, false, 0.02), (41, false, 0.02), (40, true, 0.49996)] {
+        let mut s = position(
+            Piece::T.spawn(),
+            [0, 1, 0, 0, 0, 0, 0, 1, 3, 3],
+            Handling {
+                sdf: sdf as f32,
+                may_20g,
+                ..Handling::default()
+            },
+        );
+        s.game.observable.hold_used = false;
+        s.game.observable.hold = Some(Piece::O);
+        s.now = Time::from_frame_subframe(7200, 9);
+        s.gravity = gravity;
+        if sdf == 6 {
+            // Both branches can hard drop, but the Mini is still too low.
+            let before = s.now + a_engine::Duration::from_subframes(7);
+            solve(&mut out, "window-air", s.clone(), Some(before));
+            // The same Mini takes five beats from the wall and ten
+            // from Hold, starting with both left and soft drop held.
+            let mut moved = s.clone();
+            moved.game.observable.active = PieceState {
+                piece: Piece::T,
+                x: -1,
+                y: 10,
+                rot: 1,
+            };
+            moved.game.observable.hold = Some(Piece::T);
+            moved.falling_y = Some(27.96);
+            moved.lowest_y = 10;
+            moved.total_rotations = 1;
+            moved.left.held = true;
+            moved.last_horizontal = Some(InputKey::MoveLeft);
+            moved.soft_drop_held = true;
+            emit(&mut out, "midair-mini", moved);
+        } else if may_20g {
+            // A shift can slam on the deadline itself, before the
+            // airborne bound would allow the Mini's entry height.
+            let mut late = s.clone();
+            late.now = Time::from_frame_subframe(133700, 9);
+            let end = late.now + a_engine::Duration::from_subframes(1);
+            solve(&mut out, "window-slam-mini", late, Some(end));
+        }
+        emit(&mut out, &format!("open-mini-{sdf}"), s);
+    }
+    // The live T starts between microcells. Its two Minis need ten beats;
+    // swapping to the other T restores the spawn phase and saves one beat.
+    let slow = Handling {
+        arr: 2.,
+        das: 10.,
+        dcd: 0.,
+        sdf: 5.,
+        safelock: false,
+        ..Handling::default()
+    };
+    let mut s = position(Piece::T.spawn(), [7, 0, 1, 0, 31, 63, 1, 7, 7, 3], slow);
+    s.game.observable.hold_used = false;
+    s.game.observable.queue[1] = Piece::T;
+    s.game.observable.last_was_clear = true;
+    s.now = Time::from_frame_subframe(133700, 2);
+    s.gravity = 0.187;
+    s.falling_y = Some(17.64999949);
+    s.total_rotations = 39;
+    s.rotation_resets = 15;
+    s.left.held = true;
+    s.left.das = Some(9.99);
+    s.left.arr = Some(1.99);
+    s.right.arr = Some(2.);
+    s.last_horizontal = Some(InputKey::MoveLeft);
+    let end = s.now + a_engine::Duration::from_logic_frames(1);
+    assert_eq!(solve(&mut out, "window-double-t", s, Some(end)), 72);
+
+    // The first beat crosses 0.5G. The T has enough charge for full
+    // speed while keeping a phase-resetting kick for the ninth beat.
+    let mut s = position(Piece::T.spawn(), [7, 0, 1, 0, 0, 15, 31, 31, 31, 31], slow);
+    s.game.observable.hold_used = false;
+    s.game.observable.queue[1] = Piece::Z;
+    s.now = Time::from_frame_subframe(133700, 9);
+    s.gravity = 0.49999;
+    s.falling_y = Some(17.9);
+    s.lowest_y = 16;
+    s.lock_resets = 13;
+    s.rotation_resets = 46;
+    s.total_rotations = 6;
+    s.left.held = true;
+    s.left.das = Some(9.99);
+    s.left.arr = Some(1.99);
+    s.last_horizontal = Some(InputKey::MoveLeft);
+    s.soft_drop_held = true;
+    let end = s.now + a_engine::Duration::from_logic_frames(1);
+    assert_eq!(solve(&mut out, "window-boost-5", s, Some(end)), 52);
+
+    // At less than a microcell of progress the wall kick itself
+    // supplies the fraction needed to enter on beat seven.
+    let mut s = position(
+        Piece::T.spawn(),
+        [1, 3, 1, 1, 0, 3, 1, 3, 3, 3],
+        Handling {
+            sdf: 21.,
+            may_20g: true,
+            ..slow
+        },
+    );
+    s.game.observable.hold_used = false;
+    s.game.observable.queue[1] = Piece::T;
+    s.now = Time::from_ticks(676965);
+    s.gravity = 0.499999;
+    s.falling_y = Some(17.0000008);
+    s.total_rotations = 20;
+    s.rotation_resets = 18;
+    s.lock_resets = 21;
+    s.locking = Some(29.95);
+    let end = s.now + a_engine::Duration::from_subframes(7);
+    assert_eq!(solve(&mut out, "window-air-kick", s, Some(end)), 70);
+    // Restored local charge and lifetime rotations are independent.
+    // A wall kick can reset the phase after a boosted approach.
+    for (piece, cols, sdf, gravity, raw, tick, low, resets, turns, total) in [
+        (
+            Piece::T,
+            [0, 7, 7, 7, 15, 3, 3, 3, 3, 1],
+            10,
+            0.499999,
+            17.7088,
+            363105,
+            17,
+            5,
+            44,
+            7,
+        ),
+        (
+            Piece::T,
+            [31, 255, 255, 255, 511, 127, 127, 127, 127, 63],
+            20,
+            0.02,
+            17.7,
+            640365,
+            16,
+            6,
+            48,
+            11,
+        ),
+        (
+            Piece::S,
+            [31, 255, 3, 1, 143, 255, 0, 0, 127, 255],
+            33,
+            0.44,
+            17.7088,
+            3087020,
+            18,
+            4,
+            46,
+            12,
+        ),
+    ] {
+        let mut s = position(
+            piece.spawn(),
+            cols,
+            Handling {
+                sdf: sdf as f32,
+                safelock: false,
+                may_20g: sdf == 20,
+                ..Handling::default()
+            },
+        );
+        s.game.observable.hold_used = piece == Piece::S;
+        s.game.observable.queue[1] = Piece::Z;
+        s.gravity = gravity;
+        s.falling_y = Some(raw);
+        s.now = Time::from_ticks(tick);
+        s.lowest_y = low;
+        s.lock_resets = resets;
+        s.rotation_resets = turns;
+        s.total_rotations = total;
+        emit(&mut out, &format!("restored-boost-{sdf}"), s);
+    }
+    let mut columns = [0; 10];
+    columns[3] = wall;
+    columns[6] = wall ^ (3 << 9);
+    columns[7] = wall;
+    let mut s = position(Piece::O.spawn(), columns, infinite());
+    s.falling_y = Some(18.0);
+    emit(&mut out, "integer-well", s);
+
     for (n, piece) in PIECES.iter().enumerate().take(4) {
         let h = Handling {
             arr: if n == 0 { 0. } else { 0.1 },
@@ -279,88 +627,110 @@ fn closed_cases(out: &mut impl Write) {
     s.rotation_resets = 63;
     s.total_rotations = 63;
     emit(out, "closure-spin", s);
+    // At this cut both branches can move. All 15 post-boost resets
+    // are immaterial to the resulting zero-duration terminal class.
+    let mut s = position(Piece::O.spawn(), [0; 10], Handling::default());
+    s.game.observable.hold_used = false;
+    s.game.observable.hold = Some(Piece::O);
+    assert_eq!(solve(out, "window-both", s, Some(Time::ZERO)), 18);
+
+    let mut s = position(Piece::O.spawn(), [0; 10], Handling::default());
+    s.now = Time::from_ticks(42);
+    s.safe_lock_steps = 2;
+    s.game.observable.board[3] = (1 << 23) - 1;
+    s.game.observable.board[6] = (1 << 23) - 1;
+    assert_eq!(solve(out, "window-safe", s, Some(Time::from_ticks(50))), 1);
 }
 
 fn hard_cases(out: &mut impl Write) {
-    // Fixed stress surfaces from lock-frontier. The L must spend most
-    // of its time in unboosted flight; the J starts after a Clutch lift.
-    for (k, cols) in [
+    // Real openings with a second flight after the first tuck. Check the
+    // entire menu both one cut before the last exits and at completion.
+    // At SDF 7 and 27 a fully charged beat moves exactly two or three rows.
+    let ledge = [31, 19, 64, 507, 1023, 511, 511, 1023, 127, 1023];
+    let shaft = [127, 255, 159, 31, 25, 9, 0, 13, 15, 15];
+    for (active, hold, cols, tick, sdf, beat, partial, full) in [
+        (Piece::T, Piece::T, ledge, 15955, 6., 8, 72, 80),
+        (Piece::T, Piece::T, ledge, 15955, 40., 4, 72, 80),
         (
-            Piece::I,
-            [
-                69868716032,
-                8593080320,
-                9699328000,
-                21818769408,
-                43486543872,
-                2688548864,
-                16777216,
-                69946310656,
-                4336910336,
-                18522046464,
-            ],
-        ),
-        (
-            Piece::L,
-            [
-                17481859072,
-                40811102208,
-                316669952,
-                314807681024,
-                193849196544,
-                16777216,
-                78051803136,
-                16777216,
-                55834574848,
-                33554432,
-            ],
-        ),
-        (
-            Piece::S,
-            [
-                0,
-                0,
-                0,
-                4362076160,
-                20711473152,
-                171801331072,
-                283536068608,
-                21777127680,
-                69793218560,
-                1140850752,
-            ],
+            Piece::Z,
+            Piece::T,
+            [3, 3, 1, 3, 2, 0, 0, 4, 7, 0],
+            3810,
+            5.,
+            11,
+            56,
+            57,
         ),
         (
             Piece::J,
+            Piece::T,
+            [3, 3, 64, 123, 31, 15, 15, 31, 31, 3],
+            6580,
+            7.,
+            9,
+            77,
+            83,
+        ),
+        (Piece::I, Piece::O, shaft, 19465, 27., 6, 28, 29),
+        (Piece::I, Piece::O, shaft, 19465, 36., 4, 27, 29),
+        (
+            Piece::S,
+            Piece::T,
             [
-                13438617617,
-                138521608321,
-                360849687824,
-                73706648252,
-                69794553877,
-                305647585344,
-                644940936,
-                427492122640,
-                377957681440,
-                413465059336,
+                2046, 4095, 3071, 127, 17281, 30719, 16383, 65535, 131071, 131071,
             ],
+            36925,
+            20.,
+            3,
+            58,
+            67,
+        ),
+        (
+            Piece::T,
+            Piece::I,
+            [65535, 34814, 51073, 1023, 1791, 127, 255, 7167, 4095, 1023],
+            39500,
+            8.,
+            4,
+            62,
+            69,
         ),
     ] {
-        use a_engine::rules::{Spawn, resolve_spawn};
-        let mut p = k.spawn();
-        if let Spawn::Clutched(n) = resolve_spawn(
-            &Board {
-                cols,
-                ..Board::default()
-            },
-            k,
-            true,
-            true,
-        ) {
-            p.y += n as i8;
-        }
-        emit(out, &format!("climb-{k:?}"), position(p, cols, infinite()));
+        let mut s = position(active.spawn(), cols, Handling { sdf, ..infinite() });
+        s.now = Time::from_ticks(tick);
+        s.game.observable.hold = Some(hold);
+        s.game.observable.hold_used = false;
+        let end = s.now + a_engine::Duration::from_subframes(beat);
+        assert_eq!(
+            solve(out, &format!("window-ledge-{sdf}"), s.clone(), Some(end)),
+            partial
+        );
+        assert_eq!(solve(out, &format!("ledge-{sdf}"), s, None), full);
     }
+    // The six narrow gates are independently enumerated by lock-frontier.
+    for (k, cols) in frontier_cases::GATES {
+        let s = position(k.spawn(), cols, infinite());
+        if k == Piece::L {
+            // Include the first gravity cut, with later climbs still absent.
+            solve(out, "window-climb", s.clone(), Some(Time::from_ticks(5)));
+        }
+        emit(out, &format!("climb-{k:?}"), s);
+    }
+    let board = Board {
+        cols: frontier_cases::CLUTCH_J,
+        ..Board::default()
+    };
+    let a_engine::rules::Spawn::Clutched(lift) =
+        a_engine::rules::resolve_spawn(&board, Piece::J, true, true)
+    else {
+        panic!("expected Clutch lift")
+    };
+    let pose = Piece::J.spawn().offset(0, lift as i8);
+    emit(
+        out,
+        "climb-clutch-J",
+        position(pose, board.cols, infinite()),
+    );
     // Reproduce the 21 input states with missing witnesses in the old
     // 5,200-board fractional-height sweep. Export the entire menu, not
     // just the 77 signatures which originally failed.
@@ -404,6 +774,13 @@ fn main() {
         Some("replay") => replay(),
         Some("closure") => closed_cases(&mut io::stdout().lock()),
         Some("bench") => bench::run(),
-        _ => panic!("expected replay, closure or bench"),
+        Some("check") => {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            for (i, line) in io::stdin().lines().enumerate() {
+                let q: Query = serde_json::from_str(&line.unwrap()).unwrap();
+                solve(&mut out, &format!("snapshot-{i}"), q.snapshot, q.deadline);
+            }
+        }
+        _ => panic!("expected replay, closure, check or bench"),
     }
 }

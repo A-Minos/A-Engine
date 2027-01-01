@@ -15,7 +15,7 @@ use crate::attack::Spin;
 use crate::board::Board;
 use crate::game::{Game, LegalMove};
 use crate::kicks::kick_offsets;
-use crate::movement::{fall, rotate, shift};
+use crate::movement::{Rotation, fall, grants_full_override, rotate, rotate_with, shift};
 use crate::piece::{Piece, PieceState};
 use crate::realtime::InputKey;
 
@@ -48,18 +48,6 @@ pub struct InputPath {
     /// Integer pose after each corresponding key, including hold and hard drop.
     /// Soft-drop poses are row-crossing waypoints, not timed key presses.
     pub states: Vec<PieceState>,
-}
-
-const FULL_OVERRIDE_TEST: u8 = 5;
-
-/// Whether a T that fails the front-corner check is still promoted to a
-/// full spin, given the 1-based kick test that resolved the rotation.
-///
-/// Strict equality, not a threshold: 90-degree tables hold four offsets
-/// so test 5 is their last, but the 180 tables hold five and their last
-/// (test 6) must NOT promote.
-fn grants_full_override(test: u8) -> bool {
-    test == FULL_OVERRIDE_TEST
 }
 
 /// Discrete BFS allows one-row falls on demand. Timed route recovery
@@ -111,68 +99,141 @@ const VERDICT_N: usize = 3;
 pub const MAX_PLACEMENTS_PER_PIECE: usize = 4 * NODE_X_N * NODE_Y_N * VERDICT_N;
 const NODE_COUNT: usize = MAX_PLACEMENTS_PER_PIECE;
 
+// Legal origins run from x=-2 to x=8. Leave two collision columns
+// on either side for the widest SRS kick.
+const MAP_X_OFF: i8 = 4;
+const MAP_WIDTH: usize = 16;
+
 /// Legal origin heights for this piece, indexed by rotation and origin x.
 /// A bit at y + NODE_Y_OFF means all four active cells are in rows 0..39
 /// and avoid both concrete terrain and unresolved garbage.
 pub(crate) struct CollisionMap {
-    legal: [[u64; NODE_X_N]; 4],
+    legal: [[u64; MAP_WIDTH]; 4],
 }
 
 impl CollisionMap {
     pub(crate) fn new(board: &Board, piece: Piece) -> Self {
-        let mut legal = [[0; NODE_X_N]; 4];
+        // Row 39 blocks active cells. Zero padding covers the walls
+        // for all bounding boxes, including the vertical I at x = -2.
+        let mut free = [0u64; 16];
+        let known = ((1u64 << 39) - 1) & !board.unknown_garbage_rows;
+        for (x, &col) in board.cols.iter().enumerate() {
+            free[x + 2] = known & !col;
+        }
+        let mut legal = [[0; MAP_WIDTH]; 4];
         for (rot, columns) in legal.iter_mut().enumerate() {
-            for (xi, heights) in columns.iter_mut().enumerate() {
-                let x = xi as i8 - NODE_X_OFF;
-                let mut allowed = u64::MAX;
-                for (dx, dy) in piece.cells(rot as u8) {
-                    let cell_x = x + dx;
-                    if !(0..10).contains(&cell_x) {
-                        allowed = 0;
-                        break;
-                    }
-                    // Row 39 blocks active pieces even when empty. Shift
-                    // cell-height bits into origin-height coordinates;
-                    // the low zero bits also encode the floor exactly.
-                    let free = !(board.cols[cell_x as usize] | board.unknown_garbage_rows)
-                        & ((1u64 << 39) - 1);
-                    allowed &= free << (NODE_Y_OFF - dy);
-                }
-                *heights = allowed;
+            let [a, b, c, d] = piece.cells(rot as u8);
+            for x in 0..12 {
+                let at = |(dx, dy): (i8, i8)| free[x + dx as usize] << (NODE_Y_OFF - dy);
+                columns[x + MAP_X_OFF as usize - 2] = at(a) & at(b) & at(c) & at(d);
             }
         }
         Self { legal }
     }
 
     pub(crate) fn collides(&self, state: &PieceState) -> bool {
-        let xi = i32::from(state.x) + i32::from(NODE_X_OFF);
+        let xi = i32::from(state.x) + i32::from(MAP_X_OFF);
         let yi = i32::from(state.y) + i32::from(NODE_Y_OFF);
-        if !(0..NODE_X_N as i32).contains(&xi) || !(0..NODE_Y_N as i32).contains(&yi) {
+        if !(0..MAP_WIDTH as i32).contains(&xi) || !(0..NODE_Y_N as i32).contains(&yi) {
             return true;
         }
         self.legal[state.rot as usize][xi as usize] & (1u64 << yi) == 0
     }
 
     #[inline(always)]
-    pub(crate) fn rotate(&self, s: PieceState, to: u8) -> Option<(PieceState, u8)> {
-        let attempt = PieceState { rot: to, ..s };
-        if !self.collides(&attempt) {
-            return Some((attempt, 1));
-        }
-        for (i, (dx, dy)) in kick_offsets(s.piece, s.rot, to).enumerate() {
-            let kicked = attempt.offset(dx, dy);
-            if !self.collides(&kicked) {
-                return Some((kicked, i as u8 + 2));
+    pub(crate) fn rotate(&self, board: &Board, s: PieceState, to: u8) -> Option<Rotation> {
+        rotate_with(board, s, to, |p| self.collides(p))
+    }
+
+    pub(crate) fn lowest_origin(&self) -> i8 {
+        let rows = self
+            .legal
+            .iter()
+            .flatten()
+            .fold(0u64, |all, &column| all | column);
+        rows.trailing_zeros() as i8 - NODE_Y_OFF
+    }
+
+    // Inspect all heights at once, removing a source as soon as an
+    // earlier SRS test succeeds.
+    #[inline]
+    fn vertical_kicks(&self, piece: Piece, mut visit: impl FnMut(i8, u64)) {
+        for from in 0..4 {
+            for to in rotation_targets(from) {
+                let target = &self.legal[to as usize];
+                for (x, &origins) in self.legal[from as usize].iter().enumerate() {
+                    let mut left = origins & !target[x];
+                    if left == 0 {
+                        continue;
+                    }
+                    for (dx, dy) in kick_offsets(piece, from, to) {
+                        let dest = target[(x as i8 + dx) as usize];
+                        let hits = if dy < 0 { dest << -dy } else { dest >> dy };
+                        if dy != 0 {
+                            visit(dy, left & hits);
+                        }
+                        left &= !hits;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        None
+    }
+
+    pub(crate) fn down_kick_top(&self, spawn: PieceState) -> i8 {
+        let mut down = 0u64;
+        self.vertical_kicks(spawn.piece, |dy, origins| {
+            if dy < 0 {
+                down |= origins;
+            }
+        });
+        // With open spawn clearance a kick cannot lift past the spawn row.
+        let below = (1u64 << (spawn.y + NODE_Y_OFF + 1)) - 1;
+        (u64::BITS - (down & below).leading_zeros()) as i8 - NODE_Y_OFF - 1
+    }
+
+    // At one timestamp a change of row must be a kick or a slam to
+    // support from above. Account for the other SRS origin of I/S/Z.
+    pub(crate) fn needs_fall(&self, spawn: PieceState, goal: PieceState) -> bool {
+        let mut rows = 1u64 << (goal.y + NODE_Y_OFF);
+        if goal.rot == 0 && matches!(goal.piece, Piece::I | Piece::S | Piece::Z) {
+            rows |= rows << 1;
+        }
+        if rows & (1u64 << (spawn.y + NODE_Y_OFF)) != 0
+            || self
+                .legal
+                .iter()
+                .flatten()
+                .any(|&v| rows & v & !(v << 1) & (v >> 1) != 0)
+        {
+            return false;
+        }
+        let mut entries = 0;
+        self.vertical_kicks(spawn.piece, |dy, origins| {
+            entries |= if dy < 0 {
+                origins >> -dy
+            } else {
+                origins << dy
+            };
+        });
+        rows & entries == 0
+    }
+
+    // The highest origin that hard drops onto this support is just
+    // below the first obstruction in the same column and orientation.
+    pub(crate) fn highest_entry(&self, state: PieceState) -> i8 {
+        let valid = self.legal[state.rot as usize][(state.x + MAP_X_OFF) as usize];
+        let above = u64::MAX << (state.y + NODE_Y_OFF);
+        (above & !valid).trailing_zeros() as i8 - 1 - NODE_Y_OFF
     }
 
     pub(crate) fn drop_y(&self, state: &PieceState) -> i8 {
         // The BFS only drops legal poses. The highest illegal origin
         // below this one is the obstacle immediately under its landing;
         // do not jump through an overhang into a lower free interval.
-        let heights = self.legal[state.rot as usize][(state.x + NODE_X_OFF) as usize];
+        let heights = self.legal[state.rot as usize][(state.x + MAP_X_OFF) as usize];
         let below = (1u64 << (state.y + NODE_Y_OFF)) - 1;
         let blocked = !heights & below;
         (u64::BITS - blocked.leading_zeros()) as i8 - NODE_Y_OFF
@@ -228,79 +289,6 @@ pub(crate) fn output_key(s: &PieceState, spin: Spin) -> OutputKey {
     let mut cells = s.cells();
     cells.sort_unstable();
     (cells, spin)
-}
-
-/// All-Mini+ immobile check: piece cannot move left, right, up or down.
-fn immobile(board: &Board, s: &PieceState) -> bool {
-    board.collides_active(&s.offset(-1, 0))
-        && board.collides_active(&s.offset(1, 0))
-        && board.collides_active(&s.offset(0, 1))
-        && board.collides_active(&s.offset(0, -1))
-}
-
-/// T-piece corner rule. Returns (filled corners, both facing corners filled).
-fn t_corners(board: &Board, s: &PieceState) -> (u32, bool) {
-    // Corners of the 3x3 box; the T's center is at (x+1, y+1).
-    let cx = s.x + 1;
-    let cy = s.y + 1;
-    // Corner probes query terrain, not an active pose: row 39 therefore
-    // keeps `occupied` semantics even though it blocks falling cells.
-    let corner = |dx: i8, dy: i8| board.occupied(cx + dx, cy + dy);
-    let (a, b, c, d) = (
-        corner(-1, 1),  // NW
-        corner(1, 1),   // NE
-        corner(1, -1),  // SE
-        corner(-1, -1), // SW
-    );
-    let filled = u32::from(a) + u32::from(b) + u32::from(c) + u32::from(d);
-    // Facing corners by rotation state: 0 faces up, 1 right, 2 down, 3 left.
-    let facing = match s.rot {
-        0 => a && b,
-        1 => b && c,
-        2 => c && d,
-        _ => d && a,
-    };
-    (filled, facing)
-}
-
-/// Decide the spin verdict for a rotation that just landed at `s`,
-/// resolved by kick `test`.
-///
-/// Mirrors `tetrio.js`, which evaluates this inside `_InternalRotate` and
-/// stores the result in the piece flags. Two consequences: the piece must
-/// already be unable to move down AT THIS POSITION (so an air rotation
-/// scores nothing even if it later hard-drops into a chamber), and the
-/// verdict is never recomputed afterwards. Callers must therefore pass
-/// the position where the rotation LANDED, never the resting position.
-pub(crate) fn rotation_verdict(board: &Board, s: &PieceState, test: u8) -> Spin {
-    // Gate from the asset: `IsLegalAtPos(..., y + 1, ...)` must fail,
-    // i.e. the piece is resting.
-    if !board.collides_active(&s.offset(0, -1)) {
-        return Spin::None;
-    }
-    if s.piece == Piece::T {
-        let (filled, facing) = t_corners(board, s);
-        if filled >= 3 {
-            // 3-corner rule satisfied: full unless the facing corners are
-            // missing, with the 5th-kick exception upgrading to full.
-            return if facing || grants_full_override(test) {
-                Spin::Full
-            } else {
-                Spin::Mini
-            };
-        }
-        // All-Mini+ extension: immobile T that fails 3-corner is a Mini.
-        return if immobile(board, s) {
-            Spin::Mini
-        } else {
-            Spin::None
-        };
-    }
-    if immobile(board, s) {
-        Spin::Mini
-    } else {
-        Spin::None
-    }
 }
 
 /// Enumerate every reachable resting placement for `piece` on `board`.
@@ -440,8 +428,8 @@ fn shortest_placements(
         }
         // Rotations with kicks.
         for to in rotation_targets(s.rot) {
-            if let Some((ns, test)) = collisions.rotate(s, to) {
-                push(ns, v.after_input(rotation_verdict(board, &ns, test)));
+            if let Some(turn) = collisions.rotate(board, s, to) {
+                push(turn.state, v.after_input(turn.spin));
             }
         }
     }
@@ -865,7 +853,7 @@ fn rotation_targets(from: u8) -> [u8; 3] {
 mod bits;
 pub(crate) mod timed;
 
-pub(crate) use bits::timed_landings_at;
+pub(crate) use bits::{Heights, OpenLandings, timed_landings_at};
 pub use bits::{LandingSet, Positions, TimedLandings, geometry, landings, timed_landings};
 
 #[cfg(test)]

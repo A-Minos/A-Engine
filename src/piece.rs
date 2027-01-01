@@ -82,7 +82,7 @@ const CELLS: [[[(i8, i8); 4]; 4]; 7] = [
 ];
 
 impl Piece {
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Piece::I => 0,
             Piece::O => 1,
@@ -94,7 +94,7 @@ impl Piece {
         }
     }
 
-    pub fn cells(self, rot: u8) -> [(i8, i8); 4] {
+    pub const fn cells(self, rot: u8) -> [(i8, i8); 4] {
         CELLS[self.index()][rot as usize]
     }
 
@@ -103,12 +103,12 @@ impl Piece {
     /// rows 17-18. Our board is y-up with row 0 at the bottom, i.e.
     /// `engine_y = 39 - asset_row`, giving I row 21 and the others rows
     /// 21-22. Verified cell-by-cell against the asset's matrices.
-    pub fn spawn(self) -> PieceState {
+    pub const fn spawn(self) -> PieceState {
         PieceState {
             piece: self,
             rot: 0,
             x: 3,
-            y: if self == Piece::I { 19 } else { 20 },
+            y: if matches!(self, Piece::I) { 19 } else { 20 },
         }
     }
 }

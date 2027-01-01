@@ -52,7 +52,10 @@ async function replay(s, replacement, result) {
     tape.Seek(Math.floor(at / 50));
     tape.PushEvent(edge === 'down' ? 'keydown' : 'keyup', {key: names[key], subframe: (at % 50) / 50});
   }
-  tape.Seek(100000);
+  // The tape cursor is also the client's playback horizon. Include the
+  // entire lock frame even when restoring beyond the probe's initial end.
+  const end = Math.floor(result.at / 50) + 1;
+  tape.Seek(end);
   let first;
   // A natural lock is emitted inside Fall, before _ProcessSubframe
   // stores the new cut. At a frame end AdvanceFrame has already run.
@@ -82,7 +85,7 @@ async function replay(s, replacement, result) {
     state.subframe = (s.now % 50) / 50;
     return pull.apply(this, args);
   };
-  while (!first && game.getFrame() <= Math.floor(result.at / 50)) advance(game, 1);
+  while (!first && game.getFrame() < end) advance(game, 1);
   return first;
 }
 

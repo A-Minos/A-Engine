@@ -5,6 +5,8 @@ use crate::piece::{Piece, PieceState};
 
 const FULL_OVERRIDE_TEST: u8 = 5;
 
+// The last quarter-turn kick is test 5. A half turn also has a test
+// 6, which does not promote a Mini even though it is the last test.
 pub(crate) const fn grants_full_override(test: u8) -> bool {
     test == FULL_OVERRIDE_TEST
 }
@@ -35,56 +37,50 @@ pub(crate) fn hard_drop(board: &Board, state: PieceState) -> PieceState {
 }
 
 pub(crate) fn rotate(board: &Board, state: PieceState, to: u8) -> Option<Rotation> {
+    rotate_with(board, state, to, |p| board.collides_active(p))
+}
+
+// Searches can supply the precomputed collision columns. T corners
+// always probe terrain directly, including the buffer row.
+#[inline(always)]
+pub(crate) fn rotate_with(
+    board: &Board,
+    state: PieceState,
+    to: u8,
+    blocked: impl Fn(&PieceState) -> bool,
+) -> Option<Rotation> {
     debug_assert!(to < 4);
     let attempt = PieceState { rot: to, ..state };
-    let placed = if !board.collides_active(&attempt) {
-        Some((attempt, 1))
+    let (state, test) = if !blocked(&attempt) {
+        (attempt, 1)
     } else {
         kick_offsets(state.piece, state.rot, to)
             .enumerate()
             .find_map(|(index, (dx, dy))| {
                 let kicked = attempt.offset(dx, dy);
-                (!board.collides_active(&kicked)).then_some((kicked, index as u8 + 2))
-            })
-    }?;
-    Some(Rotation {
-        state: placed.0,
-        test: placed.1,
-        spin: rotation_verdict(board, &placed.0, placed.1),
-    })
-}
-
-fn rotation_verdict(board: &Board, state: &PieceState, test: u8) -> Spin {
-    if !board.collides_active(&state.offset(0, -1)) {
-        return Spin::None;
-    }
-    if state.piece == Piece::T {
-        let (filled, facing) = t_corners(board, state);
-        if filled >= 3 {
-            return if facing || grants_full_override(test) {
-                Spin::Full
-            } else {
-                Spin::Mini
-            };
-        }
-        return if immobile(board, state) {
-            Spin::Mini
+                (!blocked(&kicked)).then_some((kicked, index as u8 + 2))
+            })?
+    };
+    // Spin is decided at the rotation's destination, before hard drop.
+    let spin = if !blocked(&state.offset(0, -1)) {
+        Spin::None
+    } else if state.piece == Piece::T
+        && let (3.., facing) = t_corners(board, &state)
+    {
+        if facing || grants_full_override(test) {
+            Spin::Full
         } else {
-            Spin::None
-        };
-    }
-    if immobile(board, state) {
+            Spin::Mini
+        }
+    } else if blocked(&state.offset(0, 1))
+        && blocked(&state.offset(-1, 0))
+        && blocked(&state.offset(1, 0))
+    {
         Spin::Mini
     } else {
         Spin::None
-    }
-}
-
-fn immobile(board: &Board, state: &PieceState) -> bool {
-    board.collides_active(&state.offset(-1, 0))
-        && board.collides_active(&state.offset(1, 0))
-        && board.collides_active(&state.offset(0, 1))
-        && board.collides_active(&state.offset(0, -1))
+    };
+    Some(Rotation { state, test, spin })
 }
 
 fn t_corners(board: &Board, state: &PieceState) -> (u32, bool) {

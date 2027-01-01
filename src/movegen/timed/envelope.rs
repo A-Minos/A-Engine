@@ -9,6 +9,7 @@ pub(super) struct Limits {
     pub(super) spin: Spin,
     pub(super) sdf: u8,
     pub(super) beats: u16,
+    pub(super) extra_count: Option<usize>,
 }
 
 pub(crate) struct Envelope {
@@ -17,29 +18,47 @@ pub(crate) struct Envelope {
     alternatives: Option<Box<route::Alternatives>>,
 }
 
+impl Clock {
+    // A new gravity applies to taps at the frame boundary itself.
+    // Accumulate each increment as the live clock does, including ties.
+    pub(crate) fn first_slam(self, beats: u16, handling: Handling) -> Option<Time> {
+        let mut gravity = self.gravity;
+        if handling.instant(gravity, true) {
+            return Some(self.now);
+        }
+        let end = self.now + Duration::from_subframes(beats.into());
+        let first = self.now.logic_frame_floor().max(rules::GRAVITY_MARGIN) + 1;
+        for frame in first..=end.logic_frame_floor() {
+            rules::finish_gravity_frame(&mut gravity, frame);
+            if handling.instant(gravity, true) {
+                return Some(Time::from_logic_frame(frame));
+            }
+        }
+        None
+    }
+}
+
 impl Envelope {
     pub(crate) fn new(
         game: &Game,
         clock: Clock,
-        fall: FallState,
-        spin: Spin,
+        (fall, spin): (FallState, Spin),
         handling: Handling,
         hold: bool,
         deadline: Time,
+        extra_count: Option<usize>,
     ) -> Option<Self> {
         let spawn = game.branch_start(hold)?;
         // If instant shifts become available in this search, grant them
         // from the start. Fall distances still follow the actual clock.
         let beats = ((deadline - clock.now).ticks() / 5).min(PHASE_SLOTS as u64 + 1) as u16;
-        let mut peak = clock;
-        peak.advance(beats);
         let sdf = handling.sdf as u8;
-        let instant = peak.gravity >= 20.
-            || handling.may_20g && (sdf == 41 || peak.gravity * f64::from(sdf) >= 20.);
+        let instant = clock.first_slam(beats, handling).is_some();
         let limits = Limits {
             spin: if hold { Spin::None } else { spin },
             sdf,
             beats,
+            extra_count,
         };
         let menu = search_layers::<false>(
             game.board(),
@@ -47,7 +66,6 @@ impl Envelope {
             hold,
             instant,
             Start::live(clock, fall).branch(hold),
-            0,
             Some(limits),
         );
         let input = Input {
@@ -70,6 +88,32 @@ impl Envelope {
         })
     }
 
+    // With the actual slam rule the zero-time layer is exact: each
+    // predecessor is one legal tap, independent of lock counters.
+    pub(crate) fn openings(
+        &self,
+        slam: bool,
+        releases: &[InputEvent],
+        inputs: &mut Vec<InputEvent>,
+    ) -> Option<impl Iterator<Item = (Spin, PieceState, std::ops::Range<usize>)>> {
+        if self.input.may20g && !slam {
+            return None;
+        }
+        let mut keys = Vec::new();
+        Some(
+            self.menu
+                .goals
+                .iter()
+                .filter(|g| g.beat == 0)
+                .map(move |g| {
+                    let start = inputs.len();
+                    self.menu.taps(self.input.hold, g.node, &mut keys);
+                    append_events(self.input.clock.now, releases, &keys, inputs);
+                    (g.key.1, g.rest, start..inputs.len())
+                }),
+        )
+    }
+
     pub(crate) fn goals(&self) -> impl Iterator<Item = (OutputKey, u16)> + '_ {
         self.menu.goals.iter().map(|g| (g.key, g.beat))
     }
@@ -78,11 +122,13 @@ impl Envelope {
         &mut self,
         key: OutputKey,
         releases: &[InputEvent],
-    ) -> Option<Vec<InputEvent>> {
+        inputs: &mut Vec<InputEvent>,
+    ) -> Option<PieceState> {
         let i = self.menu.goals.binary_search_by_key(&key, |g| g.key).ok()?;
         let goal = &self.menu.goals[i];
         let keys = self.menu.route(&self.input, goal, &mut self.alternatives)?;
-        Some(input_events(self.input.clock.now, releases, keys))
+        append_events(self.input.clock.now, releases, &keys, inputs);
+        Some(goal.rest)
     }
 }
 

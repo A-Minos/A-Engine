@@ -13,7 +13,7 @@ use crate::rules::{
 use crate::time::Time;
 
 mod first_lock;
-pub use first_lock::FirstLock;
+pub use first_lock::{FirstLock, FirstLockTable};
 
 pub const REALTIME_RULES_VERSION: u8 = 2;
 const LOCK_DELAY_FRAMES: f64 = 30.0;
@@ -33,9 +33,27 @@ pub(crate) fn height_origin(piece: crate::Piece) -> f64 {
 
 // The client rounds absolute height after each step, including whole
 // rows, then nudges exact integers across the ceil boundary.
-pub(crate) fn fall_step_y(raw_y: f64, step: f64) -> f64 {
+fn fall_step_y(raw_y: f64, step: f64) -> f64 {
     let y = ((raw_y + step) * 1_000_000.0 + 0.5).floor() / 1_000_000.0;
     if y.fract() == 0.0 { y + 0.000001 } else { y }
+}
+
+pub(crate) fn free_fall_y(mut y: f64, mut distance: f64) -> f64 {
+    // The first step rounds even a restored height to a millionth.
+    // Further whole rows preserve that nonzero fraction.
+    if distance >= 1.0 {
+        y = fall_step_y(y, 1.0);
+        let rows = distance.floor();
+        if rows > 1.0 {
+            y = fall_step_y(y, rows - 1.0);
+        }
+        distance -= rows;
+    }
+    if distance > 0.0 {
+        fall_step_y(y, distance)
+    } else {
+        y
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +117,13 @@ pub struct Handling {
     pub may_20g: bool,
     pub irs: InitialActionMode,
     pub ihs: InitialActionMode,
+}
+
+impl Handling {
+    pub(crate) fn instant(&self, gravity: f64, soft: bool) -> bool {
+        gravity >= 20.0
+            || (soft && self.may_20g && (self.sdf == 41. || gravity * f64::from(self.sdf) >= 20.0))
+    }
 }
 
 impl Default for Handling {
@@ -430,7 +455,7 @@ impl RealtimeGame {
         while self.now < now {
             let ticks = (50 - self.now.ticks() % 50).min((now - self.now).ticks());
             let end = Time::from_ticks(self.now.ticks() + ticks);
-            if self.advance_motion(end) {
+            if self.advance_motion(end, None) {
                 events.push(self.lock_active(end, true)?);
             }
             if end.ticks().is_multiple_of(50) {
@@ -443,18 +468,20 @@ impl RealtimeGame {
         Ok(events)
     }
 
-    // A search stops at the first lock, before attack and queue settlement.
-    fn advance_motion(&mut self, end: Time) -> bool {
+    // A search with no held horizontal keys can supply the known number
+    // of clear rows. The live controller still probes after auto-repeat.
+    fn advance_motion(&mut self, end: Time, clearance: Option<u8>) -> bool {
         let subframe_end = if end.ticks().is_multiple_of(50) {
             1.0
         } else {
             (end.ticks() % 50) as f64 / 50.0
         };
         let frames = subframe_end - (self.now.ticks() % 50) as f64 / 50.0;
-        self.process_shift(frames);
-        let locked = self.process_gravity(frames);
+        if clearance.is_none() {
+            self.process_shift(frames);
+        }
+        let locked = self.process_gravity(frames, clearance);
         self.now = end;
-        self.grounded = self.is_grounded();
         locked
     }
 
@@ -653,11 +680,8 @@ impl RealtimeGame {
 
     // TL enables natural 20G. With May20G, held soft drop can also
     // trigger a same-timestamp slam on a successful shift or new piece.
-    fn is_20g(&self) -> bool {
-        self.gravity >= 20.0
-            || (self.soft_drop_held
-                && self.handling.may_20g
-                && (self.timing.sdf == 41 || self.gravity * self.handling.sdf as f64 >= 20.0))
+    fn is_20g(&self, soft: bool) -> bool {
+        self.handling.instant(self.gravity, soft)
     }
 
     fn shift_once(&mut self, direction: HorizontalDirection) -> bool {
@@ -669,7 +693,7 @@ impl RealtimeGame {
         self.spin = Spin::None;
         self.hit_wall = false;
         self.lock_resets = (self.lock_resets + 1).min(31);
-        if self.is_20g() {
+        if self.is_20g(self.soft_drop_held) {
             while self.internal_fall(1.0) {}
         }
         if self.lock_resets < MAX_LOCK_RESETS {
@@ -679,7 +703,7 @@ impl RealtimeGame {
         true
     }
 
-    fn process_gravity(&mut self, frames: f64) -> bool {
+    fn process_gravity(&mut self, frames: f64, clearance: Option<u8>) -> bool {
         self.safe_lock_steps = self.safe_lock_steps.saturating_sub(1);
         let mut distance = self.gravity * frames;
         if self.soft_drop_held {
@@ -689,26 +713,49 @@ impl RealtimeGame {
                 (distance * self.timing.sdf as f64).max(0.05 * self.timing.sdf as f64)
             };
         }
-        let force_lock = self.lock_resets >= MAX_LOCK_RESETS && self.is_grounded();
+        let force_lock = self.lock_resets >= MAX_LOCK_RESETS
+            && clearance.map_or_else(|| self.is_grounded(), |rows| rows == 0);
         if force_lock {
             distance = 20.0;
         }
         if self.rotation_resets > 30 {
             distance += 0.5 * frames * f64::from(self.rotation_resets - 30);
         }
-        while distance > 0.0 {
-            let step = distance.min(1.0);
+        // The charge is sampled once. The last successful step alone
+        // determines the new low; any excess still probes support below.
+        if let Some(rows) = clearance {
             let old_y = self.game.active().y;
-            if !self.internal_fall(step) {
-                self.locking += frames;
-                return self.locking > LOCK_DELAY_FRAMES
-                    || force_lock
-                    || self.lock_resets >= MAX_LOCK_RESETS;
+            if rows != 0 && distance > 0.0 {
+                let step = distance.min(f64::from(rows));
+                let y = free_fall_y(self.falling_y, step);
+                let mut p = self.game.active();
+                p.y = (height_origin(p.piece) - y.ceil()) as i8;
+                if p.y != old_y {
+                    self.spin = Spin::None;
+                }
+                self.record_fall(p, y);
+                distance -= step;
             }
-            if self.game.active().y != old_y {
-                self.spin = Spin::None;
+            self.grounded = old_y - self.game.active().y == rows as i8;
+        } else {
+            while distance > 0.0 {
+                let step = distance.min(1.0);
+                let old_y = self.game.active().y;
+                if !self.internal_fall(step) {
+                    break;
+                }
+                if self.game.active().y != old_y {
+                    self.spin = Spin::None;
+                }
+                distance -= step;
             }
-            distance -= step;
+            self.grounded = self.is_grounded();
+        }
+        if distance > 0.0 {
+            self.locking += frames;
+            return self.locking > LOCK_DELAY_FRAMES
+                || force_lock
+                || self.lock_resets >= MAX_LOCK_RESETS;
         }
         false
     }
@@ -730,7 +777,12 @@ impl RealtimeGame {
         {
             return false;
         }
-        let historic_y = origin - f64::from(self.lowest_y);
+        self.record_fall(active, y);
+        true
+    }
+
+    fn record_fall(&mut self, active: crate::PieceState, y: f64) {
+        let historic_y = height_origin(active.piece) - f64::from(self.lowest_y);
         if y > historic_y {
             self.lowest_y = active.y;
             self.lock_resets = 0;
@@ -738,8 +790,8 @@ impl RealtimeGame {
         }
         self.falling_y = y;
         self.game.active = active;
-        true
     }
+
     fn is_grounded(&self) -> bool {
         fall(self.game.board(), self.game.active()).is_none()
     }
@@ -756,15 +808,20 @@ impl RealtimeGame {
         };
         self.game.active = rotation.state;
         self.spin = rotation.spin;
-        self.lock_resets = (self.lock_resets + 1).min(31);
-        self.rotation_resets = (self.rotation_resets + 1).min(63);
-        self.total_rotations = self.total_rotations.saturating_add(1);
-        if self.lock_resets < MAX_LOCK_RESETS {
-            self.locking = 0.0;
-        }
+        self.count_turns(1);
         self.grounded = self.is_grounded();
         self.apply_dcd();
         true
+    }
+
+    // A batch of in-place turns clears the delay iff its first turn does.
+    fn count_turns(&mut self, turns: u8) {
+        if self.lock_resets + 1 < MAX_LOCK_RESETS {
+            self.locking = 0.0;
+        }
+        self.lock_resets = (self.lock_resets + turns).min(31);
+        self.rotation_resets = (self.rotation_resets + turns).min(63);
+        self.total_rotations = self.total_rotations.saturating_add(u64::from(turns));
     }
 
     fn lock_active(&mut self, at: Time, natural: bool) -> Result<RuntimeEvent, RealtimeError> {
@@ -863,7 +920,7 @@ impl RealtimeGame {
         self.rotation_resets = 0;
         self.hit_wall = false;
         self.lowest_y = self.game.active().y;
-        if !self.game.is_dead() && self.is_20g() {
+        if !self.game.is_dead() && self.is_20g(self.soft_drop_held) {
             while self.internal_fall(1.0) {}
             self.grounded = self.is_grounded();
         }
@@ -1058,7 +1115,7 @@ impl RealtimeGame {
         crate::movegen::timed::FallState {
             raw_y: self.falling_y,
             low: self.lowest_y,
-            total: self.total_rotations,
+            total: self.total_rotations.min(31) as u8,
             turns: self.rotation_resets,
             resets: self.lock_resets,
         }
@@ -1070,6 +1127,24 @@ impl RealtimeGame {
             self.handling.may_20g,
             crate::movegen::timed::Start::live(self.clock(), self.fall_state()),
         )
+    }
+
+    fn releases(&self) -> smallvec::SmallVec<[InputEvent; 3]> {
+        let mut releases = smallvec::SmallVec::new();
+        for (key, held) in [
+            (InputKey::SoftDrop, self.soft_drop_held),
+            (InputKey::MoveLeft, self.left.held),
+            (InputKey::MoveRight, self.right.held),
+        ] {
+            if held {
+                releases.push(InputEvent {
+                    at: self.now,
+                    edge: KeyEdge::Up,
+                    key,
+                });
+            }
+        }
+        releases
     }
 
     /// Return absolute input events only if replay from this exact state
@@ -1089,20 +1164,7 @@ impl RealtimeGame {
         moves: impl IntoIterator<Item = crate::LegalMove>,
     ) -> impl Iterator<Item = Option<Vec<InputEvent>>> {
         let supported = self.timing.sdf == 41 && self.now.ticks().is_multiple_of(5);
-        let mut releases = smallvec::SmallVec::<[InputEvent; 3]>::new();
-        for (key, held) in [
-            (InputKey::SoftDrop, self.soft_drop_held),
-            (InputKey::MoveLeft, self.left.held),
-            (InputKey::MoveRight, self.right.held),
-        ] {
-            if held {
-                releases.push(InputEvent {
-                    at: self.now,
-                    edge: KeyEdge::Up,
-                    key,
-                });
-            }
-        }
+        let releases = self.releases();
         let mut plan = crate::movegen::timed::planner(
             &self.game,
             self.clock(),
@@ -1113,22 +1175,58 @@ impl RealtimeGame {
             if !supported {
                 return None;
             }
-            self.verify_path(mv, plan(mv, &releases)?)
+            let p = mv.placement();
+            let key = crate::movegen::output_key(&p.state, p.spin);
+            let lock = self.verify_path(
+                key,
+                self.game.hold_used() || mv.uses_hold(),
+                plan(mv, &releases)?,
+            )?;
+            (lock.state.piece == p.state.piece).then_some(lock.inputs)
         })
     }
 
-    fn verify_path(
+    fn verify_path<I: AsRef<[InputEvent]>>(
         &self,
-        mv: crate::LegalMove,
-        events: Vec<InputEvent>,
-    ) -> Option<Vec<InputEvent>> {
-        let deadline = events.last()?.at;
+        target: crate::movegen::OutputKey,
+        held: bool,
+        events: I,
+    ) -> Option<FirstLock<I>> {
+        let mut remaining = events.as_ref();
+        let deadline = remaining.last()?.at;
         let mut runtime = self.clone();
-        let mut locked = false;
-        let expected = mv.placement();
-        let mut target = expected.state.cells();
-        target.sort_unstable();
-        for &event in &events {
+        let mut result = None;
+        while let Some((&event, tail)) = remaining.split_first() {
+            // An inverse pair preserves pose and phase. A horizontal
+            // kick is eligible only after 30 turns. Execute the last
+            // pair for Spin and DCD.
+            if remaining.len() >= 8
+                && event.at == runtime.now
+                && event.edge == KeyEdge::Down
+                && matches!(
+                    event.key,
+                    InputKey::Rotate180 | InputKey::RotateCw | InputKey::RotateCcw
+                )
+                && let Some((_, pair)) = crate::movegen::timed::charge_pair(
+                    runtime.game.board(),
+                    runtime.game.active(),
+                    runtime.total_rotations > 30,
+                )
+                && event.key == pair[0]
+            {
+                let cycle = pair.map(|key| first_lock::tap(event.at, key));
+                let n = remaining
+                    .chunks_exact(4)
+                    .take(32)
+                    .take_while(|keys| *keys == cycle.as_flattened())
+                    .count();
+                if n > 1 {
+                    runtime.count_turns((2 * (n - 1)) as u8);
+                    remaining = &remaining[4 * (n - 1)..];
+                    continue;
+                }
+            }
+            remaining = tail;
             for outcome in runtime.input(event).ok()? {
                 if let RuntimeEvent::Locked {
                     at,
@@ -1137,22 +1235,25 @@ impl RealtimeGame {
                     ..
                 } = outcome
                 {
-                    let mut cells = placement.state.cells();
-                    cells.sort_unstable();
-                    if locked
+                    if result.is_some()
                         || at != deadline
-                        || cells != target
-                        || placement.state.piece != expected.state.piece
-                        || placement.spin != expected.spin
-                        || used_hold != (self.game.hold_used() || mv.uses_hold())
+                        || used_hold != held
+                        || crate::movegen::output_key(&placement.state, placement.spin) != target
                     {
                         return None;
                     }
-                    locked = true;
+                    result = Some(placement);
                 }
             }
         }
-        locked.then_some(events)
+        let p = result?;
+        Some(FirstLock {
+            at: deadline,
+            state: p.state,
+            spin: p.spin,
+            used_hold: held,
+            inputs: events,
+        })
     }
 
     pub fn handling(&self) -> Handling {
