@@ -66,6 +66,268 @@ impl Launch {
 }
 
 impl Slice<'_> {
+    // Use the one-beat cone as a cut in the graph. Check its boundary
+    // and the terminal boundary directly: even a geometric shortcut to
+    // support can be closed by the reset cap.
+    fn forced_crossings(&self, cut: usize) -> bool {
+        use super::{ROW, TURN_STEP};
+        let graph = self.graph;
+        let g = self.game;
+        let root = super::Body::read(g, true);
+        let phase = root.phase();
+        if graph.boundary && (!self.boundary_filter || phase < 0.5) {
+            return false;
+        }
+        let start = (phase * f64::from(ROW) + 0.4999) as u32;
+        let stride = |gravity: f64| (gravity * 100_000. + 0.4999) as u32;
+        let first = stride(g.gravity);
+        let mut clock = g.clock();
+        clock.advance(1);
+        let second = stride(clock.gravity);
+        // A frame rise to 20G can leave only the opening beat. Even
+        // before that rise, a single adjustment cannot open the gate
+        // if it drifts strictly back from the .05 grid and the combined
+        // shortfall stays within that step. Kicks restart on the grid.
+        let gap = 2 * ROW - first;
+        let grid = start.next_multiple_of(TURN_STEP);
+        let single = cut == 1
+            || second + 1 >= 2 * ROW
+            || cut == 2
+                && grid - start + 2 * gap <= TURN_STEP
+                && (phase * f64::from(ROW) + 0.5001) as u32 <= grid
+                && g.gravity * 100_000. + 0.5001 < f64::from(2 * ROW);
+        let origin = super::super::height_origin(root.pose.piece) - 1.;
+        let rows = |mask| super::super::set_lanes(mask).map(|i| i as i8 - 3);
+        let misses = move |exits, residue| {
+            let last = flight(clock.now.ticks(), clock.gravity, 1)(0);
+            rows(exits).all(|y| {
+                let base = origin - f64::from(y);
+                free_fall_y(base + residue, last) > base + 2.
+            })
+        };
+        if !single && self.levels[1].get(0) != Need::NEVER {
+            // Already inside the one-beat cone: spend the first beat
+            // adjusting phase, not entering a second gate. A gap wider
+            // than one boost step plus rounding admits a full grid step.
+            if cut != 2 || !root.regular() || start < gap || second + TURN_STEP + 2 < 2 * ROW {
+                return false;
+            }
+            let Some((approaches, exits)) = self.shaft_rows() else {
+                return false;
+            };
+            // A blocked approach or a whole slam retains the launch
+            // cell. Require raw translations to round alike before
+            // sharing the same starting fraction across all rows.
+            let mut cell = None;
+            for y in rows(approaches) {
+                let base = origin - f64::from(y);
+                let raw = base + phase;
+                let p = ((free_fall_y(raw, 1.) - base - 1.) * f64::from(ROW)).round() as u32;
+                if raw - base != phase || *cell.get_or_insert(p) != p {
+                    return false;
+                }
+            }
+            let Some(cell) = cell else { return false };
+            let step = flight(g.now.ticks(), g.gravity, 1);
+            let kick = (root.total <= 30 && cell != ROW / 10).then_some(ROW / 10);
+            // Without a record every adjustment carries its boost into
+            // the entrance, which needs space for at least cell one.
+            let retained = self.shaft_floor().is_some_and(|low| root.low <= low);
+            let mut residue = 1f64;
+            for p in std::iter::once(cell).chain(kick) {
+                let fraction = f64::from(p) / f64::from(ROW);
+                residue = residue.min(fraction);
+                for boost in 0..=33 {
+                    let extra = boost * TURN_STEP;
+                    if retained && second + extra + 1 >= 2 * ROW {
+                        break;
+                    }
+                    // One extra cell can wrap to the integer nudge.
+                    let low = (p + first + extra) % ROW;
+                    if low + 1 < ROW && low + second >= 2 * ROW {
+                        continue;
+                    }
+                    let distance = step(30 + boost as u8);
+                    for y in rows(approaches) {
+                        let raw = origin - f64::from(y) + fraction;
+                        residue = residue.min(free_fall_y(raw, distance).rem_euclid(1.));
+                    }
+                }
+            }
+            return misses(exits, residue);
+        }
+        // Two one-row airborne flights cannot cover three rows.
+        // With one beat in between, its landing must still be in layer
+        // one. It can't lose charge before the exit, so the adjustment
+        // is at most two rows (or preserves phase on a blocked probe).
+        // Five rows in all therefore rule out even that split.
+        let pair = first + second;
+        let need = if single {
+            gap
+        } else if cut == 3 {
+            if pair < 3 * ROW {
+                return false;
+            }
+            clock.advance(1);
+            (5 * ROW).saturating_sub(pair + stride(clock.gravity))
+        } else {
+            (3 * ROW).saturating_sub(pair)
+        };
+        // Rounding the two flights can add at most two microcells
+        // to a launch at cell one. Resolve such ties on the real rows.
+        let tied = !single && cut == 2 && (2..=3).contains(&need) && start > 0;
+        if !tied && need > 1 && (start < need || g.total_rotations <= 30 && need > ROW / 10) {
+            return false;
+        }
+        let outside = if single { 1 } else { 2 };
+        let layer = |i| {
+            if self.levels[0].get(i) != Need::NEVER {
+                0
+            } else if single || self.levels[1].get(i) != Need::NEVER {
+                1
+            } else {
+                2
+            }
+        };
+        if graph.lowered.iter().any(|&i| layer(i) != outside) {
+            return false;
+        }
+        let floors = &self.floors.as_ref().unwrap().uncapped;
+        let mut ceiling = g.game.active().y;
+        let mut entry = i8::MAX;
+        let mut exits = 0u64;
+        let mut queue = VecDeque::new();
+        for (i, v) in graph.vertices.iter().enumerate() {
+            let from = layer(i);
+            if from == 0 {
+                continue;
+            }
+            if from == outside {
+                ceiling = ceiling.max(v.pose.0.y);
+            } else if v.pose.0.y < g.lowest_y {
+                return false;
+            }
+            if graph.exits(v).iter().any(|&(j, _)| layer(j.into()) < from) {
+                return false;
+            }
+            let ray = graph.below(v);
+            for (n, &j) in ray.iter().enumerate() {
+                let to = layer(j);
+                if to >= from {
+                    continue;
+                }
+                if ray.len() == 1
+                    && !self.goal[j]
+                    && floors[i] >= cut
+                    && graph.vertices[j].pose.0.y >= v.highest_low
+                {
+                    continue;
+                }
+                if n != 0 || ray.len() == 1 || from > to + 1 {
+                    return false;
+                }
+                if from == outside {
+                    entry = entry.min(v.pose.0.y);
+                    queue.push_back(i);
+                } else {
+                    exits |= 1 << (v.pose.0.y + 3);
+                }
+            }
+        }
+        if queue.is_empty() || !single && exits == 0 {
+            return true;
+        }
+        // At the exterior ceiling above the start, every approach has
+        // kicked. If .1 skips the first gate, that kick required immunity.
+        let row = origin - f64::from(entry);
+        let check_turns = !single
+            && g.total_rotations <= 30
+            && !(entry == ceiling
+                && entry > g.game.active().y
+                && free_fall_y(row + 0.1, super::minimum_probe(g.gravity, 0)) > row + 2.);
+        // Use the least residue from any first entrance at every exit.
+        // Whole slams and immune taps preserve that microcell, and the
+        // first whole probe normalizes it before the final partial step.
+        let needs_phase = if tied {
+            let first = flight(g.now.ticks(), g.gravity, 1)(0);
+            let residue = queue.iter().fold(1., |lo: f64, &i| {
+                let base = origin - f64::from(graph.vertices[i].pose.0.y);
+                lo.min(free_fall_y(base + 0.000001, first) - (base + 1.))
+            });
+            !misses(exits, residue)
+        } else {
+            need > 1
+        };
+        if needs_phase && start < need {
+            return false;
+        }
+        let check_round = needs_phase && !root.regular();
+        if !check_turns && !check_round {
+            return true;
+        }
+        // A record cannot refund lifetime turns. Grant every descent
+        // for free, including the extra beat before the first crossing.
+        // At an upper tie also check each possible translation: a first
+        // slam crossing two rows could supply just one microcell.
+        let mut recharge = false;
+        let mut turns = vec![u8::MAX; graph.len()];
+        for &i in &queue {
+            turns[i] = g.total_rotations.min(31) as u8;
+        }
+        while let Some(i) = queue.pop_front() {
+            let v = &graph.vertices[i];
+            if check_round {
+                let base = origin - f64::from(v.pose.0.y);
+                let y = base + phase;
+                if y - base != phase || free_fall_y(y, 1.) > base + 2. {
+                    return false;
+                }
+            }
+            let cost = turns[i];
+            // To arrive with a fresh kick after a record, even the
+            // turns from that low back to the gate must fit. Reaching
+            // a different orientation at the low also costs a turn.
+            if v.pose.0.y < g.lowest_y
+                && cost + u8::from(v.pose.0.rot != graph.vertices[0].pose.0.rot) <= 30
+            {
+                recharge = true;
+            }
+            let mut offer = |j: usize, turn| {
+                let n = (cost + u8::from(turn)).min(31);
+                if n < turns[j] && (check_round || n <= 30) {
+                    turns[j] = n;
+                    if turn {
+                        queue.push_back(j);
+                    } else {
+                        queue.push_front(j);
+                    }
+                }
+            };
+            for &(j, edge) in graph.incoming(v) {
+                offer(usize::from(j), matches!(edge, Edge::Turn | Edge::Kick));
+            }
+            for j in v.above() {
+                offer(j, false);
+            }
+        }
+        if !check_turns {
+            return true;
+        }
+        if graph.lowered.iter().any(|&j| turns[j] <= 30) {
+            return false;
+        }
+        if turns[0] > 30 {
+            return true;
+        }
+        // Consider the last entrance. From there to the exit the
+        // piece stays in layer one and keeps every rotation. A kick
+        // lifts at most two rows; the first crossing already lost one.
+        let exit = rows(exits).next().unwrap();
+        let climb = ((exit - ceiling + 1).max(0) as u8).div_ceil(2);
+        let inherited = (g.rotation_resets + turns[0] - root.total + climb).min(63);
+        !recharge && second + u32::from(inherited.saturating_sub(30)) * super::TURN_STEP >= 2 * ROW
+    }
+
     // With pressure capped, a non-scoring contact before the final taps
     // must use the whole distance without probing past its clearance.
     pub(super) fn capped_entry(&self, cut: usize) -> bool {
@@ -74,12 +336,17 @@ impl Slice<'_> {
         let graph = self.graph;
         let terminal = |i| self.levels[0].get(i) != Need::NEVER;
         if cut > self.segments.len()
-            || g.lock_resets < MAX_LOCK_RESETS && g.rotation_resets <= 30
-            || self.peak >= 20.
+            || g.gravity >= 20.
             || super::minimum_probe(g.gravity, 0) < 1.
             || terminal(0)
             || !super::Graph::high_stack(g)
         {
+            return true;
+        }
+        if (1..=3).contains(&cut) && self.forced_crossings(cut) {
+            return false;
+        }
+        if self.peak >= 20. || g.lock_resets < MAX_LOCK_RESETS && g.rotation_resets <= 30 {
             return true;
         }
         // After the first whole probe, boosts and fresh kicks lie on
@@ -94,14 +361,20 @@ impl Slice<'_> {
             }
             (1, 1)
         } else if graph.boundary {
-            return true;
+            // Translations at the upper tie may give either probe.
+            // Account for a double probe's lost step at the exit.
+            if !self.boundary_filter || phase < 0.5 {
+                return true;
+            }
+            (1, ROW - 1)
         } else {
             // Keep both sides of a half-microcell tie. An ordinary
             // whole probe cannot normalize to the next row.
             let cell = |pad| ((phase * f64::from(ROW) + pad) as u32).clamp(1, ROW - 1);
             (cell(0.4999), cell(0.5001))
         };
-        let mut high = hi.max(ROW / 10);
+        let start = hi.max(ROW / 10);
+        let mut high = start;
         if cut > 1 {
             let grid = (g.gravity * 2.).floor() as u32 * TURN_STEP;
             let drift = (cut as u32 - 1) * (self.segments[0].natural - grid + 1);
@@ -127,6 +400,52 @@ impl Slice<'_> {
             }
         }
         let far = high + (self.peak * 100_000. + 0.5001) as u32 + MAX_BOOST;
+        // With no record on the way here, every launch may already
+        // spend the same whole rows per beat as full charge. Shorter
+        // rays overrun and keep their fraction. Count the possible gain
+        // on a longer ray including uncut waits and frame rises.
+        let gain = std::cell::OnceCell::new();
+        let reaches = |y: i8, room: u32| {
+            if far < room {
+                return false;
+            }
+            let step = *gain.get_or_init(|| {
+                if graph.boundary || cut == 1 {
+                    return ROW;
+                }
+                let top = self.peak * 100_000. + f64::from(MAX_BOOST);
+                let upper = (1..cut as u32)
+                    .map(|dt| ((top * f64::from(dt) + 0.5001) as u32).div_ceil(dt))
+                    .max()
+                    .unwrap();
+                let whole = upper / ROW;
+                // The first whole step leaves at least one microcell.
+                // A deficit below 1.5 cells over the entire span still
+                // reaches the integer on rounding, then nudges past it.
+                let threshold = f64::from(whole) - 1.4999 / f64::from(ROW) / (cut - 1) as f64;
+                let paid = graph.vertices.iter().all(|v| {
+                    v.may_recharge
+                        || super::minimum_probe(g.gravity, v.min_charge.max(g.rotation_resets))
+                            >= threshold.min(f64::from(v.controls.clearance))
+                });
+                if paid { upper % ROW } else { ROW }
+            });
+            let base = super::super::height_origin(g.game.active().piece) - 1. - f64::from(y);
+            let mut clock = g.clock();
+            for elapsed in 0..cut {
+                let phase = (start + elapsed as u32 * step).min(ROW - 1);
+                let distance = flight(clock.now.ticks(), clock.gravity, 1)(63);
+                // A regular first probe leaves at most ROW - 1. Check
+                // the final half-cell tie at the actual launch height.
+                if free_fall_y(base + f64::from(phase) / f64::from(ROW), distance)
+                    > base + f64::from(room / ROW)
+                {
+                    return true;
+                }
+                clock.advance(1);
+            }
+            false
+        };
         // Hard drop and both kinds of shift are already available.
         // The first entrance to the terminal tap closure must be a fall.
         for (i, v) in graph.vertices.iter().enumerate() {
@@ -158,10 +477,10 @@ impl Slice<'_> {
                 let room = rows as u32 * ROW;
                 let boost = u32::from(turns.saturating_sub(30)) * TURN_STEP;
                 if graph.boundary && least <= (rows - 1) as f64
-                    || far >= room
                     // Grant every longer cut if even two beats can
                     // avoid probing past this support.
                     || cut > 1 && self.segments[1].min_travel + 2 * boost <= room
+                    || reaches(v.pose.0.y, room)
                 {
                     return true;
                 }
@@ -569,6 +888,24 @@ impl Slice<'_> {
             if !contact && from.skips(rows, initial, low_launch && !v.may_recharge, &first) {
                 continue;
             }
+            let Some(mut launch) = self.limit(i, 2) else {
+                continue;
+            };
+            if contact && !slam {
+                let Some(limit) = (0..=63).rev().find(|&t| first(t) <= rows as f64) else {
+                    continue;
+                };
+                launch = launch.min(limit);
+            }
+            if launch < start {
+                continue;
+            }
+            let inherited = from.raw.min(from.moved);
+            let keep = |cap| {
+                !graph.boundary
+                    || inherited < 31
+                        && (g.rotation_resets + inherited - g.total_rotations as u8).min(63) <= cap
+            };
             // A live non-overshooting fall used its full distance. On
             // a forced overrun only whole probes succeeded, preserving
             // a regular fraction up to a possible kick down to .1.
@@ -583,11 +920,14 @@ impl Slice<'_> {
                 // Only a fresh kick can cut the residue before the next
                 // flight. Allow rounding on both parts of the first step.
                 let low = initial + first(start) - rows as f64 - 0.000002;
-                airborne.max(if g.total_rotations <= 30 {
-                    low.min(0.1)
-                } else {
-                    low
-                })
+                // A launch under the inherited speed must have made a
+                // record. Its entire local charge then counts against
+                // the lifetime budget, even after another record.
+                let fresh = g.total_rotations <= 30
+                    && (launch >= g.rotation_resets && keep(launch)
+                        || g.total_rotations + u64::from(start) <= 30
+                            && (!track || from.reset <= 30));
+                airborne.max(if fresh { low.min(0.1) } else { low })
             } else {
                 0.
             }
@@ -632,18 +972,6 @@ impl Slice<'_> {
                     best
                 })[i]
                     .is_none();
-            let Some(mut launch) = self.limit(i, 2) else {
-                continue;
-            };
-            if contact && !slam {
-                let Some(limit) = (0..=63).rev().find(|&t| first(t) <= rows as f64) else {
-                    continue;
-                };
-                launch = launch.min(limit);
-            }
-            if launch < start {
-                continue;
-            }
             let fall = |y, t| {
                 let step = first(t).min(f64::from(v.controls.clearance));
                 free_fall_y(y, step) - row
@@ -743,12 +1071,7 @@ impl Slice<'_> {
                     // also reaches j. Above launch such an approach must
                     // already have kicked, losing any higher start phase.
                     if high < 0.1 && g.total_rotations <= 30 {
-                        let inherited = from.raw.min(from.moved);
-                        let keep = !graph.boundary
-                            || inherited < 31
-                                && (g.rotation_resets + inherited - g.total_rotations as u8)
-                                    .min(63)
-                                    <= cap;
+                        let keep = keep(cap);
                         let fresh = if !keep || cap < v.min_inherited_turns {
                             30
                         } else {

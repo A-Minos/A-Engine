@@ -591,6 +591,48 @@ fn replay() {
     s.falling_y = Some(18.0);
     emit(&mut out, "integer-well", s);
 
+    // At an integral height the client's top row is in bounds. A raw
+    // half turn there can select a different kick than the projected
+    // one. Replay the actual keys, including the turns before contact.
+    let mut s = position(
+        Piece::J.spawn(),
+        [
+            301_208_782_986,
+            1_078_100_001,
+            78_384_662_528,
+            25_787_697_224,
+            360_978_579_456,
+            88_055_219_217,
+            4_515_311_633,
+            1_209_328_165,
+            40_005_271_682,
+            17_215_531_307,
+        ],
+        Handling {
+            sdf: 11.,
+            may_20g: false,
+            safelock: true,
+            ..Handling::default()
+        },
+    );
+    s.now = Time::from_ticks(90);
+    s.gravity = 20.5;
+    s.falling_y = Some(18.);
+    s.lowest_y = -1;
+    s.lock_resets = 31;
+    s.rotation_resets = 63;
+    s.total_rotations = 31;
+    s.safe_lock_steps = 2;
+    assert_eq!(
+        solve(
+            &mut out,
+            "window-ceiling-kick",
+            s,
+            Some(Time::from_ticks(95))
+        ),
+        260
+    );
+
     for (n, piece) in PIECES.iter().enumerate().take(4) {
         let h = Handling {
             arr: if n == 0 { 0. } else { 0.1 },

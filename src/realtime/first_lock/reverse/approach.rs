@@ -45,21 +45,22 @@ impl Window {
         self
     }
 
-    fn before(self, gap: u32, flight: &Flight, contact: bool) -> Self {
+    fn before(self, gap: u32, flight: &Flight, contact: bool, floor: u8) -> Self {
         if self.end == 0 {
             return self;
         }
         let top = gap + if contact { 0 } else { self.max.min(ROW - 1) };
-        if top < flight.base {
+        let least = flight.base + flight.unit * u32::from(floor.saturating_sub(30));
+        if top < least {
             return Self::NONE;
         }
-        let boost = (top - flight.base) / flight.unit;
         let end = if contact {
             self.end.min(flight.stop[(gap / ROW) as usize])
         } else {
-            self.end.min(31 + boost.min(33) as u8)
+            let room = (top - flight.base).saturating_sub(flight.fixed.unwrap_or(0));
+            self.end.min(31 + (room / flight.unit).min(33) as u8)
         };
-        if end == 0 {
+        if end <= floor {
             return Self::NONE;
         }
         let distance = flight.far + flight.unit * u32::from(end.saturating_sub(31));
@@ -67,8 +68,8 @@ impl Window {
         // The nudge after quantization maps a zero residue to cell one.
         let lower = if self.min <= 1 { 0 } else { self.min };
         let min = (gap + lower).saturating_sub(distance);
-        let max = (gap + self.max.min(ROW - 1) - flight.base).min(ROW);
-        if min > max {
+        let max = (gap + self.max.min(ROW - 1) - least).min(ROW);
+        if min > max || min == ROW && flight.base > ROW {
             Self::NONE
         } else {
             Self { min, max, end }
@@ -77,6 +78,7 @@ impl Window {
 }
 
 struct Flight {
+    fixed: Option<u32>,
     base: u32,
     far: u32,
     unit: u32,
@@ -138,6 +140,24 @@ impl Passage {
         }
     }
 
+    // An immune tap preserves the microcell, even when a slam
+    // clears both counters. Filter departures before joining them.
+    fn at(mut self, cell: u32) -> Self {
+        let outside = |w: Window| cell < w.min || cell > w.max;
+        if outside(self.coast) {
+            self.coast = Window::NONE;
+        }
+        if outside(self.spare) {
+            self.spare = Window::NONE;
+            self.budget.fill(0);
+        }
+        if outside(self.reset) {
+            self.reset = Window::NONE;
+            self.low = i8::MAX;
+        }
+        self
+    }
+
     fn tap(mut self) -> Self {
         self.budget.copy_within(1.., 0);
         self.spare.end = self.budget[0];
@@ -159,12 +179,12 @@ impl Passage {
         }
     }
 
-    fn wait(self, rows: usize, flight: &Flight, contact: bool) -> Self {
+    fn wait(self, rows: usize, flight: &Flight, contact: bool, floor: u8) -> Self {
         let gap = rows as u32 * ROW;
         let mut stay = Self {
-            coast: self.coast.before(gap, flight, contact),
-            spare: self.spare.before(gap, flight, contact),
-            reset: self.reset.before(gap, flight, contact),
+            coast: self.coast.before(gap, flight, contact, floor),
+            spare: self.spare.before(gap, flight, contact, floor),
+            reset: self.reset.before(gap, flight, contact, floor),
             ..self
         };
         if contact {
@@ -180,10 +200,12 @@ impl Passage {
 }
 
 impl Slice<'_> {
-    pub(in super::super) fn timed_approach(
+    fn approach_layers(
         &self,
         last: usize,
-    ) -> impl Fn(Body, usize) -> bool + '_ {
+        immune: bool,
+        initial: Option<u32>,
+    ) -> Vec<Vec<Passage>> {
         let g = self.game;
         let graph = self.graph;
         let mut layers = Vec::with_capacity(last + 1);
@@ -207,6 +229,12 @@ impl Slice<'_> {
             clock.advance((last - left) as u16);
             let sub = (clock.now.ticks() % 50 / 5) as usize;
             let mut now = layers[left - 1].clone();
+            let fixed = if left == last { initial } else { None };
+            if let Some(cell) = fixed {
+                for p in &mut now {
+                    *p = p.at(cell);
+                }
+            }
             for dt in 1..=left.min(10 - sub) {
                 let duration = (sub + dt) as f64 / 10. - sub as f64 / 10.;
                 let base = (clock.gravity * duration).min(40.) * f64::from(ROW);
@@ -219,6 +247,7 @@ impl Slice<'_> {
                     limit
                 });
                 let flight = Flight {
+                    fixed,
                     base: (base + 0.4999) as u32,
                     far: (base + 0.5001) as u32,
                     unit: dt as u32 * TURN_STEP,
@@ -233,6 +262,13 @@ impl Slice<'_> {
                     if ray.is_empty() {
                         continue;
                     }
+                    // The inherited boost cannot disappear on the way
+                    // up a shaft with no possible lower record.
+                    let floor = if v.may_recharge {
+                        0
+                    } else {
+                        v.min_charge.max(g.rotation_resets)
+                    };
                     for (n, j) in std::iter::once(i).chain(ray.iter().copied()).enumerate() {
                         if after[j] == Passage::NONE {
                             continue;
@@ -246,8 +282,9 @@ impl Slice<'_> {
                         } else {
                             after[j]
                                 .arrival(graph.vertices[j].pose.0.y, g.lowest_y)
-                                .wait(n, &flight, contact)
+                                .wait(n, &flight, contact, floor)
                         };
+                        let p = fixed.map_or(p, |cell| p.at(cell));
                         if now[i].merge(p) && !queued[i] {
                             queued[i] = true;
                             q.push_back(i);
@@ -260,7 +297,7 @@ impl Slice<'_> {
                 let v = &graph.vertices[i];
                 let tap = now[i].tap();
                 let turn = tap.turn(false);
-                let kick = tap.turn(true);
+                let kick = if immune { turn } else { tap.turn(true) };
                 for &(j, edge) in graph.incoming(v) {
                     let j = usize::from(j);
                     if now[j].coast == Window::FREE {
@@ -268,6 +305,12 @@ impl Slice<'_> {
                     }
                     let next = match edge {
                         Edge::Turn => turn,
+                        Edge::Kick
+                            if !graph.vertices[j].may_recharge
+                                && graph.vertices[j].min_inherited_turns == u8::MAX =>
+                        {
+                            turn
+                        }
                         Edge::Kick => kick,
                         Edge::Slam if v.pose.0.y < graph.vertices[j].pose.0.y => {
                             now[i].arrival(v.pose.0.y, g.lowest_y).tap()
@@ -282,19 +325,48 @@ impl Slice<'_> {
             }
             layers.push(now);
         }
+        layers
+    }
+
+    pub(in super::super) fn timed_approach(
+        &self,
+        last: usize,
+    ) -> impl Fn(Body, usize) -> bool + '_ {
+        let variants = [const { std::cell::OnceCell::new() }; 2];
+        let opening = std::cell::OnceCell::new();
         move |b: Body, here: usize| {
             if !b.regular() {
                 return true;
             }
-            let Some(i) = graph.index_of(b) else {
+            let Some(i) = self.graph.index_of(b) else {
                 return true;
             };
-            let s = layers[last - here][i];
             let cell = b.phase() * f64::from(ROW);
             let phase = (
                 (cell + 0.00001) as u32,
                 ((cell - 0.00001).ceil() as u32).max(1),
             );
+            // Specialize one opening microcell. Later cuts share its
+            // suffix, while other launch phases retain the full window.
+            let immune = b.total == 31;
+            let fixed = if immune && here == 0 && phase.0 == phase.1 {
+                Some(
+                    opening
+                        .get_or_init(|| (phase.0, self.approach_layers(last, true, Some(phase.0)))),
+                )
+            } else {
+                opening.get()
+            };
+            let layers = if let Some((at, table)) = fixed
+                && immune
+                && (here > 0 || phase == (*at, *at))
+            {
+                table
+            } else {
+                variants[usize::from(immune)]
+                    .get_or_init(|| self.approach_layers(last, immune, None))
+            };
+            let s = layers[last - here][i];
             s.coast.permits(b.turns, phase)
                 || b.low > s.low && s.reset.permits(b.turns, phase)
                 || b.turns < s.budget[b.resets as usize] && s.spare.permits(b.turns, phase)

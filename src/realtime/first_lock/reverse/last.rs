@@ -1,7 +1,7 @@
 //! The last positive segment has exactly one possible duration. Work back
 //! from its exits with one bit per local rotation count. A forced contact
 //! must itself score, even if the pose could turn into the target later.
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 use super::{Body, Edge, MAX_LOCK_RESETS, Need, VecDeque, expiring};
 
@@ -113,31 +113,407 @@ impl Travel {
     }
 }
 
+// At a narrow entrance the fastest *live* approach need not be the
+// fastest one reaching the row. Keep three independent ways through:
+// a slow enough charge, an unspent reset, or a new record en route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Live {
+    turns: u8,
+    resets: u8,
+    recharge: i8,
+    // Exclusive phase ceiling after lifetime kick immunity. Zero
+    // rules out the approach without a fresh kick.
+    phase: u32,
+}
+
+impl Live {
+    const NONE: Self = Self {
+        turns: 0,
+        resets: 0,
+        recharge: i8::MAX,
+        phase: 0,
+    };
+    const ALL: Self = Self {
+        turns: 64,
+        phase: super::ROW + 1,
+        ..Self::NONE
+    };
+
+    fn merge(&mut self, alt: Self) -> bool {
+        if alt.turns == 0 && alt.resets == 0 && alt.recharge == i8::MAX {
+            return false;
+        }
+        let old = *self;
+        self.phase = self.phase.max(alt.phase);
+        self.turns = self.turns.max(alt.turns);
+        if self.turns == 64 {
+            self.resets = 0;
+            self.recharge = i8::MAX;
+        } else {
+            self.resets = self.resets.max(alt.resets);
+            self.recharge = self.recharge.min(alt.recharge);
+        }
+        *self != old
+    }
+
+    fn allows(self, b: Body, gate: Option<(u8, u32)>) -> bool {
+        if b.turns >= self.turns && b.resets >= self.resets && b.low <= self.recharge {
+            return false;
+        }
+        if b.total < 31 || !b.regular() || self == Self::ALL {
+            return true;
+        }
+        let phase = b.phase() * f64::from(super::ROW);
+        // If every entrance crosses one row in the air, all departures
+        // have the same speed cap. Without a new low, every decrement
+        // in that cap is a mandatory turn before crossing.
+        if let Some((cap, room)) = gate
+            && b.low <= self.recharge
+            && self.turns < 64
+        {
+            let turns = b.turns + cap.saturating_sub(self.turns);
+            let boost = u32::from(turns.saturating_sub(30)) * super::TURN_STEP;
+            return phase + f64::from(boost) < f64::from(room);
+        }
+        phase < f64::from(self.phase)
+    }
+
+    fn before_tap(mut self, edge: Edge, from: &super::Vertex, y: i8) -> Self {
+        if edge.resets(from, y) && (self.turns > 0 || self.resets > 0) {
+            self.recharge = self.recharge.min(y);
+        }
+        self.resets = self.resets.saturating_sub(1);
+        if matches!(edge, Edge::Turn | Edge::Kick) && self.turns < 64 {
+            self.turns = self.turns.saturating_sub(1);
+        }
+        self
+    }
+}
+
+struct Safety {
+    layers: Vec<Vec<Live>>,
+    gate: Option<(u8, u32)>,
+    phase_locked: bool,
+    micro: Option<Vec<Live>>,
+}
+
 #[derive(Default)]
 pub(super) struct Gates {
     any: OnceCell<Vec<Turns>>,
     low: OnceCell<Vec<Turns>>,
-    shaft: OnceCell<Option<i8>>,
+    shaft: OnceCell<Option<(u64, u64)>>,
+    safety: [OnceCell<Safety>; 2],
+    visits: Cell<usize>,
 }
 
 impl super::Slice<'_> {
-    pub(super) fn shaft_floor(&self) -> Option<i8> {
+    pub(super) fn safety_live(&self, i: usize, b: Body, here: usize, cut: usize) -> bool {
+        let g = self.game;
+        if !(2..=3).contains(&cut) {
+            return true;
+        }
+        // Until a raw integer kick regularizes the height, the lowered
+        // tests need not belong to this graph. At a half-microcell tie
+        // just below the double probe, all tests still use the pose row.
+        if b.total <= 30 && !b.regular() && !(0.5..Body::DOUBLE_PROBE).contains(&b.phase()) {
+            return true;
+        }
+        // A natural exit needs one more positive wait on its ray.
+        // At unlock, the last tap and hard drop can share the cut.
+        let end = cut - usize::from(cut < usize::from(g.safe_lock_steps));
+        if here >= end {
+            return true;
+        }
+        // Pay for a graph-wide pass only once enough approaches
+        // have survived the cheap labels to fill the graph once.
+        let visits = self.last.visits.get();
+        if visits < self.graph.len() {
+            self.last.visits.set(visits + 1);
+            return true;
+        }
+        let Safety {
+            layers,
+            gate,
+            phase_locked,
+            micro,
+        } = self.last.safety[cut - 2].get_or_init(|| self.safety_layers(end));
+        // With no phase-changing approach, even a fresh kick to .1
+        // is too high. A whole slam preserves the rounded fraction;
+        // only a raw double probe can still wrap it to one microcell.
+        if *phase_locked
+            && layers[0][i] == Live::NONE
+            && b.regular()
+            && b.phase() >= 2. - g.gravity * 0.1 + 0.000005
+        {
+            return false;
+        }
+        if here == 0 && layers.len() > end + 1 && b.phase() >= Body::DOUBLE_PROBE {
+            return layers[end + 1][i].allows(b, None);
+        }
+        let left = end - here;
+        if left == 1
+            && let Some(m) = micro
+            && b.total > 30
+            && b.phase() <= 0.0000011
+        {
+            return m[i].allows(b, None);
+        }
+        layers[left][i].allows(b, if left == 1 { *gate } else { None })
+    }
+
+    fn safety_layers(&self, cut: usize) -> Safety {
+        let g = self.game;
+        let graph = self.graph;
+        // Until the first whole slam a double probe pays one fewer
+        // step. Afterwards the rounded phase is one microcell, or .1
+        // after a fresh kick. Keep separate launch labels for the two.
+        let start = Body::read(g, true).phase();
+        let high = graph.boundary && start >= Body::DOUBLE_PROBE;
+        let opening = if high && g.total_rotations > 30 {
+            0.00000151
+        } else {
+            let phase = if high { 0. } else { start };
+            phase.max(if g.total_rotations > 30 { 0. } else { 0.1 }) + 0.00000251
+        };
+        // Below one row per beat, a regularized launch can need more
+        // charge to reach support than it could survive there. Keep
+        // the one-microcell exit separate from the .1 kick route.
+        let tiny = g.gravity * 0.1 + 0.00000161 < 1. && (cut > 1 || opening > 0.00000161);
+        let mut layers = Vec::with_capacity(cut + 1 + usize::from(high) + usize::from(tiny));
+        let mut queue = VecDeque::new();
+        // All taps are free in time, but the final positive segment
+        // consumes a safety step. Only the approach to this closure
+        // needs speed and pressure labels.
+        let mut inside = self.goal.clone();
+        queue.extend(
+            inside
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &hit)| hit.then_some(i)),
+        );
+        while let Some(i) = queue.pop_front() {
+            for &(j, _) in graph.incoming(&graph.vertices[i]) {
+                let j = usize::from(j);
+                if !inside[j] {
+                    inside[j] = true;
+                    queue.push_back(j);
+                }
+            }
+        }
+        let narrow = g.gravity < 20.
+            && graph.vertices.iter().enumerate().all(|(i, v)| {
+                inside[i]
+                    || graph
+                        .below(v)
+                        .iter()
+                        .enumerate()
+                        .all(|(n, &j)| !inside[j] || n == 0 && v.below.len() > 1)
+            });
+        // At a one-row gate just under 20G every phase-changing
+        // segment loses at least two microcells modulo .05. A kick
+        // restarts at .1, boosts add multiples of .05 and an overrun
+        // keeps the phase. The first whole probe rounds to within one
+        // microcell of the grid. Three beats cannot wrap back into the
+        // gate's band; a soft drop always overruns on these rays.
+        let soft = g.fall_rates(g.gravity, 0.1 - f64::EPSILON)[1];
+        let initial = start * 20.;
+        let phase_locked = narrow
+            && (initial - initial.round()).abs() <= 0.000022
+            && 2. - self.peak * 0.1 > 0.00000151
+            && 3. * (2. - g.gravity * 0.1) < 0.04999
+            && graph.vertices.iter().all(|v| (v.below.len() as f64) < soft);
+        let mut gate = None;
+        let terminal = inside
+            .iter()
+            .map(|&hit| if hit { Live::ALL } else { Live::NONE })
+            .collect::<Vec<_>>();
+        layers.push(terminal);
+        let ordinary = (1..=cut).map(|left| {
+            let phase = if left == cut { opening } else { 1.000003 };
+            (left, phase, false)
+        });
+        let raw = high.then_some((cut, 0.00000151, true));
+        let micro = tiny.then_some((1, 0.00000161, false));
+        for (left, phase, double) in ordinary.chain(raw).chain(micro) {
+            let here = cut - left;
+            let mut clock = g.clock();
+            clock.advance(here as u16);
+            let sub = (clock.now.ticks() % 50) as usize;
+            let mut live = layers[0].clone();
+            for dt in 1..=left.min((50 - sub) / 5) {
+                let span = (sub + dt * 5) as f64 / 50. - sub as f64 / 50.;
+                let mut travel = [Travel::default(); 41];
+                let step = ((clock.gravity.min(400.) * span - 0.000003).min(40.)
+                    * f64::from(super::ROW)) as u32;
+                for d in g.fall_rates(clock.gravity, span) {
+                    for boost in 0..=33 {
+                        let distance = d + 0.5 * span * f64::from(boost);
+                        let rows = (distance + phase) as usize;
+                        // A whole probe leaves at most .999999. A tiny
+                        // excess over an integer cannot supply another
+                        // row. A raw double probe can, but the excess
+                        // then forces contact. Keep any other rate's bit.
+                        let excess = (!double
+                            && (1.0..40.0).contains(&distance)
+                            && distance.fract() > 0.
+                            && distance.fract() < 0.00000049)
+                            .then(|| {
+                                let n = distance as usize + 1;
+                                (n, travel[n].no_excess)
+                            });
+                        Travel::add(&mut travel, boost, distance, rows);
+                        if let Some((n, mask)) = excess {
+                            travel[n].no_excess = mask;
+                        }
+                    }
+                }
+                if narrow && layers.len() == 1 {
+                    let cap = (64 - travel[1].airborne.leading_zeros()) as u8;
+                    gate = Some((cap, (2 * super::ROW + 3).saturating_sub(step)));
+                }
+                let after = &layers[left - dt];
+                for (i, v) in graph.vertices.iter().enumerate() {
+                    if live[i] == Live::ALL {
+                        continue;
+                    }
+                    let ray = graph.below(v);
+                    for (n, j) in std::iter::once(i).chain(ray.iter().copied()).enumerate() {
+                        let t = travel[n.saturating_sub(usize::from(double))];
+                        if t.contact == 0 {
+                            break;
+                        }
+                        let contact = n == ray.len();
+                        let dest = after[j];
+                        if dest == Live::NONE {
+                            continue;
+                        }
+                        let blocked = graph.boundary && ray.len() == 1 && n == 0;
+                        let hit = contact || blocked;
+                        // Only a partial step can land on one free row
+                        // before a double probe. A whole step stalls.
+                        let allowed = if phase_locked && !inside[j] {
+                            0
+                        } else if contact && !(double && n == 1) {
+                            t.no_excess
+                        } else {
+                            t.airborne
+                        };
+                        if !hit && allowed == 0 {
+                            continue;
+                        }
+                        let y = graph.vertices[j].pose.0.y;
+                        // A later recharge can relax this charge bound,
+                        // but cannot rescue a forced lock on this very
+                        // landing. Only a record here can do that.
+                        let record = y < v.highest_low
+                            && (n != 0 || step < super::ROW)
+                            && (dest.turns > 0 || dest.resets > 0 || y > dest.recharge);
+                        let clears = record || dest.recharge < v.highest_low;
+                        // A slow suffix needs a compatible incoming
+                        // charge, not just a landing at some faster rate.
+                        let speeds = if clears || dest.turns == 64 {
+                            allowed
+                        } else {
+                            allowed & ((1u64 << dest.turns) - 1)
+                        };
+                        live[i].merge(Live {
+                            turns: (64 - speeds.leading_zeros()) as u8,
+                            resets: if hit && (dest.turns > 0 || clears) {
+                                MAX_LOCK_RESETS
+                            } else {
+                                dest.resets
+                            },
+                            recharge: if hit && record { y } else { i8::MAX },
+                            phase: if dest.phase == 0 {
+                                0
+                            } else {
+                                let rows = n as u32 * super::ROW;
+                                let travel = if hit { step.min(rows) } else { step };
+                                (dest.phase + rows + 2)
+                                    .saturating_sub(travel)
+                                    .min(super::ROW + 1)
+                            },
+                        });
+                    }
+                }
+            }
+            if double {
+                for (i, v) in graph.vertices.iter().enumerate() {
+                    for &(j, edge) in graph.exits(v) {
+                        if matches!(edge, Edge::Slam) {
+                            let j = usize::from(j);
+                            let y = graph.vertices[j].pose.0.y;
+                            if y + 1 < v.pose.0.y {
+                                live[i].merge(layers[cut][j].before_tap(edge, v, y));
+                            }
+                        }
+                    }
+                }
+            }
+            queue.extend(
+                live.iter()
+                    .enumerate()
+                    .filter_map(|(i, &l)| (!inside[i] && l != Live::NONE).then_some(i)),
+            );
+            while let Some(i) = queue.pop_front() {
+                let v = &graph.vertices[i];
+                let y = v.pose.0.y;
+                for &(j, e) in graph.incoming(v) {
+                    let j = usize::from(j);
+                    if live[j] == Live::ALL
+                        || double && matches!(e, Edge::Slam) && y < graph.vertices[j].pose.0.y
+                    {
+                        continue;
+                    }
+                    let m = live[i].before_tap(e, &graph.vertices[j], y);
+                    if live[j].merge(m) {
+                        queue.push_back(j);
+                    }
+                }
+            }
+            layers.push(live);
+        }
+        let micro = if tiny { layers.pop() } else { None };
+        Safety {
+            layers,
+            gate,
+            phase_locked,
+            micro,
+        }
+    }
+
+    // Keep the approach and entrance heights in the same pass. The
+    // floor bounds recharges; the actual rows resolve half-cell ties.
+    pub(super) fn shaft_rows(&self) -> Option<(u64, u64)> {
         *self.last.shaft.get_or_init(|| {
-            let mut bottom = i8::MAX;
+            let mut approaches = 0;
+            let mut entrances = 0;
             for &j in &self.active {
                 if self.levels[0].get(j) != Need::NEVER {
                     continue;
                 }
                 let v = &self.graph.vertices[j];
-                bottom = bottom.min(v.pose.0.y);
+                let row = 1 << (v.pose.0.y + 3);
+                approaches |= row;
                 let ray = self.graph.below(v);
                 for (n, &k) in ray.iter().enumerate() {
-                    if self.levels[0].get(k) != Need::NEVER && (n > 0 || ray.len() == 1) {
-                        return None;
+                    if self.levels[0].get(k) != Need::NEVER {
+                        if n > 0 || ray.len() == 1 {
+                            return None;
+                        }
+                        entrances |= row;
                     }
                 }
             }
-            Some(bottom)
+            Some((approaches, entrances))
+        })
+    }
+
+    pub(super) fn shaft_floor(&self) -> Option<i8> {
+        self.shaft_rows().map(|(rows, _)| {
+            super::super::set_lanes(rows)
+                .next()
+                .map_or(i8::MAX, |i| i as i8 - 3)
         })
     }
 

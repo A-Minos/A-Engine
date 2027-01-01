@@ -743,6 +743,197 @@ fn a_one_row_airborne_exit_can_require_a_new_low_before_the_climb() {
                 if *at == end && placement.state == target && placement.spin == Spin::None
         ));
     }
+
+    // A record at y=18 leaves .049999 of a row. Fourteen taps later
+    // the piece can still overrun the second landing and turn left.
+    // One more kick reset, or two extra microcells across the first
+    // two flights, makes it miss the airborne entrance at x=7.
+    s.falling_y = Some(17.9999995);
+    s.lowest_y = 19;
+    s.lock_resets = 14;
+    s.rotation_resets = 27;
+    let upper = PieceState {
+        piece: Piece::L,
+        x: 0,
+        y: 25,
+        rot: 2,
+    };
+    for (now, total, gravity, expected) in [
+        (0, 28, 19.49999, Some(15)),
+        (0, 27, 19.49999, None),
+        (0, 28, 19.499995, None),
+        (365645, 28, 19.49999, None),
+    ] {
+        s.now = Time::from_ticks(now);
+        s.total_rotations = total;
+        s.gravity = gravity;
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let exit = game
+            .first_locks_until(Time::from_ticks(now + 15))
+            .into_iter()
+            .find(|l| l.state == upper && l.spin == Spin::None);
+        assert_eq!(
+            exit.map(|l| (l.at - s.now).ticks()),
+            expected,
+            "{now} {total} {gravity}"
+        );
+    }
+}
+
+#[test]
+fn two_airborne_entrances_can_require_eleven_beats() {
+    let mut s = pocket_start(Piece::J);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        180_925_514_754,
+        151_027_712,
+        134_234_112,
+        4_857_069_568,
+        4_513_075_840,
+        142_737_408,
+        8_388_932,
+        17_721_458_696,
+        137_975_857_152,
+        134_217_728,
+    ];
+    s.now = Time::from_ticks(35);
+    s.gravity = 18.999995;
+    s.falling_y = Some(17.100001);
+    s.lowest_y = 19;
+    s.lock_resets = 2;
+    s.rotation_resets = 29;
+    s.total_rotations = 13;
+    let mut game = RealtimeGame::restore(s).unwrap();
+
+    // The first one-row crossing is at tick 45. With almost two
+    // rows per beat, the second one needs eight intervening beats
+    // of fractional change. Both entrances are still in the air.
+    let target = PieceState {
+        piece: Piece::J,
+        x: 7,
+        y: 26,
+        rot: 1,
+    };
+    let end = Time::from_ticks(90);
+    let lock = game
+        .first_locks_until(end)
+        .into_iter()
+        .find(|l| l.state == target && l.spin == Spin::None)
+        .unwrap();
+    assert_eq!(lock.at, end);
+    let events = lock
+        .inputs
+        .into_iter()
+        .flat_map(|e| game.input(e).unwrap())
+        .collect::<Vec<_>>();
+    assert!(matches!(&events[..],
+        [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+            if *at == end && placement.state == target && placement.spin == Spin::None
+    ));
+}
+
+#[test]
+fn a_repeated_climb_can_enter_a_shaft_one_beat_earlier_after_gravity_rises() {
+    let mut s = pocket_start(Piece::I);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        297_864_933_632,
+        137_585_771_553,
+        1_348_501_632,
+        276_052_455_793,
+        38_656_425_986,
+        1_343_228_032,
+        9_877_745_168,
+        68_996_424_973,
+        13_053_198_704,
+        21_474_936_962,
+    ];
+    s.falling_y = Some(17.000000499999995);
+    s.grounded = true;
+    s.lowest_y = -1;
+    s.lock_resets = 15;
+    s.rotation_resets = 61;
+    s.total_rotations = 28;
+    s.locking = Some(29.75);
+    s.gravity = 3.52172;
+
+    // Two kicks can recover the two rows spent on each wait. At the
+    // opening rate, 23 beats add only 49,956 of the 50,000 microcells
+    // needed. A frame ending after the first beat advances the entry.
+    let mut table = a_engine::realtime::FirstLockTable::default();
+    for (now, entrance) in [(90, 24), (360045, 23)] {
+        s.now = Time::from_ticks(now);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let at = |n: u64| Time::from_ticks(now + 5 * n);
+        for (cut, count) in [(entrance - 1, 71), (entrance, 82), (entrance + 1, 95)] {
+            game.first_locks_into(at(cut), &mut table);
+            assert_eq!(table.iter_parts().len(), count, "{now} {cut}");
+        }
+        let owned = game.first_locks_until(at(entrance + 1));
+        assert_eq!(owned.len(), table.iter().len());
+        let mut times = [0; 3];
+        for ((parts, lock), single) in table.iter_parts().zip(table.iter()).zip(owned) {
+            let [prefix, tail] = parts.inputs;
+            assert_eq!(prefix.is_empty(), lock.at == s.now);
+            assert!(prefix.iter().chain(tail).eq(lock.inputs));
+            assert_eq!(lock.inputs, single.inputs);
+            let mut trial = game.clone();
+            let events = prefix
+                .iter()
+                .chain(tail)
+                .flat_map(|&e| trial.input(e).unwrap())
+                .collect::<Vec<_>>();
+            assert!(matches!(&events[..],
+                [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+                    if *at == lock.at && placement.state == lock.state && placement.spin == lock.spin
+            ));
+            let stage = [s.now, at(entrance), at(entrance + 1)]
+                .iter()
+                .position(|&t| lock.at == t)
+                .unwrap();
+            times[stage] += 1;
+        }
+        assert_eq!(times, [71, 11, 13]);
+    }
+}
+
+#[test]
+fn a_wall_kick_or_a_partial_step_can_clear_a_stalled_drop() {
+    let mut s = pocket_start(Piece::T);
+    s.game.observable.hold_used = true;
+    s.game.observable.board[0] = (1 << 21) - 1;
+    s.game.observable.board[9] = (1 << 19) - 1;
+    let target = PieceState {
+        piece: Piece::T,
+        x: 8,
+        y: 19,
+        rot: 3,
+    };
+
+    // The first turn fits the T against the right wall. Only the
+    // following kick can reset its height before hard drop. Otherwise
+    // the first wait must cross one row without probing past the wall.
+    for (turns, gravity, height, expected) in [
+        (29, 16.499975, 17.9999999, Some(0)),
+        (30, 16.499975, 17.9999999, None),
+        (30, 9.999995, 17.9999999, Some(5)),
+        (30, 9.999995, 18., None),
+        (30, 10., 17.9999999, None),
+    ] {
+        s.total_rotations = turns;
+        s.gravity = gravity;
+        s.falling_y = Some(height);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let lock = game
+            .first_locks_until(Time::from_ticks(5))
+            .into_iter()
+            .find(|l| l.state == target && l.spin == Spin::None);
+        assert_eq!(
+            lock.map(|l| l.at.ticks()),
+            expected,
+            "{turns} {gravity} {height}"
+        );
+    }
 }
 
 #[test]

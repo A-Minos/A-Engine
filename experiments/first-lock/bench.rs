@@ -179,18 +179,35 @@ pub(super) fn run() {
         let game = RealtimeGame::restore(s).unwrap();
         let keys = validate(&game, &game.first_locks_until(deadline));
         let mut times = [0u128; 11];
-        for ns in &mut times {
+        let mut parts = [0u128; 11];
+        let mut joined = [0u128; 11];
+        for i in 0..times.len() {
             let start = Instant::now();
             black_box(&game).first_locks_into(deadline, &mut buffer);
             black_box(&buffer);
-            *ns = start.elapsed().as_nanos();
+            times[i] = start.elapsed().as_nanos();
+            for lock in buffer.iter_parts() {
+                black_box(lock);
+            }
+            parts[i] = start.elapsed().as_nanos();
+            // Reading both parts leaves the contiguous copy unbuilt.
+            let scan = Instant::now();
+            for lock in buffer.iter() {
+                black_box(lock);
+            }
+            joined[i] = times[i] + scan.elapsed().as_nanos();
         }
         times.sort_unstable();
+        parts.sort_unstable();
+        joined.sort_unstable();
+        let events: usize = buffer.iter().map(|l| l.inputs.len()).sum();
         println!(
-            "{label}: {} locks through {} ticks, median {} ns",
+            "{label}: {} locks through {} ticks, {events} input edges, median {} ns, +parts {} ns, +iter {} ns",
             keys.len(),
             (keys.last().unwrap().0 - game.now()).ticks(),
-            times[5]
+            times[5],
+            parts[5],
+            joined[5]
         );
     };
     for (piece, cols) in frontier_cases::GATES {
@@ -327,6 +344,17 @@ pub(super) fn run() {
                 s.lock_resets = 2;
                 let end = s.now + Duration::from_subframes(4);
                 tail("restore-climb", s, end);
+            }
+            3094 => {
+                s.now = Time::from_ticks(90);
+                s.gravity = 3.500025;
+                s.falling_y = Some(17.000000499999995);
+                s.lowest_y = -1;
+                s.locking = Some(29.75);
+                s.lock_resets = 15;
+                s.rotation_resets = 61;
+                s.total_rotations = 28;
+                tail("restore-orbit", s, deadline);
             }
             4994 => {
                 s.falling_y = Some(17.239999);

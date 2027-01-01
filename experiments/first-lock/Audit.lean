@@ -16,6 +16,10 @@ import FirstCut
 import ApproachRate
 import StageCost
 import Aperture
+import Carry
+import RawLaunch
+import OrbitSchedule
+import Three
 import AirFloor
 import AirStart
 import OpeningPressure
@@ -129,16 +133,77 @@ import Buried
 #print axioms FirstLock.BoundaryFlight.Stride.Measured.flight
 #print axioms FirstLock.BoundaryFlight.Stride.measured_wait
 #print axioms FirstLock.BoundaryFlight.Stride.rising
+#print axioms FirstLock.BoundaryFlight.Stride.Grid.lead_eq
+#print axioms FirstLock.BoundaryFlight.Stride.first_cost
+#print axioms FirstLock.BoundaryFlight.Stride.carry_wait
 #print axioms FirstLock.BoundaryFlight.Stride.live_wait
 #print axioms FirstLock.BoundaryFlight.Stride.turn_grid
 #print axioms FirstLock.Aperture.Base.lower
 #print axioms FirstLock.Aperture.classify
+#print axioms FirstLock.Aperture.report
 #print axioms FirstLock.Aperture.Route.base
 #print axioms FirstLock.Aperture.skip
 #print axioms FirstLock.Aperture.double_gap
+#print axioms FirstLock.Aperture.gate
+#print axioms FirstLock.Aperture.row_pairs
+#print axioms FirstLock.Aperture.turn_limit
+#print axioms FirstLock.Aperture.Potential.bound
+#print axioms FirstLock.Aperture.double_pairs
+#print axioms FirstLock.Aperture.certified
 #print axioms FirstLock.Aperture.drift
+#print axioms FirstLock.Aperture.trial_le
 #print axioms FirstLock.Aperture.bracket
 #print axioms FirstLock.Aperture.narrow
+#print axioms FirstLock.Carry.lower
+#print axioms FirstLock.Carry.Covers.bound
+#print axioms FirstLock.Carry.Covers.weaken
+#print axioms FirstLock.Carry.slam
+#print axioms FirstLock.Carry.turned
+#print axioms FirstLock.Carry.waited
+#print axioms FirstLock.Carry.suffix
+#print axioms FirstLock.Carry.carry
+#print axioms FirstLock.RawLaunch.offset_floor
+#print axioms FirstLock.RawLaunch.endpoint
+#print axioms FirstLock.RawLaunch.probe
+#print axioms FirstLock.RawLaunch.speed
+#print axioms FirstLock.RawLaunch.wait
+#print axioms FirstLock.RawLaunch.Covers.merge
+#print axioms FirstLock.RawLaunch.Covers.turned
+#print axioms FirstLock.RawLaunch.Covers.immune
+#print axioms FirstLock.RawLaunch.Covers.step
+#print axioms FirstLock.RawLaunch.Covers.follow
+#print axioms FirstLock.RawLaunch.launch
+#print axioms FirstLock.OrbitEntry.capped_wait
+#print axioms FirstLock.OrbitEntry.rate_of_samples
+#print axioms FirstLock.OrbitEntry.shortest_le
+#print axioms FirstLock.OrbitEntry.minimum_turns
+#print axioms FirstLock.OrbitEntry.sample
+#print axioms FirstLock.OrbitEntry.threshold
+#print axioms FirstLock.OrbitEntry.residue
+#print axioms FirstLock.OrbitEntry.support
+#print axioms FirstLock.OrbitEntry.first_entry
+#print axioms FirstLock.OrbitEntry.lock_time
+#print axioms FirstLock.OrbitEntry.calibration
+#print axioms FirstLock.OrbitEntry.shaft_lock
+#print axioms FirstLock.OrbitSchedule.exact_height
+#print axioms FirstLock.OrbitSchedule.ordered_height
+#print axioms FirstLock.OrbitSchedule.project
+#print axioms FirstLock.OrbitSchedule.compensate
+#print axioms FirstLock.OrbitSchedule.gain
+#print axioms FirstLock.OrbitSchedule.unsaturated
+#print axioms FirstLock.OrbitSchedule.advance_rate
+#print axioms FirstLock.OrbitSchedule.complete_probe
+#print axioms FirstLock.OrbitSchedule.complete_rows
+#print axioms FirstLock.OrbitSchedule.first_entry
+#print axioms FirstLock.OrbitSchedule.entry_time
+#print axioms FirstLock.OrbitSchedule.lower_bound
+#print axioms FirstLock.Three.steady
+#print axioms FirstLock.Three.Back.ray
+#print axioms FirstLock.Three.Excluded.step
+#print axioms FirstLock.Three.Excluded.immune
+#print axioms FirstLock.Three.three_gates
+#print axioms FirstLock.Three.sample_loss
+#print axioms FirstLock.Three.seventh
 #print axioms FirstLock.AirFloor.lower
 #print axioms FirstLock.AirStart.still_of_soft
 #print axioms FirstLock.AirStart.first

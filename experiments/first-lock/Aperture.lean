@@ -43,9 +43,10 @@ theorem Base.lower {x : Scalar} (base : Base s loss) (fit : Accurate s n x) :
 -- Releases, soft toggles and failed buttons are free changes of flags.
 -- Successful shifts include a possible instant drop at the new column.
 inductive Move (w : World) (s : State) : State → Nat → Bool → Prop where
-  | flags (q : State) (body : q.body = s.body) (gravity : q.gravity = s.gravity) : Move w s q 0 false
-  | side (dx : Int) : Move w s (shift w s dx) 0 false
-  | twist (r : Rotation) (p : Pose) (i : Nat)
+  | flags (q : State) (body : q.body = s.body) (gravity : q.gravity = s.gravity)
+      (used : q.held = s.held) : Move w s q 0 false
+  | side (dx : Int) (key : dx = -1 ∨ dx = 1) : Move w s (shift w s dx) 0 false
+  | twist (r : Rotation) (p : Pose) (i : Nat) (key : r ≠ 0)
       (ok : turn w.board s.body.pose r s.body.lowerKick = some (p,i)) :
       Move w s {s with body:=s.body.turn w p i} 0 (decide (i > 1))
   | fall (d : Fin 10) (on' : s.done = false) (cut : legalCut s d) (aligned : s.now.val%5 = 0)
@@ -64,21 +65,21 @@ theorem classify (a : Action) (held : s.held) (on' : s.done = false)
     exact ⟨false,.fall d on' cut aligned live sample⟩
   | release k =>
     cases k <;> simp only [motion,Motion.step,on',Bool.false_eq_true,if_false] <;>
-      exact ⟨false,.flags _ rfl rfl⟩
+      exact ⟨false,.flags _ rfl rfl rfl⟩
   | press k =>
-    have rotated (r : Rotation) : ∃ f, Move w s (rotate w s r) 0 f := by
+    have rotated (r : Rotation) (key : r ≠ 0) : ∃ f, Move w s (rotate w s r) 0 f := by
       unfold rotate;split
-      · exact ⟨false,.flags _ rfl rfl⟩
-      · exact ⟨_,.twist _ _ _ ‹_›⟩
+      · exact ⟨false,.flags _ rfl rfl rfl⟩
+      · exact ⟨_,.twist _ _ _ key ‹_›⟩
     simp only [motion,Motion.step,press,on',Bool.false_eq_true,if_false] at live ⊢
     cases k with
-    | left | right => exact ⟨false,.side _⟩
-    | cw | half | ccw => exact rotated _
-    | soft => exact ⟨false,.flags _ rfl rfl⟩
-    | hold => simp only [swap,held,if_true];exact ⟨false,.flags _ rfl rfl⟩
+    | left | right => exact ⟨false,.side _ (by decide)⟩
+    | cw | half | ccw => exact rotated _ (by decide)
+    | soft => exact ⟨false,.flags _ rfl rfl rfl⟩
+    | hold => simp only [swap,held,if_true];exact ⟨false,.flags _ rfl rfl rfl⟩
     | drop =>
       dsimp only at live ⊢;split at live
-      · rw [if_pos ‹_›];exact ⟨false,.flags _ rfl rfl⟩
+      · rw [if_pos ‹_›];exact ⟨false,.flags _ rfl rfl rfl⟩
       · cases live
 
 abbrev Check := State → State → Nat → Bool → Prop
@@ -91,10 +92,10 @@ inductive Route (w : World) (check : Check) (root : State) : State → Nat → P
 
 -- On a blocked wait or slam only whole probes succeed. Off-grid raw
 -- heights survive only without a probe, or by an integer translation.
-private def Slide (b c : Body) :=
+def Slide (b c : Body) :=
   cell c = cell b ∧ ((c.pose.row = b.pose.row ∧ c.y = b.y) ∨ Grid c)
 
-private inductive Motion (w : World) (loss : Nat) (s q : State) (n : Nat) (k : Bool) : Prop where
+inductive Motion (w : World) (loss : Nat) (s q : State) (n : Nat) (k : Bool) : Prop where
   | slide (flat : Slide s.body q.body) (plain : k = false)
       (stopped : n = 0 ∨ q.body.pose.y = s.body.pose.y ∨ grounded w.board q.body.pose)
   | twist (r : Rotation) (p : Pose) (i : Nat)
@@ -106,18 +107,52 @@ private inductive Motion (w : World) (loss : Nat) (s q : State) (n : Nat) (k : B
       (allow : Allowance 2 loss n (distance w s d)) (fly : Measured s.body q.body (distance w s d))
       (normalized : Grid q.body)
 
-private structure Report (w : World) (loss : Nat) (s q : State) (n : Nat) (k : Bool) : Prop where
+-- A kick can move below the old low without resetting anything.
+-- Only recordFall can spend the inherited charge. At zero elapsed
+-- time such a record comes from a slam and ends on real support.
+def Change (w : World) (s q : State) (n : Nat) :=
+  (q.body.low = s.body.low ∧ s.body.turns.val ≤ q.body.turns.val) ∨
+  (signed q.body.low < signed s.body.low ∧ q.body.low = q.body.pose.y ∧
+    (n = 0 → grounded w.board q.body.pose))
+
+private theorem bottom (active : TurnTravel.Active w b) (n : Nat)
+    (fits : Timed.clearance w 41 b.pose < n) : grounded w.board (slam w n b).pose := by
+  induction n generalizing b with
+  | zero => omega
+  | succ n ih =>
+    rw [slam]
+    cases floor : grounded w.board b.pose with
+    | true => rw [supported _ _ active.good floor];exact floor
+    | false =>
+      obtain ⟨c,hit,next,_⟩ := TurnTravel.clear_step active floor 1 (by decide) (by decide)
+      have v := Reach.restored active.1 (Window.cell active.good).2.1
+      obtain ⟨_,_,rows,space⟩ := BoundaryFlight.full v hit
+      rw [hit];exact ih next (by omega)
+
+private theorem on_floor (v : Reach.Valid w b) (low : (slam w 41 b).low ≠ b.low) :
+    grounded w.board (slam w 41 b).pose := by
+  rw [slam] at low ⊢
+  cases hit : fallStep w b 1 with
+  | none => rw [hit] at low;exact False.elim (low rfl)
+  | some c =>
+    obtain ⟨active,_,rows,space⟩ := BoundaryFlight.full v hit
+    have size := TurnTravel.room _ v.free
+    exact bottom active 40 (by omega)
+
+structure Report (w : World) (loss : Nat) (s q : State) (n : Nat) (k : Bool) : Prop where
   low : signed q.body.low ≤ signed s.body.low
   total : s.body.total.val ≤ q.body.total.val
   speed : signed s.body.low ≤ signed q.body.pose.y → rate s ≤ rate q
   base : min s.gravity.units (400*(scale:Int)) ≤ min q.gravity.units (400*(scale:Int))
   motion : Motion w loss s q n k
+  change : Change w s q n
+  rotation : q.body.pose.rot = s.body.pose.rot ∨ q.body.total = cap 31 (s.body.total.val+1)
 
 private theorem slide (v : Reach.Valid w s.body) (dx : Int) :
     Report w loss s (shift w s dx) 0 false := by
   rw [shift];dsimp only;split
   · exact ⟨Int.le_refl _,Nat.le_refl _,fun _ => Int.le_refl _,Int.le_refl _,
-      .slide ⟨rfl,.inl ⟨rfl,rfl⟩⟩ rfl (.inl rfl)⟩
+      .slide ⟨rfl,.inl ⟨rfl,rfl⟩⟩ rfl (.inl rfl),Or.inl ⟨rfl,Nat.le_refl _⟩,.inl rfl⟩
   rename_i clear
   let a := {s.body.moved with pose:=s.body.pose.move dx 0,spin:=Spin.plain}
   have valid : Reach.Valid w a := by
@@ -136,8 +171,18 @@ private theorem slide (v : Reach.Valid w s.body) (dx : Int) :
     unfold rate;dsimp only
     exact Int.add_le_add (Int.le_refl _) (Int.mul_le_mul_of_nonneg_right (by omega) (by decide))
   have total : s.body.total.val ≤ c.total.val := by rw [run.2.total];exact Nat.le_refl _
+  have record : Change w s {s with body:=c} 0 := by
+    rcases run.2.counters with ⟨fresh,eq,_⟩|⟨_,low,turns,_⟩
+    · have lower : signed c.low < signed a.low := by rwa [eq]
+      refine Or.inr ⟨lower,eq,fun _ => ?_⟩
+      have diff : c.low ≠ a.low := fun same => by rw [same] at lower;omega
+      dsimp only [c] at diff ⊢;split at diff <;> rename_i atOnce
+      · rw [if_pos atOnce];exact on_floor valid diff
+      · exact False.elim (diff rfl)
+    · exact Or.inl ⟨low,Nat.le_of_eq (congrArg Fin.val turns.symm)⟩
   change Report w loss s {s with body:=c.resetDelay} 0 false
-  unfold Body.resetDelay;split <;> refine ⟨run.2.low,total,up,Int.le_refl _,.slide ?_ rfl (.inl rfl)⟩ <;>
+  unfold Body.resetDelay;split <;>
+    refine ⟨run.2.low,total,up,Int.le_refl _,.slide ?_ rfl (.inl rfl),record,.inl run.2.rot⟩ <;>
     exact ⟨flat.1,flat.2.imp_right fun g => g.copy rfl rfl⟩
 
 private theorem moved {x : Scalar} (one : 1 ≤ x) (fly : Measured b c x) :
@@ -148,32 +193,42 @@ private theorem moved {x : Scalar} (one : 1 ≤ x) (fly : Measured b c x) :
   change (1:Scalar).units ≤ x.units at one
   simp only [unit_one,quantize,scale,Nat.reducePow] at lo one;omega
 
-private theorem report (sdf : w.handling.sdf = 41) (v : Reach.Valid w s.body)
+private theorem descend_change (down : Course s.body q.body) (time : 0 < n) : Change w s q n := by
+  rcases down.counters with ⟨fresh,eq,_⟩|⟨_,low,turns,_⟩
+  · exact Or.inr ⟨by rwa [eq],eq,fun h => by omega⟩
+  · exact Or.inl ⟨low,Nat.le_of_eq (congrArg Fin.val turns.symm)⟩
+
+theorem report (sdf : w.handling.sdf = 41) (v : Reach.Valid w s.body)
     (pos : 0 ≤ s.gravity.units) (move : Move w s q n kick) (base : Base s loss) :
     Report w loss s q n kick := by
   cases move with
-  | flags q eq same =>
-    refine ⟨by simp [eq],by simp [eq],fun _ => by simp [rate,same,eq],by simp [same],.slide ?_ rfl (.inl rfl)⟩
+  | flags q eq same _ =>
+    refine ⟨by simp [eq],by simp [eq],fun _ => by simp [rate,same,eq],by simp [same],
+      .slide ?_ rfl (.inl rfl),Or.inl (by simp [eq]),.inl (by rw [eq])⟩
     rw [eq];exact ⟨rfl,.inl ⟨rfl,rfl⟩⟩
-  | side dx => exact slide v dx
-  | twist r p i ok =>
-    refine ⟨?_,?_,fun _ => ?_,Int.le_refl _,.twist r p i ok rfl rfl rfl⟩
+  | side dx _ => exact slide v dx
+  | twist r p i _ ok =>
+    refine ⟨?_,?_,fun _ => ?_,Int.le_refl _,.twist r p i ok rfl rfl rfl,Or.inl ?_,.inr ?_⟩
     · dsimp only [Body.turn,Body.resetDelay];split <;> exact Int.le_refl _
     · dsimp only [Body.turn,Body.resetDelay,cap];split <;> dsimp only <;> omega
     · unfold rate;dsimp only
       apply Int.add_le_add (Int.le_refl _)
       apply Int.mul_le_mul_of_nonneg_right _ (by decide)
       dsimp only [Body.turn,Body.resetDelay,cap];split <;> dsimp only <;> omega
+    · dsimp only [Body.turn,Body.resetDelay,cap];split <;> dsimp only <;> exact ⟨rfl,by omega⟩
+    · dsimp only [Body.turn,Body.resetDelay];split <;> rfl
   | fall d on' cut aligned live sample =>
     obtain ⟨course,update,rest|⟨natural,low,fly⟩⟩ :=
       live_wait v sdf on' cut live aligned (fun a b => (sample a b).1)
     · refine ⟨course.low,Nat.le_of_eq (congrArg Fin.val course.total.symm),
-        fun old => increasing course.down old update pos,rising update pos,.slide ⟨rest.1,?_⟩ rfl (.inr rest.2)⟩
+        fun old => increasing course.down old update pos,rising update pos,.slide ⟨rest.1,?_⟩ rfl (.inr rest.2),
+        descend_change course (Nat.succ_pos _),.inl course.rot⟩
       exact course.phase.imp_left fun h => ⟨by rw [h.1],h.2⟩
     · obtain ⟨one,fit⟩ := sample natural low
       have allow := (base.lower fit).2
       refine ⟨course.low,Nat.le_of_eq (congrArg Fin.val course.total.symm),
-        fun old => increasing course.down old update pos,rising update pos,.fall d rfl rfl natural low one fit allow fly ?_⟩
+        fun old => increasing course.down old update pos,rising update pos,.fall d rfl rfl natural low one fit allow fly ?_,
+        descend_change course (Nat.succ_pos _),.inl course.rot⟩
       exact course.phase.resolve_left fun h => by have := moved one fly;rw [h.1] at this;omega
 
 theorem Route.base {check : Check} (path : Route w check root q t)
@@ -189,7 +244,7 @@ def Mouth (w : World) (s q : State) (n : Nat) :=
 
 -- A one-row airborne entrance can never be a tap, a blocked final
 -- probe or an instant fall. Its rate is strictly below two per beat.
-private theorem crossing (h : Motion w loss s q n kick) (mouth : Mouth w s q n) :
+theorem crossing (h : Motion w loss s q n kick) (mouth : Mouth w s q n) :
     ∃ d, n = d.val+1 ∧ s.soft = false ∧ s.gravity < 400 ∧ Grid q.body ∧
       Measured s.body q.body (distance w s d) ∧ Accurate s n (distance w s d) ∧
       Allowance 2 loss n (distance w s d) := by
@@ -275,7 +330,7 @@ def RejectKick (w : World) (s : State) (n : Nat) :=
   ∀ d : Fin 10, n = d.val+1 → s.soft = false → s.gravity < 400 →
     1900000 ≤ quantize (distance w s d).units ∨ Skip w s.body (distance w s d)
 
-private theorem toll (v : Reach.Valid w s.body) (mv : Move w s q n kick)
+theorem toll (v : Reach.Valid w s.body) (mv : Move w s q n kick)
     (h : Motion w loss s q n kick) (mouth : Mouth w s q n) :
     Grid q.body ∧ rate s < 20*target 2 ∧
     cell s.body+1000000 ≤ cell q.body+(n:Int)*loss ∧
@@ -303,7 +358,7 @@ private theorem toll (v : Reach.Valid w s.body) (mv : Move w s q n kick)
 
 -- Entrance to the feeder without an ordinary tap or an idle wait
 -- requires a kick. Until immunity, this forces the .1 reset.
-private theorem feeder (h : Motion w loss s q n kick) (v : Reach.Valid w s.body)
+theorem feeder (h : Motion w loss s q n kick) (v : Reach.Valid w s.body)
     (young : s.body.total.val ≤ 30)
     (entry : kick ∨ (Grid s.body ∧ cell s.body = 100000 ∧
       (n = 0 ∨ q.body.pose.y = s.body.pose.y))) : Grid q.body ∧ cell q.body = 100000 := by
@@ -339,60 +394,430 @@ def Two (w : World) (z : Map) (root : State) : Check := fun s q n k =>
   (z q.target = .feeder → z s.target ≠ .chamber →
     k ∨ (z s.target = .feeder ∧ (n = 0 ∨ q.body.pose.y = s.body.pose.y)))
 
-private def Paid (loss t : Nat) (s : State) :=
-  20*target 2 ≤ rate s ∨ 1000000 ≤ cell s.body + (t:Int)*loss
+-- With at most half a row of loss per beat, a one-row entrance
+-- cannot span two beats. Each of the two gates costs exactly one.
+theorem one_beat (h : Motion w loss s q n kick) (mouth : Mouth w s q n)
+    (cheap : loss ≤ 500000) : n = 1 := by
+  obtain ⟨_,_,_,_,_,fly,_,allow⟩ := crossing h mouth
+  obtain ⟨m,span,lower,_⟩ := fly.flight
+  have least := Int.mul_le_mul_of_nonneg_left
+    (show 1500000 ≤ (stride 2:Int)*1000000-loss by rw [show stride 2 = 2 by decide];omega)
+    (Int.ofNat_nonneg n)
+  have cost := Int.le_trans least allow
+  have a := cell_range s.body
+  have b := cell_range q.body
+  obtain ⟨_,rows,_⟩ := mouth
+  omega
+
+theorem gate (sdf : w.handling.sdf = 41) (v : Reach.Valid w s.body) (pos : 0 ≤ s.gravity.units)
+    (move : Move w s q n kick) (base : Base s loss) (cheap : loss ≤ 500000) (mouth : Mouth w s q n) :
+    n = 1 ∧ rate s < 20*target 2 ∧ cell s.body + 1000000 ≤ cell q.body + loss := by
+  have h := (report sdf v pos move base).motion
+  have time := one_beat h mouth cheap
+  obtain ⟨_,cool,fee,_⟩ := toll v move h mouth
+  exact ⟨time,cool,by simpa [time] using fee⟩
+
+-- A cool flight cannot lose more phase than its completed row pairs
+-- pay for. When it crosses fewer than 2*n rows, each missing pair
+-- saves at least one row, more than the corresponding beat's loss.
+theorem row_pairs {x : Scalar} (fly : Flight s.body q.body x) (fit : Accurate s n x)
+    (allow : Allowance 2 loss n x) (cool : rate s < 20*target 2)
+    (cheap : loss ≤ 500000) :
+    cell s.body ≤ cell q.body + ((gap s.body q.body/2 : Nat):Int)*loss := by
+  obtain ⟨m,span,cap,lower⟩ := shortfall fly fit allow cool
+  let k := gap s.body q.body/2
+  change _ ≤ _ + (k:Int)*loss
+  by_cases enough : n ≤ k
+  · have := Int.mul_le_mul_of_nonneg_right (Int.ofNat_le.mpr enough) (Int.ofNat_nonneg loss)
+    omega
+  have short : m ≤ 2*(k:Int)+1 := by
+    by_cases pos : 0 ≤ signed s.body.pose.y-signed q.body.pose.y
+    · have := Int.toNat_of_nonneg pos
+      dsimp only [k,gap];omega
+    · omega
+  have save := Int.mul_le_mul_of_nonneg_left (Int.ofNat_le.mpr cheap)
+    (show 0 ≤ (n:Int)-k by omega)
+  rw [Int.sub_mul] at save
+  rw [show stride 2 = 2 by decide] at lower
+  omega
+
+-- Blocked remainders and instant drops spend no phase at all. An
+-- unblocked flight landing exactly on support still pays its pairs.
+def pairs (s q : State) (n : Nat) :=
+  if n = 0 ∨ cell s.body = cell q.body then 0 else gap s.body q.body/2
+
+-- Strictly below two rows per beat even the largest possible boost
+-- at the exit has room for at most 39 total local turns. The lifetime
+-- counter is separate; it has already reached immunity.
+def limit (loss : Nat) := 30 + (loss-1)/50000
+
+theorem turn_limit (base : Base s loss) (cool : rate s < 20*target 2) :
+    s.body.turns.val ≤ limit loss := by
+  have charge : ((s.body.turns.val-30:Nat):Int)*50000 < (loss:Int) := by
+    simp only [Base,rate,target,show stride 2 = 2 by decide,scale,Nat.reducePow] at base cool
+    omega
+  unfold limit;omega
+
+-- Project chamber edges to targets. The two weights are rotations
+-- spent and pairs charged. Neither elapsed time nor a lock timer
+-- appears in the resulting graph.
+inductive Arc (w : World) : Target → Target → Nat → Nat → Prop where
+  | idle (p : Target) : Arc w p p 0 0
+  | side (p : Target) (dx : Int) (key : dx = -1 ∨ dx = 1) :
+      Arc w p (Spatial.side w p dx) 0 0
+  | slam (p : Target) (dx : Int) (key : dx = -1 ∨ dx = 1)
+      (free : blocked w.board (p.pose.move dx 0) = false) :
+      Arc w p (Spatial.bottom w (Spatial.side w p dx)) 0 0
+  | twist (p : Target) (r : Rotation) (key : r ≠ 0) : Arc w p (Spatial.twist w p r) 1 0
+  | fall (p : Target) (rows fee : Nat) (room : rows ≤ Timed.clearance w 41 p.pose)
+      (cost : fee ≤ rows/2) : Arc w p (TurnTravel.row p rows) 0 fee
+
+def Opening (w : World) (a : Target) :=
+  grounded w.board a.pose = false ∧ grounded w.board (TurnTravel.below a).pose = false
+
+def Inlet (w : World) (z : Map) (a : Target) :=
+  z a ≠ .terminal ∧ z a ≠ .chamber ∧ z (TurnTravel.below a) = .chamber ∧ Opening w a
+
+def Outlet (w : World) (z : Map) (a : Target) :=
+  z a = .chamber ∧ z (TurnTravel.below a) = .terminal ∧ Opening w a
+
+-- Start at the most recent entry. The middle index is the number
+-- of turns still available and the last index sums flight costs.
+inductive Trail (w : World) (z : Map) (cap : Nat) : Target → Nat → Nat → Prop where
+  | enter {a : Target} {left : Nat} (gate : Inlet w z a) (room : left ≤ cap) :
+      Trail w z cap (TurnTravel.below a) left 0
+  | step {p q : Target} {left cost turns fee : Nat}
+      (pre : Trail w z cap p (left+turns) cost) (edge : Arc w p q turns fee)
+      (inside : z q = .chamber) : Trail w z cap q left (cost+fee)
+
+-- The graph's forward best labels use zero for unreachable and one
+-- at each inlet. Only outlet labels must fit the final budget.
+-- A turn consumes one layer; other edges stay within their layer.
+structure Potential (w : World) (z : Map) (cap budget : Nat) (p : Target → Nat → Nat) : Prop where
+  entry : ∀ {a left}, Inlet w z a → left ≤ cap → 1 ≤ p (TurnTravel.below a) left
+  edge : ∀ {a b left turns fee}, z a = .chamber → z b = .chamber →
+    left+turns ≤ cap → Arc w a b turns fee → 0 < p a (left+turns) →
+    p a (left+turns) + fee ≤ p b left
+  exit : ∀ {a left}, Outlet w z a → left ≤ cap → p a left ≤ budget+1
+
+theorem Potential.bound {z : Map} {cap budget available left cost : Nat} {p : Target → Nat → Nat}
+    {b : Target} (h : Potential w z cap budget p) (room : available ≤ cap)
+    (path : Trail w z available b left cost) (out : Outlet w z b) : cost ≤ budget := by
+  have best : z b = .chamber ∧ left ≤ cap ∧ cost+1 ≤ p b left := by
+    clear out
+    induction path with
+    | enter gate fit =>
+      have max := Nat.le_trans fit room
+      exact ⟨gate.2.2.1,max,h.entry gate max⟩
+    | step _ edge inside ih =>
+      have := h.edge ih.1 inside ih.2.1 edge (by omega)
+      exact ⟨inside,by omega,by omega⟩
+  have := h.exit out best.2.1
+  omega
+
+private theorem unchanged (course : Course b c) (old : signed b.low ≤ signed c.pose.y) :
+    c.turns = b.turns := by
+  rcases course.counters with ⟨fresh,_⟩|⟨_,_,eq,_⟩
+  · omega
+  · exact eq
+
+-- The entry itself may start on a restored height. Even before
+-- normalization a live change of row is vertical and erases Spin.
+private def Vertical (a b : Target) :=
+  b = a ∨ b = {a with pose:={a.pose with y:=b.pose.y},spin:=.plain}
+
+private theorem vertical_step {x : Scalar} (hit : fallStep w s.body x = some b) :
+    Vertical s.target ({s with body:=Timed.erased s.body b} : State).target := by
+  have form : ∃ y, b = s.body.recordFall (s.body.pose.project y) y := by
+    let y := advanceY s.body.y x
+    let probe := if (s.body.y+1).isInt then s.body.y+1-frac 2 1000000 else s.body.y+1
+    by_cases stop : blocked w.board (s.body.pose.project y) || blocked w.board (s.body.pose.project probe)
+    · have bad : fallMotion w s.body.pose s.body.y x = none := if_pos stop
+      rw [fallStep,bad] at hit;cases hit
+    · have yes : fallMotion w s.body.pose s.body.y x = some (s.body.pose.project y,y) := if_neg stop
+      rw [fallStep,yes] at hit
+      exact ⟨y,(Option.some.inj hit).symm⟩
+  obtain ⟨y,eq⟩ := form
+  rw [eq]
+  by_cases same : (s.body.pose.project y).y = s.body.pose.y
+  · have pose : s.body.pose.project y = s.body.pose := by simp only [Pose.project] at same ⊢;rw [same]
+    left;rw [pose];unfold Body.recordFall;split <;> simp [Timed.erased,State.target]
+  · simp only [Pose.project] at same
+    right;unfold Body.recordFall;split <;>
+      simp only [Timed.erased,State.target,(beq_eq_false_iff_ne ..).mpr same,Bool.false_eq_true,if_false,
+        Pose.project]
+
+private theorem vertical (w : World) (s : State) (dt : Scalar) (force : Bool)
+    (fuel : Nat) (x : Scalar) (live : (descend w dt force fuel x s).done = false) :
+    Vertical s.target (descend w dt force fuel x s).target := by
+  induction fuel generalizing s x with
+  | zero => exact Or.inl rfl
+  | succ n ih =>
+    rw [descend] at live ⊢
+    by_cases zero : x ≤ 0
+    · rw [if_pos zero];exact Or.inl rfl
+    rw [if_neg zero] at live ⊢;dsimp only at live ⊢
+    let y := if x < 1 then x else (1:Scalar)
+    cases hit : fallStep w s.body y with
+    | none =>
+      rw [hit] at live;dsimp only at live ⊢;split at live
+      · cases live
+      · rw [if_neg ‹_›];exact Or.inl rfl
+    | some b =>
+      rw [hit] at live
+      let t := {s with body:=Timed.erased s.body b}
+      have step : Vertical s.target t.target := vertical_step hit
+      have rest := ih t (x-y) live
+      change Vertical s.target (descend w dt force n (x-y) t).target
+      rcases step with same|moved
+      · rwa [←same]
+      rcases rest with same|next
+      · rw [same];exact Or.inr moved
+      · right;rw [next,moved]
+
+private theorem opening (v : Reach.Valid w s.body) (move : Move w s q n kick)
+    (mouth : Mouth w s q n) : q.target = TurnTravel.below s.target ∧ Opening w s.target := by
+  obtain ⟨time,rows,air⟩ := mouth
+  cases move with
+  | fall d on' cut _ live _ =>
+    have line : Vertical s.target (gravity w s d).target := by
+      let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
+      simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
+      split at live <;> rename_i cond
+      · rw [if_pos cond];exact vertical w t _ _ _ _ live
+      · rw [if_neg cond];exact vertical w t _ _ _ _ live
+    have step : (gravity w s d).target = TurnTravel.below s.target := by
+      rcases line with same|moved
+      · have eq : (gravity w s d).body.pose = s.body.pose := congrArg Target.pose same
+        rw [eq] at rows;omega
+      · rw [moved]
+        have y : coord (signed s.body.pose.y + -1) = (gravity w s d).body.pose.y := by
+          rw [show signed s.body.pose.y + -1 = signed (gravity w s d).body.pose.y by omega,restore_coord]
+        simp only [TurnTravel.below,Pose.move,Pose.make,State.target,Int.add_zero,restore_coord,y]
+    have free : blocked w.board (gravity w s d).target.pose = false := (Reach.step v (.wait d)).valid.free
+    exact ⟨step,by unfold Opening;rw [←step];exact ⟨by rwa [step] at free,air⟩⟩
+  | _ => omega
+
+-- After the entrance every wait starts on the normalized grid.
+-- Project all of its probes to one ray edge, keeping Spin on a stall
+-- and erasing it exactly on the first row crossing.
+private def Column (w : World) (s q : State) (fuel : Nat) :=
+  ∃ rows : Nat, rows ≤ Timed.clearance w fuel s.body.pose ∧
+    q.target = TurnTravel.row s.target rows ∧
+    signed s.body.pose.y-signed q.body.pose.y = (rows:Int)
+
+private theorem column (v : TurnTravel.Active w s.body) (dt : Scalar) (force : Bool)
+    (fuel : Nat) (x : Scalar) (live : (descend w dt force fuel x s).done = false) :
+    Column w s (descend w dt force fuel x s) fuel := by
+  induction fuel generalizing s x with
+  | zero => exact ⟨0,Nat.zero_le _,rfl,Int.sub_self _⟩
+  | succ n ih =>
+    rw [descend] at live ⊢
+    by_cases zero : x ≤ 0
+    · rw [if_pos zero];exact ⟨0,Nat.zero_le _,rfl,Int.sub_self _⟩
+    rw [if_neg zero] at live ⊢;dsimp only at live ⊢
+    cases ground : grounded w.board s.body.pose with
+    | true =>
+      rw [supported _ _ v.good ground] at live ⊢
+      dsimp only at live ⊢;split at live
+      · cases live
+      · rw [if_neg ‹_›];exact ⟨0,Nat.zero_le _,rfl,Int.sub_self _⟩
+    | false =>
+      let y := if x < 1 then x else (1:Scalar)
+      have size : 0 < y ∧ y ≤ 1 := by
+        dsimp only [y];split
+        · exact ⟨Int.lt_of_not_ge zero,Int.le_of_lt ‹_›⟩
+        · decide
+      obtain ⟨b,hit,active,spin,loc⟩ := TurnTravel.clear_step v ground y size.1 size.2
+      rw [hit] at live ⊢
+      let t := {s with body:=Timed.erased s.body b}
+      change Column w s (descend w dt force n (x-y) t) (n+1)
+      rcases loc with ⟨part,same⟩|⟨down,diff⟩
+      · have short : x < 1 := by dsimp only [y] at part;split at part <;> first | assumption | contradiction
+        have empty : x-y ≤ 0 := by
+          dsimp only [y];rw [if_pos short]
+          change (round (x.units-x.units) 1).units ≤ (0:Scalar).units
+          rw [Int.sub_self];decide
+        have stop : descend w dt force n (x-y) t = t := by
+          cases n with
+          | zero => rfl
+          | succ => rw [descend,if_pos empty]
+        rw [stop]
+        refine ⟨0,Nat.zero_le _,?_,?_⟩ <;>
+          simp [t,Timed.erased,State.target,TurnTravel.row,same,spin]
+      · have next : TurnTravel.Active w t.body := by
+          dsimp only [t,Timed.erased];split <;> exact active
+        obtain ⟨k,room,arrive,span⟩ := ih next (x-y) live
+        have nextRow : t.target = TurnTravel.below s.target := by
+          rw [down] at diff
+          simp only [t,Timed.erased,State.target,TurnTravel.below,down,
+            (beq_eq_false_iff_ne ..).mpr diff,Bool.false_eq_true,if_false]
+        have place : t.body.pose = s.body.pose.move 0 (-1) := congrArg Target.pose nextRow
+        have step := (row_below s.body.pose (clear_y _ _ v.1).1).1
+        rw [place] at room span
+        refine ⟨k+1,?_,by rw [arrive,nextRow];rfl,?_⟩
+        · rw [Timed.clearance,if_neg (Bool.eq_false_iff.mp ground)];omega
+        · simp only [Pose.row,Pose.move,Pose.make] at span step;omega
+
+private theorem fall_arc {d : Fin 10} (v : Reach.Valid w s.body) (g : Grid s.body)
+    (on' : s.done = false) (cut : legalCut s d) (live : (gravity w s d).done = false) :
+    Arc w s.target (gravity w s d).target 0 (pairs s (gravity w s d) (d.val+1)) := by
+  have path : Column w s (gravity w s d) 41 := by
+    let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
+    have active := TurnTravel.regular_active v.free (interior_regular _ g.inside)
+    simp only [gravity,on',cut,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false] at live ⊢
+    split at live <;> rename_i cond
+    · rw [if_pos cond];exact column (s:=t) active _ _ _ _ live
+    · rw [if_neg cond];exact column (s:=t) active _ _ _ _ live
+  obtain ⟨rows,fits,pose,span⟩ := path
+  rw [pose]
+  refine Arc.fall s.target rows _ fits ?_
+  simp only [pairs,gap,span,Int.toNat_ofNat,Nat.succ_ne_zero,false_or]
+  split <;> omega
+
+private theorem project (sdf : w.handling.sdf = 41) (v : Reach.Valid w s.body)
+    (move : Move w s q n kick) (old : signed s.body.low ≤ signed q.body.pose.y)
+    (immune : 30 < s.body.total.val) (g : Grid s.body) (room : q.body.turns.val < 63) :
+    ∃ i, Arc w s.target q.target i (pairs s q n) ∧ q.body.turns.val = s.body.turns.val+i := by
+  cases move with
+  | flags q eq _ held =>
+    have same : q.target = s.target := by simp only [State.target,eq,held]
+    exact ⟨0,by rw [same];exact .idle _,by rw [eq,Nat.add_zero]⟩
+  | side dx key =>
+    simp only [shift] at old ⊢
+    split
+    · exact ⟨0,.idle _,rfl⟩
+    rename_i clear
+    let b := {s.body.moved with pose:=s.body.pose.move dx 0,spin:=Spin.plain}
+    have valid : Reach.Valid w b := by
+      refine ⟨Bool.eq_false_iff.mpr clear,?_,?_⟩ <;>
+        simp only [Reach.Band,b,Body.moved,row_side] <;> first | exact v.band | exact v.fresh
+    let c := if w.instant s then slam w 41 b else b
+    have course : Course b c := by
+      dsimp only [c];split
+      · exact (slam_course valid _).2
+      · exact Course.refl _
+    rw [if_neg clear] at old
+    have same := unchanged course (by
+      change signed b.low ≤ signed c.resetDelay.pose.y at old;rwa [(after_delay _).1] at old)
+    refine ⟨0,?_,?_⟩
+    · change Arc w s.target ({s with body:=c.resetDelay} : State).target 0 0
+      dsimp only [c];split
+      · have grid : Grid b := g.copy (row_side ..) rfl
+        have active := TurnTravel.regular_active valid.free (interior_regular _ grid.inside)
+        obtain ⟨pose,spin⟩ := Agenda.ray w b active 41
+        have edge := Arc.slam (w:=w) s.target dx key valid.free
+        simp only [State.target,Spatial.side,Spatial.bottom,if_neg clear,(after_delay _).1,
+          (after_delay _).2.1] at edge ⊢
+        change Arc w _ ⟨(slam w 41 b).pose,(slam w 41 b).spin,s.held⟩ 0 0
+        rw [pose,spin];exact edge
+      · simpa only [State.target,Spatial.side,if_neg clear,(after_delay _).1,(after_delay _).2.1]
+          using Arc.side (w:=w) s.target dx key
+    · change c.resetDelay.turns.val = _
+      unfold Body.resetDelay;split <;> exact congrArg Fin.val same
+  | twist r p i key ok =>
+    rw [show s.body.lowerKick = false by simp [Body.lowerKick,immune]] at ok
+    refine ⟨1,?_,?_⟩
+    · simpa only [pairs,or_true,true_or,if_true,State.target,Spatial.twist,ok,Body.turn,
+        (after_delay _).1,(after_delay _).2.1] using Arc.twist (w:=w) s.target r key
+    have e : (s.body.turn w p i).turns = cap 63 (s.body.turns.val+1) := by
+      dsimp only [Body.turn,Body.resetDelay];split <;> rfl
+    simp only [e,cap] at room ⊢;omega
+  | fall d on' cut aligned live sample =>
+    have course := (live_wait v sdf on' cut live aligned (fun a b => (sample a b).1)).1
+    exact ⟨0,fall_arc v g on' cut live,congrArg Fin.val (unchanged course old)⟩
+
+private def Paid (w : World) (z : Map) (loss t : Nat) (s : State) :=
+  rate s < 20*target 2 →
+    1000000 ≤ cell s.body + (t:Int)*loss ∧
+    (loss ≤ 500000 → ∃ k, Trail w z (limit loss) s.target (limit loss-s.body.turns.val) k ∧
+      1000000 ≤ cell s.body + ((k:Int)+1)*loss)
 
 -- No record between the entrances: rate can only increase. If the
 -- final rate is still cool, charge *every* intervening flight at most
 -- its shortfall, including across frame updates and blocked remainders.
-private theorem retain (h : Report w loss s q n kick) (v : Reach.Valid w s.body)
+private theorem retain {z : Map} (sdf : w.handling.sdf = 41)
+    (v : Reach.Valid w s.body) (move : Move w s q n kick)
+    (h : Report w loss s q n kick) (base : Base q loss) (inside : z q.target = .chamber)
     (old : signed s.body.low ≤ signed q.body.pose.y)
-    (immune : 30 < s.body.total.val) (g : Grid s.body) (paid : Paid loss t s) :
-    Grid q.body ∧ Paid loss (t+n) q := by
-  have up := h.speed old
-  have same (eq : cell q.body = cell s.body) : Paid loss (t+n) q := by
-    rcases paid with hot|credit
-    · exact .inl (Int.le_trans hot up)
-    right;rw [eq,Int.ofNat_add,Int.add_mul]
-    have := Int.mul_nonneg (Int.ofNat_nonneg n) (Int.ofNat_nonneg loss);omega
-  cases h.motion with
-  | slide flat _ _ => exact ⟨flat.2.elim (fun e => g.copy e.1 e.2) id,same flat.1⟩
-  | twist r p i ok body _ _ =>
-    have phase := turn_grid v ok (.inl g)
-    rw [←body,if_neg (by omega)] at phase
-    exact ⟨phase.1,same phase.2⟩
-  | fall _ _ _ _ _ _ fit allow fly grid =>
-    refine ⟨grid,?_⟩
-    by_cases hot : 20*target 2 ≤ rate s
-    · exact .inl (Int.le_trans hot up)
-    have credit := paid.resolve_left hot
-    obtain ⟨m,_,cap,lower⟩ := shortfall fly.flight fit allow (Int.lt_of_not_ge hot)
-    right;rw [Int.ofNat_add,Int.add_mul];omega
+    (immune : 30 < s.body.total.val) (g : Grid s.body) (paid : Paid w z loss t s) :
+    Grid q.body ∧ Paid w z loss (t+n) q := by
+  have motion : Grid q.body ∧ (cell q.body = cell s.body ∨
+      ∃ x, n ≠ 0 ∧ Flight s.body q.body x ∧ Accurate s n x ∧ Allowance 2 loss n x) := by
+    cases h.motion with
+    | slide flat _ _ => exact ⟨flat.2.elim (fun e => g.copy e.1 e.2) id,.inl flat.1⟩
+    | twist r p i ok body _ _ =>
+      have phase := turn_grid v ok (.inl g)
+      rw [←body,if_neg (by omega)] at phase
+      exact ⟨phase.1,.inl phase.2⟩
+    | fall _ time _ _ _ _ fit allow fly grid => exact ⟨grid,.inr ⟨_,by omega,fly.flight,fit,allow⟩⟩
+  refine ⟨motion.1,fun cool => ?_⟩
+  have before := Int.lt_of_le_of_lt (h.speed old) cool
+  obtain ⟨credit,trail⟩ := paid before
+  constructor
+  · rw [Int.ofNat_add,Int.add_mul]
+    rcases motion.2 with same|⟨_,_,fly,fit,allow⟩
+    · have := Int.mul_nonneg (Int.ofNat_nonneg n) (Int.ofNat_nonneg loss);omega
+    obtain ⟨m,_,cap,lower⟩ := shortfall fly fit allow before
+    omega
+  intro cheap
+  obtain ⟨k,pre,saved⟩ := trail cheap
+  have room := turn_limit base cool
+  obtain ⟨i,edge,spent⟩ := project sdf v move old immune g
+    (by unfold limit at room;omega)
+  have turn : limit loss-s.body.turns.val = limit loss-q.body.turns.val+i := by omega
+  rw [turn] at pre
+  refine ⟨k+pairs s q n,.step pre edge inside,?_⟩
+  rw [Int.ofNat_add,Int.add_right_comm,Int.add_mul]
+  by_cases same : cell q.body = cell s.body
+  · rw [pairs,if_pos (.inr same.symm),same];omega
+  obtain ⟨_,time,fly,fit,allow⟩ := motion.2.resolve_left same
+  have slow := row_pairs fly fit allow before cheap
+  rw [pairs,if_neg (by exact fun e => same (e.resolve_left time).symm)]
+  omega
 
-private structure Status (z : Map) (root : State) (loss t : Nat) (q : State) : Prop where
+-- A terminal hit would have to exceed both the elapsed-time budget
+-- and, for small loss, the budget of some chamber walk ending at
+-- that last entrance. No cap on the total route length is needed.
+private def Required (w : World) (z : Map) (loss t : Nat) :=
+  1000000 < (t:Int)*loss ∧
+  (loss ≤ 500000 → ∃ a left k, Trail w z (limit loss) a left k ∧ Outlet w z a ∧
+    1000000 < ((k:Int)+2)*loss)
+
+private structure Status (w : World) (z : Map) (root : State) (loss t : Nat) (q : State) : Prop where
   low : signed q.body.low ≤ signed root.body.low
   total : root.body.total.val ≤ q.body.total.val
   feeder : z q.target = .feeder → q.body.total.val ≤ 30 → Grid q.body ∧ cell q.body = 100000
-  chamber : z q.target = .chamber → 30 < q.body.total.val ∧ Grid q.body ∧ Paid loss t q
+  chamber : z q.target = .chamber → 30 < q.body.total.val ∧ Grid q.body ∧ Paid w z loss t q
   outside : z q.target ≠ .terminal
 
--- Re-entry starts a fresh account: the argument uses the last visit
--- to the chamber, not an assumption that the very first visit persists.
-theorem double_gap {z : Map} (sdf : w.handling.sdf = 41) (start : z root.target = .outside)
-    (base : Base root loss) (path : Route w (Two w z root) root q t) (budget : (t:Int)*loss ≤ 1000000) :
-    z q.target ≠ .terminal := by
-  suffices Status z root loss t q from this.outside
+-- Re-entry starts a fresh account: use the last visit to the
+-- chamber, not an assumption that the very first visit persists.
+private theorem status {z : Map} (sdf : w.handling.sdf = 41) (start : z root.target = .outside)
+    (base : Base root loss) (path : Route w (Two w z root) root q t) :
+    Status w z root loss t q ∨ Required w z loss t := by
   induction path with
-  | start => exact ⟨Int.le_refl _,Nat.le_refl _,by simp [start],by simp [start],by simp [start]⟩
+  | start => exact .inl ⟨Int.le_refl _,Nat.le_refl _,by simp [start],by simp [start],by simp [start]⟩
   | @step s q t n k pre v pos move edge ih =>
-    rw [Int.ofNat_add,Int.add_mul] at budget
-    have cost := Int.mul_nonneg (Int.ofNat_nonneg n) (Int.ofNat_nonneg loss)
-    have prev := ih (by omega)
+    rcases ih with prev|hit
+    case inr =>
+      have := Int.mul_nonneg (Int.ofNat_nonneg n) (Int.ofNat_nonneg loss)
+      exact .inr ⟨by rw [Int.ofNat_add,Int.add_mul];have := hit.1;omega,hit.2⟩
     have current := pre.base sdf base
     have step := report sdf v pos move current
     have low := step.low
     have total := step.total
-    refine ⟨Int.le_trans low prev.low,Nat.le_trans prev.total total,?_,?_,?_⟩
+    by_cases finish : z q.target = .terminal
+    · obtain ⟨inside,mouth⟩ := edge.1 finish
+      obtain ⟨_,cool,fee,_⟩ := toll v move step.motion mouth
+      obtain ⟨paid,trail⟩ := (prev.chamber inside).2.2 cool
+      have top := cell_range q.body
+      refine .inr ⟨by rw [Int.ofNat_add,Int.add_mul];omega,fun cheap => ?_⟩
+      obtain ⟨k,path,credit⟩ := trail cheap
+      obtain ⟨below,air⟩ := opening v move mouth
+      rw [one_beat step.motion mouth cheap] at fee
+      exact ⟨_,_,k,path,⟨inside,by rwa [←below],air⟩,by rw [Int.add_mul] at credit ⊢;omega⟩
+    refine .inl ⟨Int.le_trans low prev.low,Nat.le_trans prev.total total,?_,?_,finish⟩
     · intro zone young
       have was : s.body.total.val ≤ 30 := by omega
       apply feeder step.motion v was
@@ -402,22 +827,59 @@ theorem double_gap {z : Map} (sdf : w.handling.sdf = 41) (start : z root.target 
       obtain ⟨high,enter⟩ := edge.2.1 zone
       by_cases inside : z s.target = .chamber
       · obtain ⟨immune,g,paid⟩ := prev.chamber inside
-        exact ⟨by omega,retain step v (Int.le_trans prev.low high) immune g paid⟩
+        have after : Base q loss := by have up := step.base;unfold Base at *;omega
+        exact ⟨by omega,retain sdf v move step after zone (Int.le_trans prev.low high) immune g paid⟩
       obtain ⟨mouth,source⟩ := enter inside
       obtain ⟨g,_,fee,reset⟩ := toll v move step.motion mouth
       have immune : 30 < s.body.total.val := by
         apply Nat.lt_of_not_ge;intro young
         obtain ⟨pre,skip⟩ := source (Nat.le_trans prev.total young)
         exact reset skip (prev.feeder pre young).1 (prev.feeder pre young).2
-      refine ⟨by omega,g,.inr ?_⟩
-      rw [Int.ofNat_add,Int.add_mul]
-      have := Int.mul_nonneg (Int.ofNat_nonneg t) (Int.ofNat_nonneg loss)
-      have := cell_range s.body;omega
-    · intro finish
-      obtain ⟨inside,mouth⟩ := edge.1 finish
-      obtain ⟨_,cool,fee,_⟩ := toll v move step.motion mouth
-      have paid := (prev.chamber inside).2.2.resolve_left (Int.not_le.mpr cool)
-      have := cell_range q.body;omega
+      refine ⟨by omega,g,fun _ => ?_⟩
+      have a := cell_range s.body
+      constructor
+      · rw [Int.ofNat_add,Int.add_mul]
+        have := Int.mul_nonneg (Int.ofNat_nonneg t) (Int.ofNat_nonneg loss);omega
+      intro cheap
+      rw [one_beat step.motion mouth cheap] at fee
+      obtain ⟨below,air⟩ := opening v move mouth
+      have inlet : Inlet w z s.target := ⟨prev.outside,inside,by rwa [←below],air⟩
+      exact ⟨0,by rw [below];exact .enter inlet (Nat.sub_le ..),by simp;omega⟩
+
+theorem double_gap {z : Map} (sdf : w.handling.sdf = 41) (start : z root.target = .outside)
+    (base : Base root loss) (path : Route w (Two w z root) root q t) (budget : (t:Int)*loss ≤ 1000000) :
+    z q.target ≠ .terminal :=
+  (status sdf start base path).elim Status.outside fun hit => False.elim (Int.not_lt.mpr budget hit.1)
+
+theorem double_pairs {z : Map} {budget : Nat} (sdf : w.handling.sdf = 41)
+    (start : z root.target = .outside) (base : Base root loss)
+    (bound : ∀ {a left k}, Trail w z (limit loss) a left k → Outlet w z a → k ≤ budget)
+    (small : ((budget:Int)+2)*loss ≤ 1000000) (path : Route w (Two w z root) root q t) :
+    z q.target ≠ .terminal := by
+  intro hit
+  have cheap : loss ≤ 500000 := by
+    have := Int.mul_nonneg (Int.ofNat_nonneg budget) (Int.ofNat_nonneg loss)
+    rw [Int.add_mul] at small;omega
+  have required := (status sdf start base path).resolve_left fun outside => outside.outside hit
+  obtain ⟨_,_,k,trail,out,need⟩ := required.2 cheap
+  have := Int.mul_le_mul_of_nonneg_right (show (k:Int)+2 ≤ (budget:Int)+2 by have := bound trail out;omega)
+    (Int.ofNat_nonneg loss)
+  omega
+
+-- Rust grants one extra turn at exact .05 multiples and compares
+-- the one-based best score strictly against floor(ROW/loss).
+theorem certified {z : Map} {p : Target → Nat → Nat}
+    (sdf : w.handling.sdf = 41) (start : z root.target = .outside) (base : Base root loss)
+    (pos : 0 < loss) (cheap : loss ≤ 500000)
+    (table : Potential w z (30+loss/50000) (1000000/loss-2) p)
+    (path : Route w (Two w z root) root q t) : z q.target ≠ .terminal := by
+  have cap : limit loss ≤ 30+loss/50000 := by unfold limit;omega
+  refine double_pairs sdf start base (fun trail out => table.bound cap trail out) ?_ path
+  have enough : 2 ≤ 1000000/loss := (Nat.le_div_iff_mul_le pos).mpr (by omega)
+  have bound := Int.ofNat_le.mpr (Nat.div_mul_le_self 1000000 loss)
+  rw [Int.ofNat_mul] at bound
+  rw [show ((1000000/loss-2:Nat):Int)+2 = (↑(1000000/loss):Int) by omega]
+  exact bound
 
 -- An exact multiple represents the *top* of its band. In particular
 -- .1 after a new kick has a full band of credit, not zero credit.
@@ -520,7 +982,7 @@ private theorem extend {k r : Int} {y : Scalar} (h : Band k r y)
   apply round_lattice 1038 (by decide) _ _ _ _ (by decide) <;>
     simp only [scale,Micro.fine,Nat.reducePow] at * <;> omega
 
-private theorem scaled (x p : Scalar) (sx : x.units.natAbs ≤ 64*scale) (sp : p.units.natAbs ≤ scale) :
+theorem scaled (x p : Scalar) (sx : x.units.natAbs ≤ 64*scale) (sp : p.units.natAbs ≤ scale) :
     1000000*x.units+p.units-2*quantum ≤ (x*1000000+p).units ∧
     (x*1000000+p).units ≤ 1000000*x.units+p.units+2*quantum := by
   have prod := precision (x.units*(1000000:Scalar).units) scale (by decide)
@@ -533,10 +995,11 @@ private theorem scaled (x p : Scalar) (sx : x.units.natAbs ≤ 64*scale) (sp : p
   simp only [scale,quantum,Nat.reducePow] at *;omega
 
 private theorem bracketed {k r : Int} {x y : Scalar} (small : 0 ≤ k ∧ k ≤ 68719476736)
-    (row : -2 ≤ r ∧ r ≤ 41) (a : Band k 1 y) (b : Band k (r+1) x)
-    (cap : (x*1000000 + frac 1 2).floor < (r+1)*1000000) :
-    let m := max 1 ((x*1000000+frac 1 2).floor%1000000)
-    m = max 1 (y*1000000+frac 4999 10000).floor ∨ m = max 1 (y*1000000+frac 5001 10000).floor := by
+    (row : -2 ≤ r ∧ r ≤ 41) (a : Band k 1 y) (b : Band k (r+1) x) :
+    let m := (x*1000000+frac 1 2).floor-r*1000000
+    let lo := (y*1000000+frac 4999 10000).floor
+    let hi := (y*1000000+frac 5001 10000).floor
+    0 ≤ lo ∧ lo ≤ m ∧ m ≤ hi ∧ hi ≤ lo+1 := by
   have sx : x.units.natAbs ≤ 64*scale := by simp only [Band,Micro.fine,scale,Nat.reducePow] at b ⊢;omega
   have sy : y.units.natAbs ≤ 64*scale := by simp only [Band,Micro.fine,scale,Nat.reducePow] at a ⊢;omega
   have lo := scaled y (frac 4999 10000) sy (by decide)
@@ -547,30 +1010,27 @@ private theorem bracketed {k r : Int} {x y : Scalar} (small : 0 ≤ k ∧ k ≤ 
       (frac 1 2).units + 100*quantum ≤ (frac 5001 10000).units ∧
       (frac 5001 10000).units ≤ 600000*(quantum:Int) ∧
       400000*(quantum:Int) ≤ (frac 4999 10000).units := by decide
-  have eq : (x*1000000+frac 1 2).floor%1000000 = (y*1000000+frac 4999 10000).floor ∨
-      (x*1000000+frac 1 2).floor%1000000 = (y*1000000+frac 5001 10000).floor := by
-    let u := (x*1000000+frac 1 2).units
-    let l := (y*1000000+frac 4999 10000).units
-    let h := (y*1000000+frac 5001 10000).units
-    change u/(scale:Int) < (r+1)*1000000 at cap
-    change u/(scale:Int)%1000000 = l/(scale:Int) ∨ u/(scale:Int)%1000000 = h/(scale:Int)
-    have order : r*1000000 + l/(scale:Int) ≤ u/(scale:Int) ∧
-        u/(scale:Int) ≤ r*1000000 + h/(scale:Int) ∧ h/(scale:Int) ≤ l/(scale:Int)+1 ∧
-        0 ≤ l/(scale:Int) := by
-      simp only [u,l,h,Band,Micro.fine,scale,quantum,Nat.reducePow] at a b lo hi actual pads ⊢
-      omega
-    omega
-  exact eq.imp (congrArg (max 1)) (congrArg (max 1))
+  let u := (x*1000000+frac 1 2).units
+  let l := (y*1000000+frac 4999 10000).units
+  let h := (y*1000000+frac 5001 10000).units
+  change 0 ≤ l/(scale:Int) ∧ l/(scale:Int) ≤ u/(scale:Int)-r*1000000 ∧
+    u/(scale:Int)-r*1000000 ≤ h/(scale:Int) ∧ h/(scale:Int) ≤ l/(scale:Int)+1
+  simp only [u,l,h,Band,Micro.fine,scale,quantum,Nat.reducePow] at a b lo hi actual pads ⊢
+  omega
 
-theorem bracket (reg : Regular b) (free : blocked w.board b.pose = false) : Bracket b := by
+private theorem unwrapped {x : Scalar} {r : Int} (v : Reach.Valid w b)
+    (path : Raw b.y b.pose.row x r) :
+    let f := (b.y-int (b.pose.row-1))*1000000
+    let m := ((x+1)*1000000+frac 1 2).floor-r*1000000
+    let lo := (f+frac 4999 10000).floor
+    let hi := (f+frac 5001 10000).floor
+    0 ≤ lo ∧ lo ≤ m ∧ m ≤ hi ∧ hi ≤ lo+1 := by
   let k := (b.y.units-(b.pose.row-1)*scale)/(Micro.fine:Int)
-  have valid := TurnTravel.regular_active free reg
   have row : -2 ≤ b.pose.row ∧ b.pose.row ≤ 41 := by
-    have := clear_y _ _ free;simp only [Pose.row,Kind.origin];split <;> omega
-  have lower : (b.pose.row-1)*scale ≤ b.y.units := by have := valid.good.1;omega
-  have upper : b.y.units ≤ rim b.pose.row := valid.2.2
+    have := clear_y _ _ v.free;simp only [Pose.row,Kind.origin];split <;> omega
   have small : 0 ≤ k ∧ k ≤ 68719476736 := by
-    simp only [k,rim,scale,Micro.fine,Nat.reducePow] at lower upper ⊢;omega
+    have bounds := v.band
+    simp only [Reach.Band,k,scale,Micro.fine,Nat.reducePow] at bounds ⊢;omega
   have start : Band k b.pose.row b.y := by
     simp only [Band,k,scale,Micro.fine,Nat.reducePow];omega
   have phase : Band k 1 (b.y-int (b.pose.row-1)) := by
@@ -578,25 +1038,49 @@ theorem bracket (reg : Regular b) (free : blocked w.board b.pose = false) : Brac
     rw [integral _ (by omega) (by omega),Int.sub_eq_add_neg,←Int.neg_mul]
     have h := extend start small (-(b.pose.row-1)) (by omega)
     rwa [show b.pose.row + -(b.pose.row-1) = 1 by omega] at h
-  intro x r path
-  have live : (-2 ≤ r ∧ r ≤ 41) ∧ Band k r x ∧ x.units ≤ rim r := by
+  have live : (-2 ≤ r ∧ r ≤ 41) ∧ Band k r x := by
     induction path with
-    | start => exact ⟨row,start,upper⟩
+    | start => exact ⟨row,start⟩
     | @add y a _ j bounds ih =>
-      change _ ∧ Band _ _ (round (y.units+(int j).units) 1) ∧
-        (round (y.units+(int j).units) 1).units ≤ _
+      change _ ∧ Band _ _ (round (y.units+(int j).units) 1)
       rw [integral _ (by omega) (by omega)]
-      refine ⟨bounds,extend ih.2.1 small j (by omega),
-        Int.le_trans (TurnTravel.ordered ?_ (by decide)) (clipped _ (by omega)).1⟩
-      simp only [rim,Int.add_mul] at ih ⊢;omega
+      exact ⟨bounds,extend ih.2 small j (by omega)⟩
   apply bracketed small live.1 phase
-  · have h := extend live.2.1 small 1 (by omega)
-    change Band _ _ (round (x.units+(1:Scalar).units) 1)
-    rwa [unit_one,←Int.one_mul (scale:Int)]
-  · apply Int.lt_of_le_of_lt _ (clipped _ (by omega)).2
+  have h := extend live.2 small 1 (by omega)
+  change Band _ _ (round (x.units+(1:Scalar).units) 1)
+  rwa [unit_one,←Int.one_mul (scale:Int)]
+
+-- The lower trial remains valid even when the upper endpoint is
+-- an exact integer. Its extra row will be debited on the first fall.
+theorem trial_le (v : Reach.Valid w b) (path : Raw b.y b.pose.row c.y c.pose.row) :
+    trial b (frac 4999 10000) ≤ lead c := by
+  have h := (unwrapped v path).2.1
+  unfold trial lead
+  change _ ≤ ((c.y+1)*1000000+frac 1 2).floor-c.pose.row*1000000 at h
+  change max 1 _ ≤ max 1 (((c.y+1)*1000000+frac 1 2).floor-c.pose.row*1000000)
+  omega
+
+theorem bracket (reg : Regular b) (free : blocked w.board b.pose = false) : Bracket b := by
+  have valid := TurnTravel.regular_active free reg
+  have v := Reach.restored free (Window.cell valid.good).2.1
+  intro x r path
+  have live : (-2 ≤ r ∧ r ≤ 41) ∧ x.units ≤ rim r := by
+    induction path with
+    | start =>
+      have := clear_y _ _ free
+      exact ⟨by simp only [Pose.row,Kind.origin];split <;> omega,valid.2.2⟩
+    | @add y a _ j bounds ih =>
+      change _ ∧ (round (y.units+(int j).units) 1).units ≤ _
+      rw [integral _ (by omega) (by omega)]
+      refine ⟨bounds,Int.le_trans (TurnTravel.ordered ?_ (by decide)) (clipped _ (by omega)).1⟩
+      simp only [rim,Int.add_mul] at ih ⊢;omega
+  have cap : ((x+1)*1000000+frac 1 2).floor < (r+1)*1000000 := by
+    apply Int.lt_of_le_of_lt _ (clipped _ (by omega)).2
     apply TurnTravel.quantize_le
     apply TurnTravel.ordered _ (by decide)
     simp only [unit_one,rim,Int.add_mul,Int.one_mul] at live ⊢;omega
+  have bounds := unwrapped v path
+  dsimp only [trial] at bounds ⊢;omega
 
 def One (w : World) (terminal : Target → Prop) : Check := fun s q n _ =>
   terminal q.target → Mouth w s q n
@@ -605,7 +1089,7 @@ private def Credit (root : Body) (left : Int) (s : State) :=
   Hot s ∨ Raw root.y root.pose.row s.body.y s.body.pose.row ∨
     Grid s.body ∧ left < residue (cell s.body)
 
-private theorem shifted {r : Rotation} {p : Pose} {i : Nat}
+theorem shifted {r : Rotation} {p : Pose} {i : Nat}
     (v : Reach.Valid w b) (ok : turn w.board b.pose r b.lowerKick = some (p,i))
     (same : ¬(i > 1 ∧ b.total.val ≤ 30))
     {y : Scalar} {a : Int} (raw : Raw y a b.y b.pose.row) :

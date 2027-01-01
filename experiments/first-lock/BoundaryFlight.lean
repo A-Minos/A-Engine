@@ -730,6 +730,38 @@ theorem whole (v : Reach.Valid w b) (hit : fallStep w b 1 = some c) :
 -- the only way to finish a positive whole probe off the microcell grid.
 def Grid (b : Body) := Micro.Phase b (cell b) false
 
+-- Before the very first whole probe the high endpoint still owns
+-- its extra row. Do not wrap 1000000 to a fictitious phase at launch.
+def lead (b : Body) := max 1 (digits b.y 1-b.pose.row*1000000)
+
+theorem Grid.lead_eq (p : Grid b) : lead b = cell b := by
+  have bounds := row_range b.pose
+  have l := p.lo
+  have u := p.hi
+  have whole : Step 1 1000000 1000000 41000000 := by unfold Step;decide
+  obtain ⟨k,a,z,eq⟩ := p.exact.quantize (by omega) (by omega) whole
+  unfold lead digits;rw [eq];omega
+
+theorem first_cost (v : Reach.Valid w b) (hit : fallStep w b 1 = some c) :
+    lead b ≤ cell b + (signed b.pose.y-signed c.pose.y-1)*1000000 := by
+  obtain ⟨_,height,inside,_,kind⟩ := Reach.normalized v.band (by decide) (by decide) hit
+  have row := inside.cell.2.1
+  rw [height] at row
+  have step := (projection v 1 (by decide) (by decide)).1
+  have distance : c.pose.row-b.pose.row = signed b.pose.y-signed c.pose.y := by
+    simp only [Pose.row,kind];omega
+  have move := (full v hit).2.2.1
+  unfold lead cell;omega
+
+-- A successful probe that sets a record clears both local counters,
+-- never the lifetime count. A stalled raw probe tests no record.
+def Counters (b c : Body) :=
+  (signed c.pose.y < signed b.low ∧ c.low = c.pose.y ∧ c.turns = 0 ∧ c.resets = 0) ∨
+  ((signed b.low ≤ signed c.pose.y ∨ c.pose.y = b.pose.y) ∧
+    c.low = b.low ∧ c.turns = b.turns ∧ c.resets = b.resets)
+
+private theorem unchanged (b : Body) : Counters b b := .inr ⟨.inr rfl,rfl,rfl,rfl⟩
+
 structure Course (b c : Body) : Prop where
   down : Descent b c
   low : signed c.low ≤ signed b.low
@@ -737,9 +769,10 @@ structure Course (b c : Body) : Prop where
   kind : c.pose.piece = b.pose.piece
   rot : c.pose.rot = b.pose.rot
   phase : (c.pose = b.pose ∧ c.y = b.y) ∨ Grid c
+  counters : Counters b c
 
 theorem Course.refl (b : Body) : Course b b :=
-  ⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩⟩
+  ⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩,unchanged _⟩
 
 theorem Grid.copy (h : Grid b) (row : c.pose.row = b.pose.row) (y : c.y = b.y) : Grid c := by
   obtain ⟨lo,hi,inside,near⟩ := h
@@ -750,16 +783,31 @@ theorem Course.grid (h : Course b c) (p : Grid b) : Grid c :=
 
 private theorem Course.then {a : Body} (u : Course a b) (v : Course b c) : Course a c := by
   refine ⟨u.down.then v.down,Int.le_trans v.low u.low,v.total.trans u.total,v.kind.trans u.kind,
-    v.rot.trans u.rot,?_⟩
-  rcases u.phase with ⟨p,y⟩|g
-  · exact v.phase.imp_left fun e => ⟨e.1.trans p,e.2.trans y⟩
-  · exact .inr (v.grid g)
+    v.rot.trans u.rot,?_,?_⟩
+  · rcases u.phase with ⟨p,y⟩|g
+    · exact v.phase.imp_left fun e => ⟨e.1.trans p,e.2.trans y⟩
+    · exact .inr (v.grid g)
+  rcases v.counters with ⟨fresh,reset⟩|⟨old,low,turns,resets⟩
+  · exact .inl ⟨Int.lt_of_lt_of_le fresh u.low,reset⟩
+  rcases u.counters with ⟨fresh,l,t,r⟩|⟨keep,l,t,r⟩
+  · have le := v.down.1
+    have eq : c.pose.y = b.pose.y := by
+      rcases old with ge|eq
+      · rw [l] at ge
+        simpa only [restore_coord] using congrArg coord (Int.le_antisymm le ge)
+      · exact eq
+    exact Or.inl ⟨by rwa [eq],low.trans (l.trans eq.symm),turns.trans t,resets.trans r⟩
+  · refine .inr ⟨?_,low.trans l,turns.trans t,resets.trans r⟩
+    rcases old with ge|eq
+    · left;rwa [←l]
+    · rwa [eq]
 
 private theorem course {d : Scalar} (a : Active w c) (hit : fallStep w b d = some c)
     (down : Descent b c) (p : Micro.Phase c i false) : Course b c := by
   have low := (Natural.Power.record a hit).2
   have gr : Grid c := by unfold Grid;rw [identify p];exact p
-  refine ⟨down,by rcases low with ⟨_,e,_⟩|⟨_,e,_⟩ <;> rw [e] <;> omega,?_,?_,?_,.inr gr⟩
+  refine ⟨down,by rcases low with ⟨_,e,_⟩|⟨_,e,_⟩ <;> rw [e] <;> omega,?_,?_,?_,.inr gr,
+    low.imp_right (fun h => ⟨.inl h.1,h.2⟩)⟩
   all_goals rw [(shape hit).2.2];unfold Body.recordFall;split <;> rfl
 
 theorem slam_course (v : Reach.Valid w b) (n : Nat) :
@@ -812,6 +860,56 @@ def Flight (b c : Body) (x : Scalar) :=
   ∃ m : Int, m ≤ signed b.pose.y - signed c.pose.y ∧
     cell b + quantize x.units ≤ cell c + m*1000000 ∧
     ∀ t : Int, 4000000*(x.units-t*scale) ≤ (scale:Int) → m ≤ t
+
+-- Separate the two rounding margins. The Rust minimum is padded
+-- by .4999; the actual sum still has .49995 available on the narrow
+-- 2^-36 lattice. An endpoint subtraction can straddle the former.
+def sharp (u : Int) := (100000000000*u+49995*scale)/(100000*(scale:Int))
+
+def Paid (b c : Body) (x : Scalar) :=
+  lead b + sharp x.units ≤ cell c + (signed b.pose.y-signed c.pose.y)*1000000
+
+private theorem sharp_digits {x : Scalar} (p : Micro.Phase b i false)
+    (l : 0 < x.units) (u : x.units < (scale:Int)) :
+    (b.pose.row-1)*1000000+i + sharp x.units ≤ digits b.y x := by
+  have range := row_range b.pose
+  have low := p.lo
+  have high := p.hi
+  have t := p.exact.tight
+  rw [show pad false = 0 by decide] at t
+  let a := (b.y.units+x.units)/(fine:Int)
+  have sum := round_lattice 1038 (by decide) (b.y.units+x.units) 1 a (a+1) (by decide)
+    (by simp only [pad,scale,fine,Nat.reducePow] at t u ⊢;omega)
+    (by simp only [a,fine,Nat.reducePow];omega) (by simp only [a,fine,Nat.reducePow];omega)
+  change a*(fine:Int) ≤ (b.y+x).units ∧ (b.y+x).units ≤ (a+1)*fine at sum
+  have prod := precision ((b.y+x).units*(1000000:Scalar).units) scale (by decide)
+    (by rw [million];simp only [a,pad,scale,fine,Nat.reducePow] at t sum u ⊢;omega)
+  change _ ≤ ((b.y+x)*1000000).units*_ ∧ ((b.y+x)*1000000).units*_ ≤ _ at prod
+  rw [million] at prod
+  have half : (frac 1 2).units = (↑(2^1073:Nat):Int) := by decide
+  have last := precision (((b.y+x)*1000000).units+(frac 1 2).units) 1 (by decide)
+    (by simp only [a,pad,scale,quantum,fine,Nat.reducePow] at t sum prod u half ⊢;omega)
+  change _ ≤ ((b.y+x)*1000000+frac 1 2).units*_ ∧ _ at last
+  change _ ≤ ((b.y+x)*1000000+frac 1 2).units/(scale:Int)
+  simp only [a,pad,sharp,scale,quantum,fine,Nat.reducePow] at t sum prod u half last ⊢;omega
+
+private theorem fractional_cost {x : Scalar} (p : Micro.Phase b i false)
+    (v : Reach.Valid w b) (pos : 0 < x) (small : x < 1) (hit : fallStep w b x = some c) :
+    Paid b c x := by
+  let m := digits b.y x
+  obtain ⟨_,height,inside,_,kind⟩ := Reach.normalized v.band pos (Int.le_of_lt small) hit
+  have row := inside.cell.2.1
+  rw [height,(projection v _ pos (Int.le_of_lt small)).1] at row
+  have size := row_range c.pose
+  have exact := Near.unscale c.pose.row (m%1000000) (by omega) (by omega) (by omega) (by omega)
+  rw [show (c.pose.row-1)*1000000+m%1000000 = digits b.y x by dsimp only [m];omega] at exact
+  have last : Micro.Phase c (max 1 (m%1000000)) false :=
+    ⟨by omega,by omega,inside,by rw [height];exact exact⟩
+  have g : Grid b := by unfold Grid;rw [identify p];exact p
+  have distance : c.pose.row-b.pose.row = signed b.pose.y-signed c.pose.y := by
+    simp only [Pose.row,kind];omega
+  have lo := sharp_digits p (by rw [←unit_zero];exact pos) (by rw [←unit_one];exact small)
+  rw [Paid,g.lead_eq,identify p,identify last];dsimp only [m];omega
 
 -- Count the unnudged carry m. A zero remainder is promoted to cell
 -- one only *after* that carry; a long wait rounds just one remainder.
@@ -878,20 +976,26 @@ private theorem blocked_wait (w : World) (dt : Scalar) (force : Bool) (n : Nat) 
   · rw [if_neg ‹_›]
 
 private def Result (w : World) (b c : Body) (x : Scalar) (fuel : Nat) :=
-  Course b c ∧ ((cell c = cell b ∧ grounded w.board c.pose) ∨
-    (x.units ≤ (fuel:Int)*scale ∧ Measured b c x))
+  Course b c ∧ ((cell c = cell b ∧ grounded w.board c.pose ∧
+      (1 < signed b.pose.y-signed c.pose.y ∨ lead b ≤ cell c)) ∨
+    (x.units ≤ (fuel:Int)*scale ∧ Measured b c x ∧ Paid b c x))
 
 private theorem prepend {x : Scalar} {a : Body} {n : Nat}
     (tail : Result w b c (x-1) n) (short : n < 41) (one : ¬x < 1)
     (step : signed b.pose.y < signed a.pose.y) (same : cell b = cell a)
-    (down : Course a b) : Result w a c x (n+1) := by
+    (down : Course a b) (grid : Grid b)
+    (paid : lead a ≤ cell a + (signed a.pose.y-signed b.pose.y-1)*1000000) :
+    Result w a c x (n+1) := by
   refine ⟨down.then tail.1,?_⟩
-  rcases tail.2 with ⟨eq,floor⟩|⟨small,f⟩
-  · exact .inl ⟨eq.trans same,floor⟩
+  rcases tail.2 with ⟨eq,floor,_⟩|⟨small,f,cost⟩
+  · have := tail.1.down.1
+    exact .inl ⟨eq.trans same,floor,by omega⟩
   have size := Int.not_lt.mp (mt (Overrun.excess_step x one n short).mpr (Int.not_lt.mpr small))
   have sub := Overrun.subtract x (by change ¬_ < (1:Scalar).units at one;rw [unit_one] at one;omega)
     (by simp only [scale,Nat.reducePow] at size ⊢;omega)
-  exact .inr ⟨size,f.succ step same sub⟩
+  refine .inr ⟨size,f.succ step same sub,?_⟩
+  rw [Paid,grid.lead_eq,sub] at cost
+  simp only [Paid,sharp,scale,Nat.reducePow] at cost ⊢;omega
 
 private theorem first_probe {dt x : Scalar} {n : Nat}
     (v : Reach.Valid w s.body) (hit : fallStep w s.body 1 = some c)
@@ -901,7 +1005,8 @@ private theorem first_probe {dt x : Scalar} {n : Nat}
       blocked w.board t.body.pose = false → n ≤ 41 → clearance w 41 t.body.pose < n →
       0 ≤ y.units → (descend w dt false n y t).done = false →
       Result w t.body (descend w dt false n y t).body y n) :
-    Result w s.body (descend w dt false (n+1) x s).body x (n+1) := by
+    Result w s.body (descend w dt false (n+1) x s).body x (n+1) ∧
+    signed (descend w dt false (n+1) x s).body.pose.y < signed s.body.pose.y := by
   obtain ⟨phase,_,down⟩ := whole v hit
   obtain ⟨act,_,span,len⟩ := full v hit
   have lower : 0 ≤ x.units-(1:Scalar).units := by change ¬x.units < (1:Scalar).units at one;omega
@@ -917,10 +1022,13 @@ private theorem first_probe {dt x : Scalar} {n : Nat}
   have keep : Course s.body t.body := by
     have h := course act hit down phase
     dsimp only [t,erased];split <;> exact ⟨h.down,h.low,h.total,h.kind,h.rot,
-      h.phase.imp_right (fun g => g.copy rfl rfl)⟩
+      h.phase.imp_right (fun g => g.copy rfl rfl),h.counters⟩
   have later := more t (x-1) next (by rw [pose];exact act.1) (by omega)
     (by rw [pose];omega) after live
-  exact prepend later size one (by rw [pose];omega) (identify next) keep
+  have g : Grid t.body := by unfold Grid;rw [identify next];exact next
+  have step : signed t.body.pose.y < signed s.body.pose.y := by rw [pose];omega
+  exact ⟨prepend later size one step (identify next) keep g (by rw [pose];exact first_cost v hit),
+    Int.lt_of_le_of_lt later.1.down.1 step⟩
 
 private theorem regular_wait (w : World) (s : State) (dt : Scalar) (n : Nat) (x : Scalar)
     (p : Micro.Phase s.body i false) (free : blocked w.board s.body.pose = false)
@@ -934,13 +1042,16 @@ private theorem regular_wait (w : World) (s : State) (dt : Scalar) (n : Nat) (x 
     · rw [descend,if_pos stop]
       change x.units ≤ (0:Scalar).units at stop;rw [unit_zero] at stop
       have span : 1 ≤ cell s.body ∧ cell s.body < 1000000 := by unfold cell;omega
-      refine ⟨Course.refl _,.inr ⟨?_,0,0,?_,?_,by omega,?_⟩⟩ <;>
-        simp only [quantize,scale,Nat.reducePow] <;> omega
+      have g : Grid s.body := by unfold Grid;rw [identify p];exact p
+      refine ⟨Course.refl _,.inr ⟨?_,⟨0,0,?_,?_,by omega,?_⟩,?_⟩⟩ <;>
+        simp only [Paid,g.lead_eq,sharp,quantize,scale,Nat.reducePow] <;> omega
     have v := Reach.restored free p.inside.cell.2.1
     cases air : grounded w.board s.body.pose with
     | true =>
       have same := blocked_wait _ _ _ _ _ stop (grounded_stop _ _ p.inside air _) live
-      rw [same];exact ⟨⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩⟩,.inl ⟨rfl,air⟩⟩
+      have g : Grid s.body := by unfold Grid;rw [identify p];exact p
+      rw [same];exact ⟨⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩,unchanged s.body⟩,
+        .inl ⟨rfl,air,.inr (by rw [g.lead_eq];exact Int.le_refl _)⟩⟩
     | false =>
       by_cases short : x < 1
       · obtain ⟨c,hit,_⟩ := interior_clear w _ p.inside free air x
@@ -956,36 +1067,46 @@ private theorem regular_wait (w : World) (s : State) (dt : Scalar) (n : Nat) (x 
         dsimp only
         have moved : Course s.body (erased s.body c) := by
           dsimp only [erased];split <;> exact ⟨down.down,down.low,down.total,down.kind,down.rot,
-            down.phase.imp_right (fun g => g.copy rfl rfl)⟩
+            down.phase.imp_right (fun g => g.copy rfl rfl),down.counters⟩
         have measured : Measured s.body (erased s.body c) x := by unfold erased;split <;> exact f
+        have cost : Paid s.body (erased s.body c) x := by
+          unfold erased;split <;> exact fractional_cost (c:=c) p v (Int.lt_of_not_ge stop) short hit
         cases n with
-        | zero => rw [descend];exact ⟨moved,.inr ⟨small,measured⟩⟩
-        | succ n => rw [descend,if_pos empty];exact ⟨moved,.inr ⟨small,measured⟩⟩
+        | zero => rw [descend];exact ⟨moved,.inr ⟨small,measured,cost⟩⟩
+        | succ n => rw [descend,if_pos empty];exact ⟨moved,.inr ⟨small,measured,cost⟩⟩
       obtain ⟨c,hit,_⟩ := interior_clear w _ p.inside free air 1 (by decide) (by decide)
-      exact first_probe v hit (by omega) (by omega) short live ih
+      exact (first_probe v hit (by omega) (by omega) short live ih).1
 
 -- Even a defective first probe can stall above support. It makes no
 -- vertical edge. Every other blocked wait has reached real support.
 def Rest (w : World) (b c : Body) :=
   cell c = cell b ∧ (c.pose.y = b.pose.y ∨ grounded w.board c.pose)
 
-theorem measured_wait (v : Reach.Valid w s.body) (dt x : Scalar) (one : 1 ≤ x)
+private theorem logged (v : Reach.Valid w s.body) (dt x : Scalar) (one : 1 ≤ x)
     (live : (descend w dt false 41 x s).done = false) :
     let c := (descend w dt false 41 x s).body
-    Course s.body c ∧ (Rest w s.body c ∨ Measured s.body c x) := by
+    c = {s.body with locking:=s.body.locking+dt} ∨
+      Result w s.body c x 41 ∧ signed c.pose.y < signed s.body.pose.y := by
   have big : ¬x < 1 := Int.not_lt.mpr one
   cases hit : fallStep w s.body 1 with
   | none =>
     have pos : ¬x ≤ 0 := fun h => big (Int.lt_of_le_of_lt h (by decide))
     have same := blocked_wait w dt false 40 x pos (by rwa [if_neg big]) live
-    dsimp only;rw [same]
-    exact ⟨⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩⟩,.inl ⟨rfl,.inl rfl⟩⟩
+    exact Or.inl same
   | some c =>
     have space := room _ v.free
-    obtain ⟨down,rest|flight⟩ := first_probe (n:=40) v hit (by decide) (by omega) big live
-      (fun t y => regular_wait w t dt 40 y)
-    · exact ⟨down,.inl ⟨rest.1,.inr rest.2⟩⟩
-    · exact ⟨down,.inr flight.2⟩
+    exact Or.inr (first_probe (n:=40) v hit (by decide) (by omega) big live
+      (fun t y => regular_wait w t dt 40 y))
+
+theorem measured_wait (v : Reach.Valid w s.body) (dt x : Scalar) (one : 1 ≤ x)
+    (live : (descend w dt false 41 x s).done = false) :
+    let c := (descend w dt false 41 x s).body
+    Course s.body c ∧ (Rest w s.body c ∨ Measured s.body c x) := by
+  rcases logged v dt x one live with same|⟨⟨down,rest|flight⟩,_⟩
+  · dsimp only;rw [same]
+    exact ⟨⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩,unchanged s.body⟩,.inl ⟨rfl,.inl rfl⟩⟩
+  · exact ⟨down,.inl ⟨rest.1,.inr rest.2.1⟩⟩
+  · exact ⟨down,.inr flight.2.1⟩
 
 theorem wait (v : Reach.Valid w s.body) (dt x : Scalar) (one : 1 ≤ x)
     (live : (descend w dt false 41 x s).done = false) :
@@ -1428,17 +1549,23 @@ private theorem column (v : Reach.Valid w b) (u : Reach.Valid w c) (h : Course b
   have z := cell _ u.free x y (by rwa [h.kind])
   rw [h.kind,h.rot] at z;omega
 
-theorem live_wait {d : Fin 10} (v : Reach.Valid w s.body) (sdf : w.handling.sdf = 41)
+-- A live stall preserves the complete approach label. Otherwise
+-- pay the launch distance before inspecting any new record low.
+theorem carry_wait {d : Fin 10} (v : Reach.Valid w s.body) (sdf : w.handling.sdf = 41)
     (on : s.done = false) (cut : legalCut s d) (live : (gravity w s d).done = false)
     (aligned : s.now.val%5 = 0)
     (one : s.soft = false → s.gravity < 400 → 1 ≤ fallDistance w s (duration s d) false) :
-    let q := gravity w s d
-    Course s.body q.body ∧ (q.gravity = s.gravity ∨ q.gravity = s.gravity+increment) ∧
-      (Rest w s.body q.body ∨ s.soft = false ∧ s.gravity < 400 ∧
-        Measured s.body q.body (fallDistance w s (duration s d) false)) := by
+    let c := (gravity w s d).body
+    ((gravity w s d).gravity = s.gravity ∨ (gravity w s d).gravity = s.gravity+increment) ∧
+    (c = {s.body with locking:=s.body.locking+duration s d} ∨
+      Course s.body c ∧ signed c.pose.y < signed s.body.pose.y ∧ Grid c ∧
+        ((cell c = cell s.body ∧ grounded w.board c.pose ∧
+          (1 < signed s.body.pose.y-signed c.pose.y ∨ lead s.body ≤ cell c)) ∨
+          s.soft = false ∧ s.gravity < 400 ∧ Measured s.body c (fallDistance w s (duration s d) false) ∧
+            Paid s.body c (fallDistance w s (duration s d) false))) := by
   let t := {s with now:=Fin.ofNat' (endTick s d) (by decide),safe:=cap 7 (s.safe.val-1)}
   let x := fallDistance w s (duration s d) false
-  let q := gravity w s d
+  let c := (gravity w s d).body
   have shape := segment w on cut
   dsimp only at shape
   rw [unforced v on cut live] at shape
@@ -1451,18 +1578,40 @@ theorem live_wait {d : Fin 10} (v : Reach.Valid w s.body) (sdf : w.handling.sdf 
     · exact .inl ⟨rfl,sdf⟩
   have first : 1 ≤ x := mode.elim (Int.le_trans (by decide : (1:Scalar).units ≤ 39*(scale:Int)))
     (fun h => one h.1 h.2)
-  have run : Course s.body q.body ∧ (Rest w s.body q.body ∨ Measured s.body q.body x) := by
-    rw [shape.1]
-    exact measured_wait (s:=t) v _ _ first (shape.2.1.symm.trans live)
-  refine ⟨run.1,shape.2.2,run.2.imp_right (fun f => ?_)⟩
+  have run : c = {s.body with locking:=s.body.locking+duration s d} ∨
+      Result w s.body c x 41 ∧ signed c.pose.y < signed s.body.pose.y := by
+    dsimp only [c];rw [shape.1]
+    exact logged (s:=t) v _ _ first (shape.2.1.symm.trans live)
+  refine ⟨shape.2.2,?_⟩
+  rcases run with same|⟨⟨course,move⟩,step⟩
+  · exact .inl same
+  refine .inr ⟨course,step,course.phase.resolve_left (fun h => by rw [h.1] at step;omega),?_⟩
+  rcases move with rest|⟨_,f,cost⟩
+  · exact .inl rest
   rcases mode with large|⟨natural,low⟩
-  · have u : Reach.Valid w q.body := (Reach.step v (.wait d)).valid
-    have rows := column v u run.1
+  · have u : Reach.Valid w c := (Reach.step v (.wait d)).valid
+    have rows := column v u course
     obtain ⟨m,span,lower,_⟩ := f.flight
     have a := cell_range s.body
-    have z := cell_range q.body
+    have z := cell_range c
     simp only [quantize,scale,Nat.reducePow] at lower large;omega
-  · exact ⟨natural,low,f⟩
+  · exact .inr ⟨natural,low,f,cost⟩
+
+theorem live_wait {d : Fin 10} (v : Reach.Valid w s.body) (sdf : w.handling.sdf = 41)
+    (on : s.done = false) (cut : legalCut s d) (live : (gravity w s d).done = false)
+    (aligned : s.now.val%5 = 0)
+    (one : s.soft = false → s.gravity < 400 → 1 ≤ fallDistance w s (duration s d) false) :
+    let q := gravity w s d
+    Course s.body q.body ∧ (q.gravity = s.gravity ∨ q.gravity = s.gravity+increment) ∧
+      (Rest w s.body q.body ∨ s.soft = false ∧ s.gravity < 400 ∧
+        Measured s.body q.body (fallDistance w s (duration s d) false)) := by
+  obtain ⟨update,same|⟨course,_,_,rest|⟨natural,low,f,_⟩⟩⟩ :=
+    carry_wait v sdf on cut live aligned one
+  · dsimp only;rw [same]
+    exact ⟨⟨Descent.refl _,Int.le_refl _,rfl,rfl,rfl,.inl ⟨rfl,rfl⟩,unchanged s.body⟩,
+      update,.inl ⟨rfl,.inl rfl⟩⟩
+  · exact ⟨course,update,.inl ⟨rest.1,.inr rest.2.1⟩⟩
+  · exact ⟨course,update,.inr ⟨natural,low,f⟩⟩
 
 -- The normalized phase after an integer translation or a fresh kick.
 theorem turn_grid (v : Reach.Valid w b) {r : Rotation} {p : Pose} {n : Nat}
