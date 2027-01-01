@@ -34,14 +34,13 @@ theorem Aligned.advanced (h : Aligned base s) (w : World) (d : Fin 10) (on : s.d
     have safe := h.2.2
     split <;> simp only [fixed_clock,h.2.1,cap,true_and] <;> omega
 
--- A run combines consecutive charges with matching whole probes. Neither
--- the grouping nor the monotonicity of floating-point speeds is trusted:
--- check both paths of all 64 charges before using the runs.
+-- The two soft-drop settings can cross a row at different charges.
+-- Group each independently, then check that both physical paths of
+-- every charge are covered by the combined list.
 structure Run where
   lo : Nat
   hi : Nat
-  normal : Travel
-  soft : Travel
+  path : Travel
 
 def Travel.join : Travel → Travel → Option Travel
   | .stop,.stop => some .stop
@@ -53,12 +52,12 @@ def Run.add (rs : List Run) (r : Run) : List Run :=
   match rs with
   | [] => [r]
   | a::tail =>
-    match a.normal.join r.normal,a.soft.join r.soft with
-    | some n,some s => ⟨min a.lo r.lo,max a.hi r.hi,n,s⟩::tail
-    | _,_ => r::rs
+    match a.path.join r.path with
+    | some t => ⟨min a.lo r.lo,max a.hi r.hi,t⟩::tail
+    | none => r::rs
 
-def Run.covers (r : Run) (n : Nat) (cost : Travel × Travel) :=
-  decide (r.lo ≤ n ∧ n ≤ r.hi) && r.normal.covers cost.1 && r.soft.covers cost.2
+def Run.covers (r : Run) (n : Nat) (cost : Travel) :=
+  decide (r.lo ≤ n ∧ n ≤ r.hi) && r.path.covers cost
 
 structure Speeds where
   data : Array (Travel × Travel)
@@ -68,7 +67,10 @@ structure Speeds where
 def Speeds.cost (f : Speeds) (t : Fin 64) := f.data[t.val]'(by rw [f.size];exact t.isLt)
 
 def Speeds.check (f : Speeds) :=
-  (Space.values 64).all fun t => f.runs.any fun r => r.covers t.val (f.cost t)
+  f.runs.isEmpty || (Space.values 64).all fun t =>
+    let cost := f.cost t
+    f.runs.any (fun r => r.covers t.val cost.1) &&
+      f.runs.any (fun r => r.covers t.val cost.2)
 
 def speeds (w : World) (base : State) (d : Fin 10) (grouped : Bool) : Speeds :=
   let dt := duration base d
@@ -77,25 +79,47 @@ def speeds (w : World) (base : State) (d : Fin 10) (grouped : Bool) : Speeds :=
     (cost false, cost true)
   let idle := pair 0
   let entries := Array.ofFn fun t : Fin 64 => if t.val ≤ 30 then idle else pair t
-  let single := (Space.values 64).map fun t =>
-    let cost := entries[t.val]'(by rw [Array.size_ofFn];exact t.isLt)
-    Run.mk t.val t.val cost.1 cost.2
-  ⟨entries,Array.size_ofFn _,if grouped then single.foldl Run.add [] else single⟩
+  let cost := fun t : Fin 64 => entries[t.val]'(by rw [Array.size_ofFn];exact t.isLt)
+  let ranges := fun (pick : Travel × Travel → Travel) => (Space.values 64).foldl (fun rs t =>
+    Run.add rs ⟨t.val,t.val,pick (cost t)⟩) []
+  let runs := if grouped then ranges Prod.fst ++ ranges Prod.snd else []
+  ⟨entries,Array.size_ofFn _,runs⟩
+
+-- Exact partitions index the physical table directly, without searching
+-- a list of singleton groups or checking them against the same table.
+def Speeds.exact (f : Speeds) : Nat → Nat → List Run
+  | _, 0 => []
+  | lo, n+1 =>
+    let cost := f.cost (Fin.ofNat lo)
+    ⟨lo,lo,cost.1⟩ :: ⟨lo,lo,cost.2⟩ :: f.exact (lo+1) n
+
+private theorem exact_mem (f : Speeds) (t : Fin 64) (soft : Bool) (lo n : Nat)
+    (l : lo ≤ t.val) (u : t.val < lo+n) :
+    Run.mk t.val t.val (if soft then (f.cost t).2 else (f.cost t).1) ∈ f.exact lo n := by
+  induction n generalizing lo with
+  | zero => omega
+  | succ n ih =>
+    rw [Speeds.exact]
+    by_cases eq : lo = t.val
+    · have same : Fin.ofNat (n:=63) lo = t := by
+        apply Fin.ext;rw [eq];exact Nat.mod_eq_of_lt t.isLt
+      rw [same,eq]
+      cases soft <;> simp
+    · simp only [List.mem_cons]
+      exact .inr (.inr (ih (lo+1) (by omega) (by omega)))
 
 def charges (f : Speeds) (a : Band) :=
-  if a.least = a.most then
-    let cost := f.cost (Fin.ofNat a.least)
-    [Run.mk a.least a.most cost.1 cost.2]
+  if f.runs.isEmpty || decide (a.least = a.most) then f.exact a.least (a.most+1-a.least)
   else f.runs.filter fun r => decide (a.least ≤ r.hi ∧ r.lo ≤ a.most)
 
-def landing (room : Nat) (m : Mark) (r : Run) (soft : Bool) : Exits :=
-  arrive room (if soft then r.soft else r.normal) {m with band := m.band.focus r.lo r.hi}
+def landing (room : Nat) (m : Mark) (r : Run) : Exits :=
+  arrive room r.path {m with band := m.band.focus r.lo r.hi}
 
 def rest (m : Mark) : Exits := ⟨some m.q,[m]⟩
 
 def eachExit (room : Nat) (f : Speeds) (m : Mark) (test : Exits → Bool) :=
   if room = 0 then test (rest m) else
-  (charges f m.band).all fun r => test (landing room m r false) && test (landing room m r true)
+  (charges f m.band).all fun r => test (landing room m r)
 
 private theorem on_floor (h : m.Fits s.body s.held) (un : s.locked = false)
     (onFloor : grounded w.board m.q.pose) (dt : Scalar) (forced : Bool) (n : Nat) (d : Scalar) :
@@ -127,7 +151,7 @@ private theorem counted (h : m.Fits s.body s.held) (clock : Aligned base s) (d :
     (grouped : Bool) (ok : (speeds w base d grouped).check) :
     ∃ r ∈ charges (speeds w base d grouped) m.band,
       (r.lo ≤ s.body.turns.val ∧ s.body.turns.val ≤ r.hi) ∧
-      (if s.soft then r.soft else r.normal).covers (travel 41 (fallDistance w s (duration s d) false)) := by
+      r.path.covers (travel 41 (fallDistance w s (duration s d) false)) := by
   let f := speeds w base d grouped
   let t := s.body.turns
   let cost := f.cost t
@@ -143,21 +167,23 @@ private theorem counted (h : m.Fits s.body s.held) (clock : Aligned base s) (d :
       cases s.soft <;> rfl
   have ⟨_,lo,hi,_⟩ := h.2.1
   unfold charges;split
-  · have eq : Fin.ofNat (n:=63) m.band.least = t := by
-      apply Fin.ext
-      rw [show m.band.least = s.body.turns.val by omega];exact Nat.mod_eq_of_lt s.body.turns.isLt
-    rw [eq]
-    refine ⟨⟨m.band.least,m.band.most,cost.1,cost.2⟩,List.mem_cons_self ..,⟨lo,hi⟩,?_⟩
-    dsimp only
+  · refine ⟨_,exact_mem f t s.soft _ _ lo (by dsimp only [t];omega),
+      ⟨Nat.le_refl _,Nat.le_refl _⟩,?_⟩
+    change (if s.soft then cost.2 else cost.1).covers _ = true
     rw [route];exact travel_self ..
-  · obtain ⟨r,hr,cov⟩ := List.any_eq_true.mp (List.all_eq_true.mp ok t (Space.mem_values _))
+  · rename_i groupedRun
+    have full := ((Bool.or_eq_true ..).mp ok).resolve_left
+      (fun empty => groupedRun ((Bool.or_eq_true ..).mpr (.inl empty)))
+    have checked := (Bool.and_eq_true ..).mp (List.all_eq_true.mp full t (Space.mem_values _))
+    have found : f.runs.any (fun r => r.covers t.val (if s.soft then cost.2 else cost.1)) := by
+      cases s.soft
+      · exact checked.1
+      · exact checked.2
+    obtain ⟨r,hr,cov⟩ := List.any_eq_true.mp found
     simp only [Run.covers,Bool.and_eq_true,decide_eq_true_eq] at cov
-    have range : r.lo ≤ s.body.turns.val ∧ s.body.turns.val ≤ r.hi := cov.1.1
+    have range : r.lo ≤ s.body.turns.val ∧ s.body.turns.val ≤ r.hi := cov.1
     refine ⟨r,List.mem_filter.mpr ⟨hr,decide_eq_true (by omega)⟩,range,?_⟩
-    rw [← route]
-    cases s.soft
-    · exact cov.1.2
-    · exact cov.2
+    rw [← route];exact cov.2
 
 theorem delivered (closed : Closed w xs ys) (clear : Clear w xs) (h : m.Fits s.body s.held)
     (mem : xs.has m.q) (clock : Aligned base s) (d : Fin 10) (on : s.done = false)
@@ -180,13 +206,8 @@ theorem delivered (closed : Closed w xs ys) (clear : Clear w xs) (h : m.Fits s.b
     · exact on_floor fit live g _ _ _ _
   · rename_i g
     obtain ⟨r,hr,range,cover⟩ := counted h clock d grouped ok
-    have both := (Bool.and_eq_true ..).mp (List.all_eq_true.mp pass r hr)
-    let e := landing (clearance w 41 m.q.pose) m r s.soft
-    have checked : test e := by
-      dsimp only [e]
-      cases s.soft
-      · exact both.1
-      · exact both.2
+    let e := landing (clearance w 41 m.q.pose) m r
+    have checked : test e := List.all_eq_true.mp pass r hr
     have air : grounded w.board s.body.pose = false := by rw [h.1] at g;simpa using g
     have focused : Mark.Fits {m with band:=m.band.focus r.lo r.hi} next.body next.held :=
       ⟨h.1,Band.focused h.2 range⟩

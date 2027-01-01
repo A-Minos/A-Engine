@@ -20,7 +20,10 @@ proofs() {
     export LEAN_PATH="$out"
     for module in Controls Search Space Binary Rounding Height Drift Geometry Physics Projection \
                   Handling Start Charge Clock Orbit Terminal Check Spatial Flight Pressure Gates Boundary \
-                  Micro Band Travel Buttons Cuts Schedule Propagate Replay; do
+                  Micro Band Travel Buttons Dominance KickSources TurnHistory TurnMask TurnRate TurnRows TurnPhase \
+                  TurnTravel TurnQueue PhaseCell PhaseRate PhaseMotion Phase Natural FreeRow SharedFall Agenda \
+                  FirstCut Cuts Suffix Approach KickBand Layer Crown Ingress RouteRows ApproachHeight ApproachRate \
+                  LastWait Route Admission SliceDrift MinElapsed ForcedClock Schedule Propagate Replay; do
         "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" \
             -c "$out/$module.c" "$src/$module.lean"
         sources+=("$out/$module.c")

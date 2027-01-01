@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::attack::Spin;
 use crate::game::{Game, GameSnapshotError, GameSnapshotV1, MoveError, PlaceResult};
-use crate::movegen::Placement;
-use crate::movement::{fall, hard_drop, rotate, shift};
+use crate::movegen::{CollisionMap, Placement};
+use crate::movement::{Rotation, fall, hard_drop, rotate_with, shift};
 use crate::rules::{
     GARBAGE_TRAVEL, GarbageInteraction, Pending, ZeroPassthrough, ZeroPassthroughSnapshotError,
     ZeroPassthroughSnapshotV1,
@@ -14,6 +14,12 @@ use crate::time::Time;
 
 mod first_lock;
 pub use first_lock::{FirstLock, FirstLockTable};
+
+struct Verified<I> {
+    lock: FirstLock<I>,
+    // Pose and prefix length immediately after the final soft release.
+    arrival: Option<(crate::PieceState, usize)>,
+}
 
 pub const REALTIME_RULES_VERSION: u8 = 2;
 const LOCK_DELAY_FRAMES: f64 = 30.0;
@@ -29,6 +35,13 @@ fn default_gravity() -> f64 {
 
 pub(crate) fn height_origin(piece: crate::Piece) -> f64 {
     if piece == crate::Piece::I { 37.0 } else { 38.0 }
+}
+
+// ComputeKick tries the current raw height first. The remaining tests
+// restart at floor(y) + .1 through turn 30. With ceil projection this
+// changes the tested row exactly when the starting height is integral.
+fn kick_row(pose: crate::PieceState, y: f64, total: u64) -> i8 {
+    pose.y - i8::from(total <= 30 && y.fract() == 0.)
 }
 
 // The client rounds absolute height after each step, including whole
@@ -82,6 +95,27 @@ pub struct InputEvent {
     pub at: Time,
     pub edge: KeyEdge,
     pub key: InputKey,
+}
+
+// Keep a charge packed while choosing a route. Only the final input
+// buffer needs all the individual presses and releases.
+#[inline(always)]
+pub(crate) fn turn_pairs(
+    inputs: &mut Vec<InputEvent>,
+    at: Time,
+    pair: [InputKey; 2],
+    pairs: usize,
+) {
+    let [a, b] = pair.map(|key| first_lock::tap(at, key));
+    let start = inputs.len();
+    let batch = [[a[0], a[1], b[0], b[1]]; 4];
+    let mut written = pairs.min(batch.len());
+    inputs.extend_from_slice(batch[..written].as_flattened());
+    while written < pairs {
+        let count = written.min(pairs - written);
+        inputs.extend_from_within(start..start + 4 * count);
+        written += count;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +475,16 @@ impl RealtimeGame {
     }
 
     pub fn advance_to(&mut self, now: Time) -> Result<Vec<RuntimeEvent>, RealtimeError> {
+        self.advance_on(now, None)
+    }
+
+    // A witness on a regular column can reuse its collision rays up to
+    // the first lock. Afterwards both board and piece may have changed.
+    fn advance_on(
+        &mut self,
+        now: Time,
+        mut columns: Option<&CollisionMap>,
+    ) -> Result<Vec<RuntimeEvent>, RealtimeError> {
         if now < self.now {
             return Err(RealtimeError::TimeReversed {
                 previous: self.now,
@@ -455,7 +499,12 @@ impl RealtimeGame {
         while self.now < now {
             let ticks = (50 - self.now.ticks() % 50).min((now - self.now).ticks());
             let end = Time::from_ticks(self.now.ticks() + ticks);
-            if self.advance_motion(end, None) {
+            let clearance = columns.map(|map| {
+                let p = self.game.active();
+                (p.y - map.drop_y(&p)) as u8
+            });
+            if self.advance_motion(end, clearance) {
+                columns = None;
                 events.push(self.lock_active(end, true)?);
             }
             if end.ticks().is_multiple_of(50) {
@@ -487,54 +536,50 @@ impl RealtimeGame {
 
     pub fn input(&mut self, event: InputEvent) -> Result<Vec<RuntimeEvent>, RealtimeError> {
         let mut events = self.advance_to(event.at)?;
-        if self.game.is_dead() {
-            return Ok(events);
+        if self.apply_edge(event.key, event.edge, None) {
+            events.push(self.lock_active(event.at, false)?);
         }
-        if let Some(direction) = match event.key {
-            InputKey::MoveLeft => Some(HorizontalDirection::Left),
-            InputKey::MoveRight => Some(HorizontalDirection::Right),
-            _ => None,
-        } {
-            match event.edge {
-                KeyEdge::Down => self.press_horizontal(direction),
-                KeyEdge::Up => self.release_horizontal(direction),
-            }
-            return Ok(events);
-        }
-        if event.key == InputKey::SoftDrop {
-            self.soft_drop_held = event.edge == KeyEdge::Down;
-            return Ok(events);
-        }
-        if event.edge == KeyEdge::Down && event.key == InputKey::Hold {
-            if self.game.hold_active() {
-                self.spin = Spin::None;
-                self.reset_piece_timing();
-            }
-            return Ok(events);
-        }
-        if event.edge == KeyEdge::Down {
-            let target_rotation = match event.key {
-                InputKey::RotateCw => Some((self.game.active().rot + 1) % 4),
-                InputKey::RotateCcw => Some((self.game.active().rot + 3) % 4),
-                InputKey::Rotate180 => Some((self.game.active().rot + 2) % 4),
-                _ => None,
-            };
-            if let Some(target) = target_rotation {
-                self.rotate_to(target);
-                return Ok(events);
-            }
-        }
-        if event.edge != KeyEdge::Down {
-            return Ok(events);
-        }
-        if event.key != InputKey::HardDrop {
-            return Ok(events);
-        }
-        if self.safe_lock_steps > 0 {
-            return Ok(events);
-        }
-        events.push(self.lock_active(event.at, false)?);
         Ok(events)
+    }
+
+    // Apply a key at the current clock. A hard drop ends motion; the live
+    // game also resolves the clear, garbage and next spawn at this cut.
+    fn apply_edge(&mut self, key: InputKey, edge: KeyEdge, columns: Option<&CollisionMap>) -> bool {
+        use InputKey::*;
+        if self.game.is_dead() {
+            return false;
+        }
+        match key {
+            MoveLeft | MoveRight => {
+                let direction = if key == MoveLeft {
+                    HorizontalDirection::Left
+                } else {
+                    HorizontalDirection::Right
+                };
+                match edge {
+                    KeyEdge::Down => self.press_horizontal(direction),
+                    KeyEdge::Up => self.release_horizontal(direction),
+                }
+            }
+            SoftDrop => self.soft_drop_held = edge == KeyEdge::Down,
+            _ if edge == KeyEdge::Up => {}
+            Hold => {
+                if self.game.hold_active() {
+                    self.spin = Spin::None;
+                    self.reset_piece_timing();
+                }
+            }
+            RotateCw | Rotate180 | RotateCcw => {
+                let turns = match key {
+                    RotateCw => 1,
+                    Rotate180 => 2,
+                    _ => 3,
+                };
+                self.rotate_to((self.game.active().rot + turns) % 4, columns);
+            }
+            HardDrop => return self.safe_lock_steps == 0,
+        }
+        false
     }
 
     pub fn receive_ige(&mut self, event: IgeEvent) -> Result<Vec<RuntimeEvent>, RealtimeError> {
@@ -689,18 +734,38 @@ impl RealtimeGame {
             self.hit_wall = true;
             return false;
         };
+        self.hit_wall = false;
+        self.shift_motion(active, None);
+        self.grounded = self.is_grounded();
+        true
+    }
+
+    // A restored height can skip a row on the first probe. Once that
+    // step succeeds the phase is regular and every whole step crosses
+    // one row. A search on a regular column already knows the bottom.
+    fn slam(&mut self, bottom: Option<i8>) {
+        let y = match bottom {
+            Some(y) => y,
+            None if self.internal_fall(1.0) => self.ghost().y,
+            None => return,
+        };
+        let active = self.game.active();
+        if y < active.y {
+            let raw = free_fall_y(self.falling_y, f64::from(active.y - y));
+            self.record_fall(crate::PieceState { y, ..active }, raw);
+        }
+    }
+
+    fn shift_motion(&mut self, active: crate::PieceState, bottom: Option<i8>) {
         self.game.active = active;
         self.spin = Spin::None;
-        self.hit_wall = false;
         self.lock_resets = (self.lock_resets + 1).min(31);
         if self.is_20g(self.soft_drop_held) {
-            while self.internal_fall(1.0) {}
+            self.slam(bottom);
         }
         if self.lock_resets < MAX_LOCK_RESETS {
             self.locking = 0.0;
         }
-        self.grounded = self.is_grounded();
-        true
     }
 
     fn process_gravity(&mut self, frames: f64, clearance: Option<u8>) -> bool {
@@ -796,22 +861,34 @@ impl RealtimeGame {
         fall(self.game.board(), self.game.active()).is_none()
     }
 
-    fn rotate_to(&mut self, target: u8) -> bool {
-        let Some(rotation) = rotate(self.game.board(), self.game.active(), target) else {
+    fn rotate_to(&mut self, target: u8, columns: Option<&CollisionMap>) -> bool {
+        let board = self.game.board();
+        let blocked = |p: &crate::PieceState| match columns {
+            Some(map) => map.collides(p),
+            None => board.collides_active(p),
+        };
+        let p = self.game.active();
+        let row = kick_row(p, self.falling_y, self.total_rotations);
+        let Some(rotation) = rotate_with(board, p, target, row, blocked) else {
             return false;
         };
-        let dy = self.game.active().y - rotation.state.y;
+        self.grounded = blocked(&rotation.state.offset(0, -1));
+        self.turn_motion(rotation);
+        self.apply_dcd();
+        true
+    }
+
+    fn turn_motion(&mut self, rotation: Rotation) {
+        let from = self.game.active();
         self.falling_y = if rotation.test > 1 && self.total_rotations <= 30 {
-            self.falling_y.floor() + 0.1 + f64::from(dy)
+            let row = kick_row(from, self.falling_y, self.total_rotations);
+            self.falling_y.floor() + 0.1 + f64::from(row - rotation.state.y)
         } else {
-            self.falling_y + f64::from(dy)
+            self.falling_y + f64::from(from.y - rotation.state.y)
         };
         self.game.active = rotation.state;
         self.spin = rotation.spin;
         self.count_turns(1);
-        self.grounded = self.is_grounded();
-        self.apply_dcd();
-        true
     }
 
     // A batch of in-place turns clears the delay iff its first turn does.
@@ -824,17 +901,21 @@ impl RealtimeGame {
         self.total_rotations = self.total_rotations.saturating_add(u64::from(turns));
     }
 
-    fn lock_active(&mut self, at: Time, natural: bool) -> Result<RuntimeEvent, RealtimeError> {
-        while self.internal_fall(1.0) {}
+    fn lock_placement(&mut self) -> Result<Placement, RealtimeError> {
+        self.slam(None);
         let state = self.game.active();
-        let placement = Placement {
-            state,
-            spin: self.spin,
-            steps: 1,
-        };
         if self.game.board().collides_active(&state) {
             return Err(RealtimeError::NoCanonicalMove);
         }
+        Ok(Placement {
+            state,
+            spin: self.spin,
+            steps: 1,
+        })
+    }
+
+    fn lock_active(&mut self, at: Time, natural: bool) -> Result<RuntimeEvent, RealtimeError> {
+        let placement = self.lock_placement()?;
         // The inputs already reached this pose. Searching again from the
         // endpoint loses the kick that established the spin, e.g. test 5.
         let canonical = self.game.move_token(placement, false);
@@ -921,7 +1002,7 @@ impl RealtimeGame {
         self.hit_wall = false;
         self.lowest_y = self.game.active().y;
         if !self.game.is_dead() && self.is_20g(self.soft_drop_held) {
-            while self.internal_fall(1.0) {}
+            self.slam(None);
             self.grounded = self.is_grounded();
         }
     }
@@ -1177,11 +1258,14 @@ impl RealtimeGame {
             }
             let p = mv.placement();
             let key = crate::movegen::output_key(&p.state, p.spin);
-            let lock = self.verify_path(
-                key,
-                self.game.hold_used() || mv.uses_hold(),
-                plan(mv, &releases)?,
-            )?;
+            let lock = self
+                .verify_path(
+                    key,
+                    self.game.hold_used() || mv.uses_hold(),
+                    plan(mv, &releases)?,
+                    None,
+                )?
+                .lock;
             (lock.state.piece == p.state.piece).then_some(lock.inputs)
         })
     }
@@ -1191,68 +1275,108 @@ impl RealtimeGame {
         target: crate::movegen::OutputKey,
         held: bool,
         events: I,
-    ) -> Option<FirstLock<I>> {
+        columns: Option<&CollisionMap>,
+    ) -> Option<Verified<I>> {
+        let mut arrival = None;
         let mut remaining = events.as_ref();
         let deadline = remaining.last()?.at;
         let mut runtime = self.clone();
         let mut result = None;
         while let Some((&event, tail)) = remaining.split_first() {
-            // An inverse pair preserves pose and phase. A horizontal
-            // kick is eligible only after 30 turns. Execute the last
-            // pair for Spin and DCD.
-            if remaining.len() >= 8
-                && event.at == runtime.now
-                && event.edge == KeyEdge::Down
-                && matches!(
-                    event.key,
-                    InputKey::Rotate180 | InputKey::RotateCw | InputKey::RotateCcw
-                )
-                && let Some((_, pair)) = crate::movegen::timed::charge_pair(
-                    runtime.game.board(),
-                    runtime.game.active(),
-                    runtime.total_rotations > 30,
-                )
-                && event.key == pair[0]
-            {
-                let cycle = pair.map(|key| first_lock::tap(event.at, key));
-                let n = remaining
-                    .chunks_exact(4)
-                    .take(32)
-                    .take_while(|keys| *keys == cycle.as_flattened())
-                    .count();
-                if n > 1 {
-                    runtime.count_turns((2 * (n - 1)) as u8);
-                    remaining = &remaining[4 * (n - 1)..];
-                    continue;
+            let touchdown = event.at == deadline
+                && event.at > runtime.now
+                && event.key == InputKey::SoftDrop
+                && event.edge == KeyEdge::Up;
+            let mut map = columns.filter(|_| result.is_none() && runtime.game.hold_used() == held);
+            if runtime.now != event.at {
+                let rays = map.filter(|_| !runtime.left.held && !runtime.right.held);
+                for outcome in runtime.advance_on(event.at, rays).ok()? {
+                    if let RuntimeEvent::Locked {
+                        at,
+                        placement,
+                        used_hold,
+                        ..
+                    } = outcome
+                    {
+                        if result.is_some() || at != deadline || used_hold != held {
+                            return None;
+                        }
+                        result = Some(placement);
+                        map = None;
+                    }
                 }
             }
-            remaining = tail;
-            for outcome in runtime.input(event).ok()? {
-                if let RuntimeEvent::Locked {
-                    at,
-                    placement,
-                    used_hold,
-                    ..
-                } = outcome
+            // A flight may use a different inverse pair from the one
+            // preferred at this height. Play its first pair for Spin,
+            // kick phase and DCD; only identical repetitions can batch.
+            use InputKey::{Rotate180, RotateCcw, RotateCw};
+            if remaining.len() >= 8
+                && event == remaining[4]
+                && matches!(
+                    (event.key, remaining[2].key),
+                    (Rotate180, Rotate180) | (RotateCw, RotateCcw) | (RotateCcw, RotateCw)
+                )
+                && remaining[..2] == first_lock::tap(event.at, event.key)
+                && remaining[2..4] == first_lock::tap(event.at, remaining[2].key)
+            {
+                let (pair, rest) = remaining.split_at(4);
+                let from = runtime.game.active();
+                let kick = kick_row(from, runtime.falling_y, runtime.total_rotations);
+                runtime.apply_edge(event.key, KeyEdge::Down, map);
+                let via = runtime.game.active();
+                runtime.apply_edge(pair[2].key, KeyEdge::Down, map);
+                remaining = rest;
+                if from.rot != via.rot
+                    && from.y == via.y
+                    && runtime.game.active() == from
+                    && (from.x == via.x || kick == from.y && runtime.total_rotations > 30)
                 {
-                    if result.is_some()
-                        || at != deadline
-                        || used_hold != held
-                        || crate::movegen::output_key(&placement.state, placement.spin) != target
-                    {
-                        return None;
+                    let n = rest
+                        .chunks_exact(4)
+                        .take(31)
+                        .take_while(|keys| *keys == pair)
+                        .count();
+                    if n != 0 {
+                        runtime.count_turns(2 * n as u8);
+                        remaining = &rest[4 * n..];
                     }
-                    result = Some(placement);
                 }
+                continue;
+            }
+            remaining = tail;
+            if runtime.apply_edge(event.key, event.edge, map) {
+                // Every generated tape ends with a hard-drop tap. A
+                // natural lock at this cut may already have used it up.
+                if result.is_some() || event.at != deadline || runtime.game.hold_used() != held {
+                    return None;
+                }
+                result = Some(runtime.lock_placement().ok()?);
+                break;
+            }
+            if touchdown
+                && result.is_none()
+                && runtime.safe_lock_steps == 0
+                && runtime.game.hold_used() == held
+            {
+                arrival = Some((
+                    runtime.game.active(),
+                    events.as_ref().len() - remaining.len(),
+                ));
             }
         }
         let p = result?;
-        Some(FirstLock {
-            at: deadline,
-            state: p.state,
-            spin: p.spin,
-            used_hold: held,
-            inputs: events,
+        if crate::movegen::output_key(&p.state, p.spin) != target {
+            return None;
+        }
+        Some(Verified {
+            lock: FirstLock {
+                at: deadline,
+                state: p.state,
+                spin: p.spin,
+                used_hold: held,
+                inputs: events,
+            },
+            arrival,
         })
     }
 

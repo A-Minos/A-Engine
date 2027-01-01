@@ -5,17 +5,24 @@ use super::*;
 use crate::realtime::Handling;
 
 #[derive(Clone, Copy)]
+pub(crate) struct OpenBand {
+    pub(crate) count: usize,
+    pub(crate) top: i8,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub(super) spin: Spin,
     pub(super) sdf: u8,
     pub(super) beats: u16,
-    pub(super) extra_count: Option<usize>,
+    pub(super) open: Option<OpenBand>,
 }
 
 pub(crate) struct Envelope {
     input: Input,
     menu: MenuSearch,
-    alternatives: Option<Box<route::Alternatives>>,
+    failed: Vec<bool>,
+    slam_at_start: bool,
 }
 
 impl Clock {
@@ -46,19 +53,20 @@ impl Envelope {
         handling: Handling,
         hold: bool,
         deadline: Time,
-        extra_count: Option<usize>,
+        open: Option<OpenBand>,
     ) -> Option<Self> {
         let spawn = game.branch_start(hold)?;
         // If instant shifts become available in this search, grant them
         // from the start. Fall distances still follow the actual clock.
         let beats = ((deadline - clock.now).ticks() / 5).min(PHASE_SLOTS as u64 + 1) as u16;
         let sdf = handling.sdf as u8;
-        let instant = clock.first_slam(beats, handling).is_some();
+        let first_slam = clock.first_slam(beats, handling);
+        let instant = first_slam.is_some();
         let limits = Limits {
             spin: if hold { Spin::None } else { spin },
             sdf,
             beats,
-            extra_count,
+            open,
         };
         let menu = search_layers::<false>(
             game.board(),
@@ -84,7 +92,8 @@ impl Envelope {
         Some(Self {
             input,
             menu,
-            alternatives: None,
+            failed: Vec::new(),
+            slam_at_start: first_slam == Some(clock.now),
         })
     }
 
@@ -92,14 +101,13 @@ impl Envelope {
     // predecessor is one legal tap, independent of lock counters.
     pub(crate) fn openings(
         &self,
-        slam: bool,
         releases: &[InputEvent],
         inputs: &mut Vec<InputEvent>,
+        mut finish: impl FnMut(&mut Vec<InputEvent>, usize),
     ) -> Option<impl Iterator<Item = (Spin, PieceState, std::ops::Range<usize>)>> {
-        if self.input.may20g && !slam {
+        if self.input.may20g && !self.slam_at_start {
             return None;
         }
-        let mut keys = Vec::new();
         Some(
             self.menu
                 .goals
@@ -107,8 +115,9 @@ impl Envelope {
                 .filter(|g| g.beat == 0)
                 .map(move |g| {
                     let start = inputs.len();
-                    self.menu.taps(self.input.hold, g.node, &mut keys);
-                    append_events(self.input.clock.now, releases, &keys, inputs);
+                    inputs.extend_from_slice(releases);
+                    self.menu.opening(&self.input, g.node, inputs);
+                    finish(inputs, start);
                     (g.key.1, g.rest, start..inputs.len())
                 }),
         )
@@ -116,6 +125,34 @@ impl Envelope {
 
     pub(crate) fn goals(&self) -> impl Iterator<Item = (OutputKey, u16)> + '_ {
         self.menu.goals.iter().map(|g| (g.key, g.beat))
+    }
+
+    // A verified flight certifies the rest of this cut when the same
+    // shifts are available. Soft-drop slams stay optional until natural
+    // gravity reaches 20G; a future slam granted early is not enough.
+    pub(crate) fn through_air(
+        &self,
+        key: OutputKey,
+        inputs: &mut Vec<InputEvent>,
+        fly: impl FnOnce(PieceState, Time, &mut Vec<InputEvent>) -> bool,
+    ) -> Option<(Time, PieceState)> {
+        let i = self.menu.goals.binary_search_by_key(&key, |g| g.key).ok()?;
+        let goal = &self.menu.goals[i];
+        if self.input.may20g {
+            let mut clock = self.input.clock;
+            clock.advance(goal.beat);
+            if !self.slam_at_start || clock.gravity >= 20. {
+                return None;
+            }
+        }
+        let mut keys = Vec::new();
+        let from = self.menu.taps(self.input.hold, goal.node, &mut keys);
+        let at = self.input.clock.now + Duration::from_subframes(goal.beat.into());
+        if keys.is_empty() || !fly(from, at, inputs) {
+            return None;
+        }
+        append_events(self.input.clock.now, &[], &keys, inputs);
+        Some((at, goal.rest))
     }
 
     pub(crate) fn witness(
@@ -126,7 +163,12 @@ impl Envelope {
     ) -> Option<PieceState> {
         let i = self.menu.goals.binary_search_by_key(&key, |g| g.key).ok()?;
         let goal = &self.menu.goals[i];
-        let keys = self.menu.route(&self.input, goal, &mut self.alternatives)?;
+        // With infinite soft drop one segment already reaches support.
+        // Try the chosen chain first; alternate entries and charges are
+        // explored together by the physical search for unsettled goals.
+        let keys =
+            self.menu
+                .candidate(&self.input, goal, &mut self.failed, self.input.sdf == 41)?;
         append_events(self.input.clock.now, releases, &keys, inputs);
         Some(goal.rest)
     }

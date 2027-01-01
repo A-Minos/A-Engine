@@ -95,7 +95,7 @@ theorem scaled (x : Scalar) (r s : Int) (hr : -200 ≤ r) (hs : s ≤ 200)
     (x*1000000 + frac 1 2).units / (scale:Int) < s*1000000
   simp only [c,d,scale,quantum,Nat.reducePow] at hy ⊢; omega
 
-private theorem unscale (m : Int) (hm : -201000000 < m) (hm' : m < 200000000) :
+theorem unscale (m : Int) (hm : -201000000 < m) (hm' : m < 200000000) :
     let next := int m / 1000000
     Inside (if next.isInt then next + frac 1 1000000 else next) (m / 1000000 + 1) := by
   let q := m / 1000000
@@ -134,7 +134,7 @@ private theorem unscale (m : Int) (hm : -201000000 < m) (hm' : m < 200000000) :
     simp only [h.cell.2.2,Bool.false_eq_true, if_false]
     exact h
 
-private theorem step_range (x : Scalar) (r s : Int) (hr : -200 ≤ r) (hs : s ≤ 200)
+theorem step_range (x : Scalar) (r s : Int) (hr : -200 ≤ r) (hs : s ≤ 200)
     (lo : (r-1)*scale + quantum ≤ x.units) (hi : x.units ≤ s*scale - quantum) :
     let t := int (x*1000000 + frac 1 2).floor / 1000000
     ∃ k, r ≤ k ∧ k ≤ s ∧ Inside (if t.isInt then t + frac 1 1000000 else t) k := by

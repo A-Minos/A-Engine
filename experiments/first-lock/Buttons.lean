@@ -38,24 +38,43 @@ def sideMove (w : World) (q : Target) (instant : Bool) (dx : Int) : Move :=
   let fall := if instant then dropMove w 41 dest else ⟨Mark.mk dest⟩
   ⟨fun a => fall.apply a.moved⟩
 
+-- Most targets can rotate in place. Build the kick candidates only if
+-- that first test collides.
+private def tryTurn (b : Board) (p : Pose) (r : Rotation) :=
+  let q := {p with rot := p.rot + r}
+  if blocked b q then turn b p r else some (q,1)
+
+private theorem tryTurn_eq (b : Board) (p : Pose) (r : Rotation) :
+    tryTurn b p r = turn b p r := by
+  have zero : p.move 0 0 = p := by simp [Pose.move,Pose.make,restore_coord]
+  simp only [tryTurn];split
+  · rfl
+  · rename_i free
+    simp only [turn,List.enum,List.enumFrom,List.map,zero,List.find?_cons,
+      Bool.eq_false_iff.mpr free,Bool.not_false]
+
 def turnMove (w : World) (q : Target) (r : Rotation) : Move :=
-  match turn w.board q.pose r with
+  match tryTurn w.board q.pose r with
   | none => ⟨Mark.mk q⟩
   | some (p,n) =>
     let dest := Target.mk p (verdict w.board p n) q.held
     ⟨fun a => ⟨dest,a.turned n⟩⟩
 
-def swapMove (w : World) (q : Target) (instant : Bool) : Move :=
-  if q.held then ⟨Mark.mk q⟩ else
+-- The spawned mark, including its instant descent, is independent of
+-- both the incoming target and its counters.
+def spawnMove (w : World) (instant : Bool) : Option Move :=
   match w.replacement.bind (fun k => spawn w.board k w.lastClear) with
-  | none => ⟨Mark.mk q⟩
+  | none => none
   | some p =>
     let dest := under w instant ⟨⟨p,.plain,true⟩,⟨p.y,960000,960000,0,0,0,0,0,true,false⟩⟩
-    ⟨fun _ => dest⟩
+    some ⟨fun _ => dest⟩
+
+def swapMove (q : Target) (spawned : Option Move) : Move :=
+  if q.held then ⟨Mark.mk q⟩ else spawned.getD ⟨Mark.mk q⟩
 
 def along (w : World) (m : Mark) (instant : Bool) (dx : Int) := (sideMove w m.q instant dx).apply m.band
 def angular (w : World) (m : Mark) (r : Rotation) := (turnMove w m.q r).apply m.band
-def replace (w : World) (m : Mark) (instant : Bool) := (swapMove w m.q instant).apply m.band
+def replace (w : World) (m : Mark) (instant : Bool) := (swapMove m.q (spawnMove w instant)).apply m.band
 
 def push (w : World) (m : Mark) (instant : Bool) : Key → Mark
   | .left => along w m instant (-1)
@@ -99,7 +118,7 @@ private theorem side (ok : Closed w xs ys) (h : m.Fits s.body s.held)
 private theorem swap_fit (ok : Closed w xs ys) (h : m.Fits s.body s.held) (mem : xs.has m.q) :
     (swap w s).dead = true ∨ (replace w m (w.instant s)).Fits (swap w s).body (swap w s).held := by
   have member := (ok _ mem).2.1 .hold
-  simp only [replace,swapMove,h.1,swap] at *
+  simp only [replace,swapMove,spawnMove,h.1,swap] at *
   split
   · right;exact ⟨rfl,h.2⟩
   · rename_i un
@@ -118,13 +137,14 @@ private theorem swap_fit (ok : Closed w xs ys) (h : m.Fits s.body s.held) (mem :
 
 private theorem turn_fit (h : m.Fits s.body s.held) (r : Rotation) :
     (angular w m r).Fits (rotate w s r).body (rotate w s r).held := by
-  simp only [angular,turnMove,h.1,rotate]
+  have inside : Interior s.body := by obtain ⟨_,_,_,p⟩ := h.2.2;exact p.inside
+  simp only [angular,turnMove,tryTurn_eq,h.1,rotate,inside.kick]
   cases ok : turn w.board s.body.pose r with
   | none => exact ⟨rfl,h.2⟩
   | some val =>
     obtain ⟨p,n⟩ := val
     refine ⟨?_,Band.twist h.2 r p n ok⟩
-    have facts := interior_turn w s.body (by obtain ⟨_,_,_,p⟩ := h.2.2;exact p.inside) r p n ok
+    have facts := interior_turn w s.body inside r p n ok
     simp only [facts.2.1,facts.2.2]
 
 theorem press_safety (w : World) (s : State) (on : s.done = false) (k : Key) :

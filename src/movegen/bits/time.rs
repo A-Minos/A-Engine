@@ -38,8 +38,10 @@ fn kicks(
                 continue;
             }
             let origins = source[sx] & !valid[sx] & shift(target, -dy) & !set[sx];
-            let earlier = kick_offsets(piece, from, r as u8).take(i);
-            set[sx] |= kick_sources(valid, sx, origins, earlier);
+            if origins != 0 {
+                let earlier = kick_offsets(piece, from, r as u8).take(i);
+                set[sx] |= exclude_earlier(valid, sx, origins, earlier);
+            }
         }
     }
 }

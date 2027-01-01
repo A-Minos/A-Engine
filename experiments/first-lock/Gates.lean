@@ -213,11 +213,12 @@ private theorem side_price (closed : Closed w xs ys) (s : State) (live : Live xs
     change Good f z.resetDelay ∧ Tagged w zs z.resetDelay.pose z.resetDelay.spin
     unfold Body.resetDelay;split <;> exact ⟨move.1,Or.inl move.2⟩
 
-private theorem after_turn (w : World) (s : State) (r : Rotation) (good : Good f s.body)
+private theorem after_turn (w : World) (s : State) (r : Rotation) (inside : Interior s.body)
+    (good : Good f s.body)
     (tag : Tagged w zs s.body.pose s.body.spin) (ok : angular w f zs s.body.pose r) :
     let b := (rotate w s r).body
     Good f b ∧ Tagged w zs b.pose b.spin := by
-  simp only [rotate]
+  simp only [rotate,inside.kick]
   cases e : turn w.board s.body.pose r with
   | none => exact ⟨good,tag⟩
   | some val =>
@@ -247,7 +248,7 @@ private theorem pressing (closed : Closed w xs ys) (pay : Priced w xs f zs)
       simp only [shift];split <;> exact ⟨unlocked,held⟩
     rw [Account,if_neg (by simp [same.1])]; exact ⟨same.2,bound⟩
   have turning (r : Rotation) (key : r ∈ rotations) : Account w f zs (rotate w s r) := by
-    have bound := after_turn w s r good tag (angular r key)
+    have bound := after_turn w s r live.1 good tag (angular r key)
     unfold rotate at bound ⊢;split at bound <;> rename_i e <;> simp only [e,Account,
       unlocked,Bool.false_eq_true,if_false] <;> exact ⟨held,bound⟩
   simp only [press,on,Bool.false_eq_true,if_false]

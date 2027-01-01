@@ -63,7 +63,8 @@ private theorem shift_trim (w : World) (s : State) (dx : Int) :
 
 private theorem turn_trim (w : World) (s : State) (r : Rotation) :
     (rotate w s.trim r).trim = (rotate w s r).trim := by
-  simp only [rotate, show s.trim.body.pose = s.body.pose from rfl]
+  simp only [rotate, show s.trim.body.pose = s.body.pose from rfl,
+    show s.trim.body.lowerKick = s.body.lowerKick from rfl]
   split
   · rfl
   · apply update_trim

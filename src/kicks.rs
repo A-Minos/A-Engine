@@ -87,6 +87,7 @@ const fn kick_matrix(rows: [(Table, Table, Table, Table); 4]) -> [Table; 16] {
 }
 
 /// Kick offsets to try after the implicit in-place test, y-up.
+#[inline(always)]
 pub fn kick_offsets(piece: Piece, from: u8, to: u8) -> impl Iterator<Item = (i8, i8)> {
     let table: Table = match piece {
         Piece::I => I[from as usize * 4 + to as usize],

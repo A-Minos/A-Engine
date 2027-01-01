@@ -2,42 +2,34 @@
 //! without searching the other columns. The timing bound applies to every
 //! approach; the witness must reach it with the actual frame accumulator.
 use super::{
-    InputEvent, InputKey, KeyEdge, OpenBranch, PieceState, RealtimeGame, Spin, Time, height_origin,
-    rotation_key, tap,
+    DownKicks, Envelope, Flights, InputEvent, InputKey, KeyEdge, OpenBranch, OutputKey, PieceState,
+    RealtimeGame, Spin, Time, height_origin, reach_flight, rotation_key, tap,
 };
-use crate::movegen::timed::{ROUNDING, Start};
-use crate::realtime::{LOCK_DELAY_FRAMES, MAX_LOCK_RESETS, free_fall_y};
+use crate::movegen::timed::{ROUNDING, ROW, Start};
+use crate::realtime::{LOCK_DELAY_FRAMES, MAX_LOCK_RESETS, free_fall_y, turn_pairs};
 use crate::{Duration, Piece};
 
 pub(super) enum Flight {
     Drop,
-    At { arrive: Time, soft: Time },
-    Slam { at: Time, open: bool },
+    At {
+        arrive: Time,
+        soft: Time,
+        lowest: i8,
+    },
+    Slam {
+        at: Time,
+        open: bool,
+    },
     PastDeadline,
     Search,
-}
-
-#[inline(always)]
-pub(super) fn turn_pairs(inputs: &mut Vec<InputEvent>, at: Time, from: u8, via: u8, pairs: usize) {
-    let a = tap(at, rotation_key(from, via));
-    let b = tap(at, rotation_key(via, from));
-    let start = inputs.len();
-    let batch = [[a[0], a[1], b[0], b[1]]; 4];
-    let mut written = pairs.min(batch.len());
-    inputs.extend_from_slice(batch[..written].as_flattened());
-    // Doubling the written prefix copies timestamps and both edges in bulk.
-    while written < pairs {
-        let count = written.min(pairs - written);
-        inputs.extend_from_within(start..start + 4 * count);
-        written += count;
-    }
 }
 
 impl RealtimeGame {
     pub(super) fn flight_cut(
         &self,
         branch: &OpenBranch,
-        down: i8,
+        top: i8,
+        down: DownKicks,
         mut state: PieceState,
         spin: Spin,
         deadline: Time,
@@ -55,7 +47,7 @@ impl RealtimeGame {
         // origin of a downward kick. Before that all progress is bounded
         // by the air budget, including possible phase resets.
         let from = branch.spawn.y;
-        let rows = from - state.y.max(down);
+        let rows = from - state.y.max(down.highest());
         if rows <= 0 {
             return Flight::Search;
         }
@@ -90,41 +82,70 @@ impl RealtimeGame {
             } else {
                 return Flight::Search;
             };
-            return Flight::At { arrive, soft };
+            return Flight::At {
+                arrive,
+                soft,
+                lowest: i8::MIN,
+            };
         }
         if self.timing.sdf == 41 {
             return Flight::At {
                 arrive: cut(1),
                 soft: self.now,
+                lowest: i8::MIN,
             };
         }
-        let arrival = self.air_beats(branch, start, rows, budget);
+        let mut arrival = self.air_beats(branch, start, rows, budget);
+        // This is the first cut that can reach a downward kick. Before
+        // another wait, only kicks can cross the remaining row boundaries.
+        // Check for a newly enabled slam below, including this cut.
+        if let Some((beat, lowest)) = arrival
+            && lowest > state.y
+            && !down.covers(lowest, state.y)
+        {
+            arrival = (beat < budget).then(|| {
+                // Only the witness flies straight. If even a full charge
+                // cannot reach the entrance by the next cut, look for a
+                // kick from above it instead of trying a deeper column.
+                let lowest = self
+                    .air_beats(branch, start, from - state.y, beat + 1)
+                    .map_or(state.y + 1, |(_, low)| low);
+                (beat + 1, lowest)
+            });
+        }
         // Before the first possible airborne entry the only shortcut is
         // an instant shift or Hold. If enabled in time, try that cut first.
-        let before = arrival.map_or(budget, |beats| beats - 1);
+        let before = arrival.map_or(budget, |(beats, _)| beats - 1);
         if u64::from(before) * 5 >= 50 - self.now.ticks() % 50
             && let Some(at) = self.clock().first_slam(before, self.handling)
         {
             // If even maximum charge stays above the stack, the final
             // shift has the same unobstructed run as a slam at spawn.
             let beats = ((at - self.now).ticks() / 5) as u16;
-            let open = self
-                .air_beats(branch, start, from - branch.top, beats)
-                .is_none();
+            // A vertical pose can already be supported at spawn when
+            // the stack is level with the origin. Replay that approach.
+            let open = from > top && self.air_beats(branch, start, from - top, beats).is_none();
             return Flight::Slam { at, open };
         }
         match arrival {
-            Some(beats) => Flight::At {
+            Some((beats, lowest)) => Flight::At {
                 arrive: cut(beats),
                 soft: self.now,
+                lowest,
             },
             None => Flight::PastDeadline,
         }
     }
 
-    // Lower bound on the time to cross `rows` without a downward kick
-    // or slam. Use it both for the entry row and for open-air clearance.
-    fn air_beats(&self, branch: &OpenBranch, start: Start, rows: i8, budget: u16) -> Option<u16> {
+    // First possible crossing without a downward kick or slam, and the
+    // lowest origin to try on that cut. A lower entrance needs a kick.
+    fn air_beats(
+        &self,
+        branch: &OpenBranch,
+        start: Start,
+        rows: i8,
+        budget: u16,
+    ) -> Option<(u16, i8)> {
         let from = branch.spawn.y;
         let sdf = self.timing.sdf as u8;
         let (beats, excess) = start.air_entry(from, rows, sdf, budget)?;
@@ -133,7 +154,7 @@ impl RealtimeGame {
         // may also be spent while kicks can still reset the phase.
         let fall = branch.fall;
         if excess > 1 + 3 * u32::from(beats) && !(fall.total <= 30 && fall.turns > 30) {
-            return Some(beats);
+            return Some((beats, from - rows - (excess / ROW) as i8));
         }
 
         // Rounded free fall is monotone in height and distance. Propagate
@@ -172,8 +193,58 @@ impl RealtimeGame {
             }
         }
         let target = origin - f64::from(from - rows) - 1.;
-        let earliest = beats + u16::from(far <= target);
-        (earliest <= budget).then_some(earliest)
+        if far > target {
+            Some((beats, (origin - far.ceil()) as i8))
+        } else {
+            // The extra cut has no computed height bound.
+            (beats < budget).then(|| (beats + 1, i8::MIN))
+        }
+    }
+
+    // A high stack can leave a single shaft open. Approach the entry
+    // at spawn height via an in-place turn, then use the same flight
+    // and final-cut controls as on a completely open board.
+    pub(super) fn projected_flight(
+        &self,
+        branch: &OpenBranch,
+        envelope: &Envelope,
+        key: OutputKey,
+        flights: &mut Flights,
+        inputs: &mut Vec<InputEvent>,
+        prefix: &[InputEvent],
+    ) -> Option<(Time, PieceState)> {
+        let finite = self.safe_lock_steps <= 1 && self.timing.sdf != 41 && !branch.instant;
+        if branch.vertical_minis || !finite && flights.is_empty() {
+            return None;
+        }
+        envelope.through_air(key, inputs, |entry, t, inputs| {
+            reach_flight(flights, entry, t, inputs, |inputs, start| {
+                let mut from = branch.spawn;
+                if !finite || entry.y >= from.y {
+                    return false;
+                }
+                let map = branch.map();
+                let top = PieceState { y: from.y, ..entry };
+                if map.collides(&top) || map.drop_y(&top) > entry.y {
+                    return false;
+                }
+                // Walk back in the exit orientation until a wall forces
+                // the remaining shifts to use the initial orientation.
+                let dx = (entry.x - from.x).signum();
+                let mut pivot = top;
+                while pivot.x != from.x && !map.collides(&pivot.offset(-dx, 0)) {
+                    pivot.x -= dx;
+                }
+                while from.x != pivot.x {
+                    from.x += dx;
+                    if map.collides(&from) {
+                        return false;
+                    }
+                }
+                branch.align(inputs, prefix, self.now, pivot.x, entry);
+                self.fly(branch, entry, t, self.now, inputs, start)
+            })
+        })
     }
 
     pub(super) fn fly(
@@ -186,6 +257,13 @@ impl RealtimeGame {
         start: usize,
     ) -> bool {
         let hold = branch.hold;
+        let sideways = |dx| {
+            if dx < 0 {
+                InputKey::MoveLeft
+            } else {
+                InputKey::MoveRight
+            }
+        };
         let support = if branch.vertical_minis {
             entry.y
         } else {
@@ -206,6 +284,7 @@ impl RealtimeGame {
             0
         };
         if self.timing.sdf != 41
+            && beats > 0
             && beats <= frame + 10
             && (hold || entry.y < self.lowest_y && self.locking < LOCK_DELAY_FRAMES - 1.)
         {
@@ -218,60 +297,115 @@ impl RealtimeGame {
             let soft_fall = |g: f64, n: u64| (g * (n as f64 / 10.)).max(0.05) * sdf;
             // Try one continuous charge per frame. Below 0.5G, splitting
             // off individual beats can earn additional soft minima.
-            let mut cuts = 1 + u64::from(boundary != 0);
-            let mut last = boundary;
-            let mut prior = if boundary == 0 {
-                0.
+            let mandatory = 1 + u64::from(boundary != 0);
+            let base = 0.05 * sdf;
+            let minimum =
+                || (((lower + error - boost) / base).ceil() as u64).clamp(mandatory, beats);
+            let (cuts, last, prior, total) = if gravity <= 0.05 {
+                // Even a full frame only earns the minimum. Every cut
+                // contributes that same amount, regardless of its span.
+                let cuts = minimum();
+                let last = (cuts - 1).max(boundary);
+                let total = boost + cuts as f64 * base;
+                if total + error < lower {
+                    return false;
+                }
+                (cuts, last, (cuts - 1) as f64 * base, total)
             } else {
-                soft_fall(self.gravity, boundary)
+                let prior = if boundary == 0 {
+                    0.
+                } else {
+                    soft_fall(self.gravity, boundary)
+                };
+                let total = boost + prior + soft_fall(gravity, beats - boundary);
+                if total <= lower + error && gravity <= 0.5 && mandatory < beats {
+                    let cuts = minimum().max(2);
+                    // Pack the cuts together, moving the final charge to the
+                    // frame end if necessary. Only the last two spans may
+                    // exceed one beat; all single beats earn exactly `base`.
+                    let last = (cuts - 1).max(boundary);
+                    let singles = cuts - 2;
+                    let prior = singles as f64 * base + soft_fall(self.gravity, last - singles);
+                    let total = boost + prior + soft_fall(gravity, beats - last);
+                    (cuts, last, prior, total)
+                } else {
+                    (mandatory, boundary, prior, total)
+                }
             };
-            let mut total = boost + prior + soft_fall(gravity, beats - last);
-            if total <= lower + error && gravity <= 0.5 && cuts < beats {
-                let base = 0.05 * sdf;
-                cuts = (((lower + error - boost) / base).ceil() as u64).clamp(2, beats);
-                // Pack the cuts together, moving the final charge to the
-                // frame end if necessary. Only the last two spans may
-                // exceed one beat; all single beats earn exactly `base`.
-                last = (cuts - 1).max(boundary);
-                let singles = cuts - 2;
-                prior = singles as f64 * base + soft_fall(self.gravity, last - singles);
-                total = boost + prior + soft_fall(gravity, beats - last);
-            }
             let before = prior + last as f64 * 1.65 + error;
+            // The first 15 pairs give no boost. Each subsequent pair adds
+            // one row per frame, up to the 63-turn cap. Keep a pair at a
+            // soft-only cut so the controller integrates that segment.
+            let span = (beats - last) as f64;
+            let base = total - span * 1.65;
+            let need = lower + error - base;
+            let pairs = if need < 0. {
+                1
+            } else {
+                16 + (need * 10. / span) as usize
+            };
+            // A preceding full charge crossed at least one row and reset
+            // the local count if this flight started at its record low.
+            let maximum = if !airborne || last > 0 && branch.fall.low < from {
+                total
+            } else {
+                let carried = if last == 0 {
+                    branch.fall.turns + u8::from(branch.spawn.rot != entry.rot)
+                } else {
+                    0
+                };
+                let turns = (usize::from(carried) + 2 * pairs).min(63);
+                base + turns.saturating_sub(30) as f64 * 0.05 * span
+            };
             if total > lower + error
                 && before < lower
-                && (!airborne || total + error < lower + 1.)
-                && let Some(rot) = [2, 1, 3].into_iter().find_map(|d| {
+                && (!airborne || maximum + error < lower + 1.)
+                && let Some((dx, rot)) = [0, -1, 1].into_iter().find_map(|dx| {
                     // The inverted T one row up lies entirely in the
                     // clear rays of the horizontal approach to a Mini.
                     if branch.vertical_minis {
-                        return Some(2);
+                        return Some((0, 2));
                     }
+                    // A wall or a narrow shaft may block every turn.
+                    // Fly one column over until the last charge instead.
                     let map = branch.map();
-                    let alt = PieceState {
-                        rot: (entry.rot + d) % 4,
+                    let site = PieceState {
                         y: from,
-                        ..entry
+                        ..entry.offset(dx, 0)
                     };
-                    (!map.collides(&alt)
-                        && y + before <= height_origin(entry.piece) - f64::from(map.drop_y(&alt)))
-                    .then_some(alt.rot)
+                    let floor = height_origin(entry.piece) - y - before;
+                    // Even a fractional step probes the next row. Keep
+                    // that row free in the column we descend through.
+                    if dx != 0
+                        && (map.collides(&site) || f64::from(map.drop_y(&site)) + 1. >= floor)
+                    {
+                        return None;
+                    }
+                    [2, 1, 3].into_iter().find_map(|d| {
+                        let rot = (entry.rot + d) % 4;
+                        let alt = PieceState { rot, ..site };
+                        (!map.collides(&alt) && f64::from(map.drop_y(&alt)) <= floor)
+                            .then_some((dx, rot))
+                    })
                 })
             {
-                inputs.reserve(2 + 128 * cuts as usize);
+                inputs.reserve(6 + 128 * (cuts - 1) as usize + 4 * pairs);
                 inputs.push(InputEvent {
                     at: self.now,
                     key: InputKey::SoftDrop,
                     edge: KeyEdge::Down,
                 });
-                for i in (0..cuts - 1).chain(std::iter::once(last)) {
-                    turn_pairs(
-                        inputs,
-                        self.now + Duration::from_subframes(i),
-                        entry.rot,
-                        rot,
-                        32,
-                    );
+                if dx != 0 {
+                    inputs.extend_from_slice(&tap(self.now, sideways(dx)));
+                }
+                let pair = [rotation_key(entry.rot, rot), rotation_key(rot, entry.rot)];
+                for i in 0..cuts - 1 {
+                    turn_pairs(inputs, self.now + Duration::from_subframes(i), pair, 32);
+                }
+                let at = self.now + Duration::from_subframes(last);
+                turn_pairs(inputs, at, pair, pairs);
+                if dx != 0 {
+                    inputs.extend_from_slice(&tap(at, sideways(-dx)));
                 }
                 inputs.push(InputEvent {
                     at: arrive,
@@ -285,9 +419,8 @@ impl RealtimeGame {
         inputs.reserve(2 + 128 * beats as usize);
         let mut g = self.clone();
         for &e in &inputs[start..] {
-            if g.input(e).is_err() {
-                return false;
-            }
+            debug_assert_eq!(e.at, g.now);
+            g.apply_edge(e.key, e.edge, None);
         }
         while g.now < arrive {
             // An earlier slam would invalidate the free-flight bound.
@@ -367,22 +500,15 @@ impl RealtimeGame {
             } else {
                 // In a narrow shaft an adjacent column may have room for
                 // the same in-place pair. Return before time advances.
-                let Some((dx, rot, _)) =
+                let Some((dx, pair)) =
                     crate::movegen::timed::charge_site(branch.board, pose, g.total_rotations > 30)
                 else {
                     return false;
                 };
-                let sideways = |dx| {
-                    if dx < 0 {
-                        InputKey::MoveLeft
-                    } else {
-                        InputKey::MoveRight
-                    }
-                };
                 if dx != 0 {
                     inputs.extend_from_slice(&tap(g.now, sideways(dx)));
                 }
-                turn_pairs(inputs, g.now, pose.rot, rot, usize::from(taps / 2));
+                turn_pairs(inputs, g.now, pair, usize::from(taps / 2));
                 g.count_turns(taps);
                 if dx != 0 {
                     inputs.extend_from_slice(&tap(g.now, sideways(-dx)));

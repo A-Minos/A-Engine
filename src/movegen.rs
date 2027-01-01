@@ -111,6 +111,22 @@ pub(crate) struct CollisionMap {
     legal: [[u64; MAP_WIDTH]; 4],
 }
 
+// A bit at y + NODE_Y_OFF means some downward kick crosses the
+// boundary from row y to y-1. A two-row kick crosses both boundaries.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DownKicks(u64);
+
+impl DownKicks {
+    pub(crate) fn highest(self) -> i8 {
+        (u64::BITS - self.0.leading_zeros()) as i8 - NODE_Y_OFF - 1
+    }
+
+    pub(crate) fn covers(self, from: i8, to: i8) -> bool {
+        let through = |y: i8| 2u64 << (y + NODE_Y_OFF);
+        (through(from) - through(to)) & !self.0 == 0
+    }
+}
+
 impl CollisionMap {
     pub(crate) fn new(board: &Board, piece: Piece) -> Self {
         // Row 39 blocks active cells. Zero padding covers the walls
@@ -120,15 +136,38 @@ impl CollisionMap {
         for (x, &col) in board.cols.iter().enumerate() {
             free[x + 2] = known & !col;
         }
-        let mut legal = [[0; MAP_WIDTH]; 4];
-        for (rot, columns) in legal.iter_mut().enumerate() {
-            let [a, b, c, d] = piece.cells(rot as u8);
+        // Specialize the four shapes so adjacent columns share loads and
+        // each cell offset becomes a constant vector shift.
+        #[inline(always)]
+        fn plane(free: &[u64; 16], piece: Piece, rot: u8) -> [u64; MAP_WIDTH] {
+            let [a, b, c, d] = piece.cells(rot);
+            let mut columns = [0; MAP_WIDTH];
             for x in 0..12 {
                 let at = |(dx, dy): (i8, i8)| free[x + dx as usize] << (NODE_Y_OFF - dy);
                 columns[x + MAP_X_OFF as usize - 2] = at(a) & at(b) & at(c) & at(d);
             }
+            columns
         }
-        Self { legal }
+        #[inline(always)]
+        fn build(free: &[u64; 16], p: Piece) -> CollisionMap {
+            CollisionMap {
+                legal: [
+                    plane(free, p, 0),
+                    plane(free, p, 1),
+                    plane(free, p, 2),
+                    plane(free, p, 3),
+                ],
+            }
+        }
+        match piece {
+            Piece::I => build(&free, Piece::I),
+            Piece::O => build(&free, Piece::O),
+            Piece::T => build(&free, Piece::T),
+            Piece::L => build(&free, Piece::L),
+            Piece::J => build(&free, Piece::J),
+            Piece::S => build(&free, Piece::S),
+            Piece::Z => build(&free, Piece::Z),
+        }
     }
 
     pub(crate) fn collides(&self, state: &PieceState) -> bool {
@@ -142,7 +181,7 @@ impl CollisionMap {
 
     #[inline(always)]
     pub(crate) fn rotate(&self, board: &Board, s: PieceState, to: u8) -> Option<Rotation> {
-        rotate_with(board, s, to, |p| self.collides(p))
+        rotate_with(board, s, to, s.y, |p| self.collides(p))
     }
 
     pub(crate) fn lowest_origin(&self) -> i8 {
@@ -154,44 +193,78 @@ impl CollisionMap {
         rows.trailing_zeros() as i8 - NODE_Y_OFF
     }
 
-    // Inspect all heights at once, removing a source as soon as an
-    // earlier SRS test succeeds.
-    #[inline]
-    fn vertical_kicks(&self, piece: Piece, mut visit: impl FnMut(i8, u64)) {
-        for from in 0..4 {
-            for to in rotation_targets(from) {
-                let target = &self.legal[to as usize];
-                for (x, &origins) in self.legal[from as usize].iter().enumerate() {
-                    let mut left = origins & !target[x];
-                    if left == 0 {
-                        continue;
-                    }
-                    for (dx, dy) in kick_offsets(piece, from, to) {
-                        let dest = target[(x as i8 + dx) as usize];
-                        let hits = if dy < 0 { dest << -dy } else { dest >> dy };
-                        if dy != 0 {
-                            visit(dy, left & hits);
-                        }
-                        left &= !hits;
-                        if left == 0 {
-                            break;
-                        }
-                    }
-                }
+    // Source heights for every kick out of one column. Each turn
+    // removes a source as soon as an earlier SRS test succeeds.
+    #[inline(always)]
+    fn column_kicks(&self, piece: Piece, x: usize, mut visit: impl FnMut(i8, i8, u64)) {
+        #[inline(always)]
+        fn pair(
+            map: &CollisionMap,
+            piece: Piece,
+            from: u8,
+            to: u8,
+            x: usize,
+            visit: &mut impl FnMut(i8, i8, u64),
+        ) {
+            let source = &map.legal[from as usize];
+            let target = &map.legal[to as usize];
+            let mut left = source[x] & !target[x];
+            for (dx, dy) in kick_offsets(piece, from, to) {
+                let dest = target[(x as i8 + dx) as usize];
+                let hits = if dy < 0 { dest << -dy } else { dest >> dy };
+                visit(dx, dy, left & hits);
+                left &= !hits;
+            }
+        }
+        // Constant turn pairs let LLVM fold all the offsets into shifts.
+        macro_rules! scan {
+            ($p:expr, $($from:literal),*) => {
+                $({
+                    let [cw, ccw, half] = rotation_targets($from);
+                    pair(self, $p, $from, cw, x, &mut visit);
+                    pair(self, $p, $from, ccw, x, &mut visit);
+                    pair(self, $p, $from, half, x, &mut visit);
+                })*
+            };
+        }
+        match piece {
+            Piece::O => {}
+            Piece::I => {
+                scan!(Piece::I, 0, 1, 2, 3);
+            }
+            // All other pieces use the same JLSTZ offsets.
+            _ => {
+                scan!(Piece::J, 0, 1, 2, 3);
             }
         }
     }
 
-    pub(crate) fn down_kick_top(&self, spawn: PieceState) -> i8 {
-        let mut down = 0u64;
+    #[inline(always)]
+    fn vertical_kicks(&self, piece: Piece, mut visit: impl FnMut(i8, u64)) {
+        for x in 2..MAP_WIDTH - 2 {
+            self.column_kicks(piece, x, |_, dy, rows| {
+                if dy != 0 {
+                    visit(dy, rows);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn down_kicks(&self, spawn: PieceState) -> DownKicks {
+        let mut down = 0;
+        let mut double = 0;
         self.vertical_kicks(spawn.piece, |dy, origins| {
             if dy < 0 {
                 down |= origins;
             }
+            if dy == -2 {
+                double |= origins;
+            }
         });
-        // With open spawn clearance a kick cannot lift past the spawn row.
-        let below = (1u64 << (spawn.y + NODE_Y_OFF + 1)) - 1;
-        (u64::BITS - (down & below).leading_zeros()) as i8 - NODE_Y_OFF - 1
+        // From the row just under spawn a two-row kick can rise one
+        // row above it. In open air even wall turns stay on their row.
+        let reachable = (1u64 << (spawn.y + 1 + NODE_Y_OFF + 1)) - 1;
+        DownKicks((down & reachable) | ((double & reachable) >> 1))
     }
 
     // At one timestamp a change of row must be a kick or a slam to
@@ -221,6 +294,18 @@ impl CollisionMap {
         rows & entries == 0
     }
 
+    // The top of each buried ray is legal with an obstruction immediately
+    // above. Exclude the upper edge of the playfield.
+    pub(crate) fn highest_buried(&self, spawn: PieceState) -> i8 {
+        let hidden = self
+            .legal
+            .iter()
+            .flatten()
+            .fold(0, |all, &v| all | (v & !(v >> 1)));
+        let below = (1u64 << (spawn.y + NODE_Y_OFF)) - 1;
+        (u64::BITS - (hidden & below).leading_zeros()) as i8 - NODE_Y_OFF - 1
+    }
+
     // The highest origin that hard drops onto this support is just
     // below the first obstruction in the same column and orientation.
     pub(crate) fn highest_entry(&self, state: PieceState) -> i8 {
@@ -242,14 +327,14 @@ impl CollisionMap {
 
 /// Unit-cost BFS discovers each node by a shortest path on first insertion.
 /// Packed bits avoid clearing a u16 distance for every possible node.
-struct NodeSet([u64; NODE_COUNT.div_ceil(64)]);
+pub(crate) struct NodeSet([u64; NODE_COUNT.div_ceil(64)]);
 
 impl NodeSet {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self([0; NODE_COUNT.div_ceil(64)])
     }
 
-    fn insert(&mut self, index: usize) -> bool {
+    pub(crate) fn insert(&mut self, index: usize) -> bool {
         let bit = 1u64 << (index % 64);
         let word = &mut self.0[index / 64];
         let fresh = *word & bit == 0;
@@ -279,16 +364,47 @@ fn node_index_for(state: PieceState, visit: Visit) -> usize {
     node_index(state.rot, state.x, state.y, visit.verdict)
 }
 
-/// Resting cells plus spin class: the identity of a placement.
-pub(crate) type OutputKey = ([(i8, i8); 4], Spin);
+/// Resting cells in lexicographic order, then the full Spin class.
+pub(crate) type OutputKey = (u32, Spin);
 
-/// Output dedup key: resting cells plus full spin class. Full and Mini
-/// at the same cells are different moves under All-Mini+ (different
-/// attack and B2B effect) and must not collapse together.
 pub(crate) fn output_key(s: &PieceState, spin: Spin) -> OutputKey {
-    let mut cells = s.cells();
+    // Number cells down each 40-row column. A translation changes only
+    // the first index; the three offsets from it fit in seven bits each
+    // (a 4×4 box spans at most 3×40 + 3). Sorting these keys therefore
+    // gives the same order as sorting four (x, y) pairs and then Spin.
+    const SHAPES: [[i32; 4]; 7] = {
+        let mut keys = [[0; 4]; 7];
+        let mut i = 0;
+        while i < 4 * crate::PIECES.len() {
+            let cells = crate::PIECES[i / 4].cells((i % 4) as u8);
+            let mut mask = 0u128;
+            let mut j = 0;
+            while j < cells.len() {
+                let (x, y) = cells[j];
+                mask |= 1 << (40 * x + y);
+                j += 1;
+            }
+            let first = mask.trailing_zeros();
+            let mut key = first as i32;
+            mask &= mask - 1;
+            while mask != 0 {
+                key = (key << 7) | (mask.trailing_zeros() - first) as i32;
+                mask &= mask - 1;
+            }
+            keys[i / 4][i % 4] = key;
+            i += 1;
+        }
+        keys
+    };
+    let origin = 40 * i32::from(s.x) + i32::from(s.y);
+    let key = SHAPES[s.piece.index()][s.rot as usize] + (origin << 21);
+    (key as u32, spin)
+}
+
+#[cfg(test)]
+fn cells_key(mut cells: [(i8, i8); 4]) -> [(i8, i8); 4] {
     cells.sort_unstable();
-    (cells, spin)
+    cells
 }
 
 /// Enumerate every reachable resting placement for `piece` on `board`.
@@ -878,10 +994,6 @@ mod tests {
         }
         b
     }
-    fn cells_key(mut cells: [(i8, i8); 4]) -> [(i8, i8); 4] {
-        cells.sort_unstable();
-        cells
-    }
 
     /// Reachability oracle intentionally separate from the production BFS:
     /// every edge is spelled out here, including one-row falls, and only
@@ -1104,7 +1216,7 @@ mod tests {
         timed::check_masks(b.cols.map(|v| v as u32), Piece::T, false, true);
         let variants: Vec<Spin> = placements(&b, Piece::T)
             .iter()
-            .filter(|p| output_key(&p.state, p.spin).0 == [(0, 2), (0, 3), (0, 4), (1, 3)])
+            .filter(|p| cells_key(p.state.cells()) == [(0, 2), (0, 3), (0, 4), (1, 3)])
             .map(|p| p.spin)
             .collect();
         assert!(

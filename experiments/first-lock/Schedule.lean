@@ -65,15 +65,68 @@ structure Routes where
   room : Nat
 
 def routes (w : World) (dates : Dates) (q : Target) : Routes :=
-  let moves := fun instant => [sideMove w q instant (-1),sideMove w q instant 1,swapMove w q instant]
+  let moves := fun instant =>
+    [sideMove w q instant (-1),sideMove w q instant 1,swapMove q (spawnMove w instant)]
   ⟨[turnMove w q 1,turnMove w q 2,turnMove w q 3],moves false,moves true,
     dates (bottom w q).key,clearance w 41 q.pose⟩
 
+-- A straight fall keeps each cell's column and vertical offset fixed.
+private def columns (b : Board) (p : Pose) :=
+  let cells := {p with y := coord 0}.cells
+  cells.map fun (x,h) => (h,b.getD x.toNat 0,x < 0 || x ≥ 10)
+
+private def blockedAt (cols : List (Int × Nat × Bool)) (p : Pose) :=
+  cols.any fun (h,b,wall) =>
+    let y := signed p.y + h
+    y ≥ 39 || (wall || y < 0 || (y < 40 && b.testBit y.toNat))
+
+private theorem blockedAt_eq (b : Board) (p : Pose) :
+    blockedAt (columns b p) p = blocked b p := by
+  apply Bool.eq_iff_iff.mpr
+  simp [blockedAt,columns,blocked,Pose.cells,occupied,List.any_eq_true,List.mem_map,
+    show signed (coord 0) = 0 by decide]
+  constructor <;> rintro ⟨_,⟨a,ha,rfl⟩,hit⟩ <;> exact ⟨_,⟨a,ha,rfl⟩,by simpa using hit⟩
+
+-- A single collision walk yields both the hard-drop pose and the number
+-- of unobstructed whole rows used by gravity.
+private def dropRange (cols : List (Int × Nat × Bool)) : Nat → Pose → Pose × Nat
+  | 0,p => (p,0)
+  | n+1,p =>
+    let below := p.move 0 (-1)
+    if blockedAt cols below then (p,0) else
+    let (dest,room) := dropRange cols n below
+    (dest,room+1)
+
+private theorem dropRange_eq (w : World) (n : Nat) (p : Pose) :
+    dropRange (columns w.board p) n p = (ray w.board n p,clearance w n p) := by
+  induction n generalizing p with
+  | zero => rfl
+  | succ n ih =>
+    have same : columns w.board (p.move 0 (-1)) = columns w.board p := by
+      simp [columns,Pose.move,Pose.make,restore_coord]
+    rw [dropRange,ray,clearance,grounded,← same]
+    dsimp only
+    rw [blockedAt_eq,ih]
+    split <;> rfl
+
+-- Only cuts with instant gravity need to trace the post-tap fall.
+-- Keep the thunk across calls: inlining would discard its memoization.
+@[noinline] private def instantTap (move : Thunk Move) (a : Band) : Mark :=
+  move.get.apply a
+
+def compile (w : World) (xs : Rows Target) (dates : Dates) :=
+  let air := spawnMove w false
+  let instant := spawnMove w true
+  Array.ofFn fun i : Fin xs.states.size =>
+    let q := xs.states[i]
+    let tap := fun dx => Move.mk (instantTap (Thunk.mk fun _ => sideMove w q true dx))
+    let (dest,room) := dropRange (columns w.board q.pose) 41 q.pose
+    Routes.mk [turnMove w q 1,turnMove w q 2,turnMove w q 3]
+      [sideMove w q false (-1),sideMove w q false 1,swapMove q air]
+      [tap (-1),tap 1,swapMove q instant] (dates {q with pose := dest}.key) room
+
 -- The spatial index is only a hint. A missed lookup falls back to the
 -- same computation; the cached value is used only for the matching key.
-def compile (w : World) (xs : Rows Target) (dates : Dates) :=
-  Array.ofFn fun i : Fin xs.states.size => routes w dates xs.states[i]
-
 def lookup (w : World) (xs : Rows Target) (dates : Dates) (table : Array Routes) (q : Target) :=
   let i := xs.index q
   if h : i < xs.states.size ∧ i < table.size then
@@ -88,10 +141,18 @@ theorem compile_eq (w : World) (xs : Rows Target) (dates : Dates) :
   split
   · split
     · rename_i eq
-      rw [Array.getElem_ofFn]
+      rw [Array.getElem_ofFn,dropRange_eq]
       exact congrArg (routes w dates) eq
     · rfl
   · rfl
+
+-- Reuse the builder's table during verification. Its equality proof ties
+-- the lookup to this world and to the dates being checked.
+abbrev Plan (w : World) (dates : Dates) :=
+  {get : Target → Routes // get = routes w dates}
+
+def prepare (w : World) (xs : Rows Target) (dates : Dates) : Plan w dates :=
+  ⟨lookup w xs dates (compile w xs dates),compile_eq w xs dates⟩
 
 def Routes.moves (r : Routes) (instant : Bool) := if instant then r.instant else r.air
 
@@ -144,8 +205,8 @@ theorem checks_eq {α : Type} (test : α → Bool) (n : Nat) (xs : List α) :
     · simp [Task.spawn]
     · rw [all_append,ih,ih,← all_append,List.take_append_drop]
 
-def Schedule.complete (a : Schedule) (w : World) (xs : Rows Target) :=
-  let plan := lookup w xs a.dates (compile w xs a.dates)
+def Schedule.complete (a : Schedule) (w : World) (xs : Rows Target) (moves : Plan w a.dates) :=
+  let plan := moves.val
   audit w xs a.dates a.rule &&
     (checks (fun f : Sheet => f.buttons w xs a plan && (Space.values 10).all (a.link w f plan))
       3 a.sheets.data).all Task.get
@@ -170,6 +231,7 @@ def Schedule.protects (a : Schedule) (s : State) :=
     ∃ f ∈ a.sheets.data, Aligned f.base s ∧ ∃ m ∈ f.data.data, Mark.Fits m s.body s.held
 
 variable {w : World} {xs : Rows Target} {ys : List Signature} {a : Schedule}
+  {moves : Plan w a.dates}
   {s : State} {m : Mark} {f : Sheet}
 
 private theorem sheet (test : Sheet → Bool) (pass : a.visit s test) :
@@ -302,7 +364,7 @@ private theorem retire (closed : Closed w xs ys) (pass : audit w xs a.dates a.ru
     exact Nat.le_trans (pass.2 _ endState) (Nat.le_trans now (clock_lower w s l))
 
 private theorem stable (closed : Closed w xs ys) (clear : Clear w xs)
-    (pass : a.complete w xs) (h : a.protects s) (l : List Action)
+    (pass : a.complete w xs moves) (h : a.protects s) (l : List Action)
     (terminal : (l.foldl (motion w).step s).locked = true) :
     a.protects (l.foldl (motion w).step s) := by
   induction l generalizing s with
@@ -322,7 +384,7 @@ private theorem stable (closed : Closed w xs ys) (clear : Clear w xs)
         have cur := h.resolve_left late
         rw [if_neg (by simp [lock])] at cur
         obtain ⟨f,hf,clock,m,hm,fit⟩ := cur.resolve_left (by simp [dead])
-        simp only [Schedule.complete,compile_eq,checks_eq] at pass
+        simp only [Schedule.complete,moves.property,checks_eq] at pass
         obtain ⟨gates,frames⟩ := (Bool.and_eq_true ..).mp pass
         obtain ⟨buttons,links⟩ := (Bool.and_eq_true ..).mp (List.all_eq_true.mp frames f hf)
         have mem := ((Bool.and_eq_true ..).mp (List.all_eq_true.mp buttons _ hm)).1
@@ -356,18 +418,18 @@ def Schedule.enter (a : Schedule) (pre : Rows State) (s : State) :=
   a.start s || (!s.done && pre.has s)
 
 def check (w : World) (p : Game) (xs : Rows Target) (cs : List Claim)
-    (pre : Rows State) (a : Schedule) :=
+    (pre : Rows State) (a : Schedule) (moves : Plan w a.dates) :=
   let links := checks (fun s => a.start s ||
     actions.all fun act => a.enter pre ((motion w).step s act).square) 3 pre.states.data
   cs.all (fun c => decide (c.time ≤ a.limit ∧ c.time ≤ a.dates c.z.key)) &&
-  support w xs && a.complete w xs &&
+  support w xs && a.complete w xs moves &&
   (openings p.1).all (fun i => a.enter pre (after w p i).1.square) &&
   links.all Task.get
 
 def Schedule.paid (a : Schedule) (s : State) :=
   s.locked = true → a.limit ≤ s.now.val ∨ a.dates s.target.key ≤ s.now.val
 
-private theorem follows (closed : Closed w xs ys) (clear : Clear w xs) (pass : a.complete w xs)
+private theorem follows (closed : Closed w xs ys) (clear : Clear w xs) (pass : a.complete w xs moves)
     (pre : Rows State) (links : ∀ r ∈ pre.states.data, a.start r = true ∨
       ∀ k ∈ actions, a.enter pre ((motion w).step r k).square)
     (init : a.enter pre s.square) (l : List Action) :
@@ -401,7 +463,7 @@ private theorem follows (closed : Closed w xs ys) (clear : Clear w xs) (pass : a
       · rwa [idle,square_twice]
 
 private theorem lock_bound {p : Game} {cs : List Claim} {pre : Rows State}
-    (ok : check w p xs cs pre a) {z : Target} {k : List Action} {u : Nat}
+    (ok : check w p xs cs pre a moves) {z : Target} {k : List Action} {u : Nat}
     (actual : Allowed w p z k u) : a.limit ≤ u ∨ a.dates z.key ≤ u := by
   simp only [check,checks_eq,Bool.and_eq_true,Bool.or_eq_true,List.all_eq_true,decide_eq_true_eq] at ok
   obtain ⟨⟨⟨⟨_,ground⟩,pass⟩,roots⟩,links⟩ := ok
@@ -424,7 +486,7 @@ private theorem lock_bound {p : Game} {cs : List Claim} {pre : Rows State}
 
 theorem exact_schedule (w : World) (p : Game) (xs : Rows Target) (cs : List Claim)
     (pre : Rows State) (a : Schedule) (done : Exhaustive w p cs)
-    (ok : check w p xs cs pre a) (z : Target) (t : Nat) :
+    {moves : Plan w a.dates} (ok : check w p xs cs pre a moves) (z : Target) (t : Nat) :
     (∃ c ∈ cs, c.z.key = z.key ∧ c.time = t) ↔ ∃ l, search w p z = some (t,l) := by
   apply exact_times w p cs done _ z t
   intro c hc
@@ -456,6 +518,7 @@ def checkWindow (w : World) (p : Game) (xs : Rows Target) (cs : List Claim)
     (pre : Rows State) (a : Schedule) (deadline : Nat) :=
   checkClaims w p cs deadline &&
     check w p xs cs pre {a with limit := deadline+1, dates := due deadline cs}
+      (prepare w xs (due deadline cs))
 
 theorem exact_window (w : World) (p : Game) (xs : Rows Target) (cs : List Claim)
     (pre : Rows State) (a : Schedule) (deadline : Nat)

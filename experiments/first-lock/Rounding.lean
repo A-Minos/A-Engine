@@ -61,10 +61,10 @@ private theorem encode (n : Int) (e k : Nat) (he : e ≤ 1054) (hk : k ≤ 2*hid
       simp [hk0]
     · rfl
 
-private theorem widths (x p : Nat) (hi : x < 2^(p+52)) :
+private theorem widths (x p : Nat) (hi : x < 2^(p+53)) :
     let e := x.log2-52
     e ≤ p ∧ x / 2^e < 2*hidden ∧ (e > 0 → hidden ≤ x / 2^e) := by
-  have h : x.log2 < p+52 := by
+  have h : x.log2 < p+53 := by
     by_cases zero : x = 0
     · subst x; rw [show (0:Nat).log2 = 0 by decide]; omega
     · exact (Nat.log2_lt zero).mpr hi
@@ -112,7 +112,7 @@ theorem zero_translation (x : Scalar) (small : x.units.natAbs < 2^1106) :
     dsimp only [e]; omega
   have divides : 2^e ∣ x.units.natAbs := by
     rw [mag]; exact Nat.dvd_trans (Nat.pow_dvd_pow _ exp) (Nat.dvd_mul_left ..)
-  obtain ⟨size,bound,normal⟩ := widths x.units.natAbs 1054 small
+  obtain ⟨size,bound,normal⟩ := widths x.units.natAbs 1054 (Nat.lt_trans small (by decide))
   have exactBits := encode x.units e (x.units.natAbs / 2^e) size (Nat.le_of_lt bound) normal
   have pos := Nat.pow_pos (n:=e) (by decide : 0 < 2)
   change (round (x.units + (int 0).units) 1).units = x.units
@@ -143,7 +143,7 @@ private theorem enclose (m d k : Nat) (hd : d > 0) (low : m/d ≤ k)
     rw [exactQ (Nat.mul_mod_left ..), Nat.mul_div_cancel _ hd]; exact Nat.le_refl _
 
 private theorem grid (p : Nat) (hp : p ≤ 1054) (n : Int) (d : Nat) (hd : 0 < d)
-    (bound : n.natAbs / d < 2^(p+52)) :
+    (bound : n.natAbs / d < 2^(p+53)) :
     ∃ v : Nat, (round n d).units = (if n < 0 then -Int.ofNat v else Int.ofNat v) ∧
       ∀ a : Nat, (a*2^p*d ≤ n.natAbs → a*2^p ≤ v) ∧
                  (n.natAbs ≤ a*2^p*d → v ≤ a*2^p) := by
@@ -192,10 +192,10 @@ private theorem signed_grid (quantum : Nat) (positive : 0 < quantum) (m v d : Na
     have neg' := Int.mul_neg_of_neg_of_pos neg (show (0:Int) < d by omega)
     omega
 
--- Any grid coarser than the binary64 spacing at this magnitude works.
--- Raw heights use a finer grid than heights scaled by a million.
-theorem round_lattice (p : Nat) (hp : p ≤ 1054) (n : Int) (d : Nat) (a b : Int) (hd : 0 < d)
-    (bound : n.natAbs < 2^(p+52)*d) (lo : a*↑(2^p:Nat)*d ≤ n) (hi : n ≤ b*↑(2^p:Nat)*d) :
+-- The binade with log₂ = p+52 still has spacing 2^p. This last
+-- binade matters when a high subrow is multiplied by a million.
+theorem round_lattice_sharp (p : Nat) (hp : p ≤ 1054) (n : Int) (d : Nat) (a b : Int) (hd : 0 < d)
+    (bound : n.natAbs < 2^(p+53)*d) (lo : a*↑(2^p:Nat)*d ≤ n) (hi : n ≤ b*↑(2^p:Nat)*d) :
     a*↑(2^p:Nat) ≤ (round n d).units ∧ (round n d).units ≤ b*↑(2^p:Nat) := by
   obtain ⟨v,val,fit⟩ := grid p hp n d hd ((Nat.div_lt_iff_lt_mul hd).mpr bound)
   have h := signed_grid _ (Nat.pow_pos (by decide : 0 < 2)) _ _ _ hd fit
@@ -210,6 +210,12 @@ theorem round_lattice (p : Nat) (hp : p ≤ 1054) (n : Int) (d : Nat) (a b : Int
   · have l := (h a).1
     have u := (h b).2
     omega
+
+theorem round_lattice (p : Nat) (hp : p ≤ 1054) (n : Int) (d : Nat) (a b : Int) (hd : 0 < d)
+    (bound : n.natAbs < 2^(p+52)*d) (lo : a*↑(2^p:Nat)*d ≤ n) (hi : n ≤ b*↑(2^p:Nat)*d) :
+    a*↑(2^p:Nat) ≤ (round n d).units ∧ (round n d).units ≤ b*↑(2^p:Nat) :=
+  round_lattice_sharp p hp n d a b hd (Nat.lt_of_lt_of_le bound
+    (Nat.mul_le_mul_right _ (Nat.pow_le_pow_right (by decide) (by omega)))) lo hi
 
 theorem round_interval (n : Int) (d : Nat) (a b : Int) (hd : 0 < d)
     (bound : n.natAbs < 2^1106*d) (lo : a*quantum*d ≤ n) (hi : n ≤ b*quantum*d) :
@@ -250,7 +256,8 @@ theorem round_lower (n : Int) (d a : Nat) (hd : 0 < d) (ha : a ≤ 2^40)
   by_cases big : 2^1106 ≤ n.natAbs/d
   · apply Int.le_trans _ (huge n d pos big)
     simp only [quantum,Nat.reducePow] at ha ⊢;omega
-  · obtain ⟨v,val,fit⟩ := grid 1054 (by decide) n d hd (by omega)
+  · obtain ⟨v,val,fit⟩ := grid 1054 (by decide) n d hd
+      (Nat.lt_trans (Nat.lt_of_not_ge big) (by decide))
     have ok := (signed_grid quantum (by decide) _ _ _ hd fit a).1 (by omega)
     rw [val,if_neg (by omega)]; exact ok
 

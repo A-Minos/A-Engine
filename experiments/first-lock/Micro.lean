@@ -99,7 +99,7 @@ theorem Near.inside {y : Scalar} {r i : Int} (h : Near y ((r-1)*1000000+i))
   have t := h.tight
   constructor <;> simp [pad,scale,quantum,fine] at t ⊢ <;> omega
 
-private theorem unscale (r i : Int) (l : -200 ≤ r) (u : r ≤ 201)
+theorem Near.unscale (r i : Int) (l : -200 ≤ r) (u : r ≤ 201)
     (lo : 0 ≤ i) (hi : i < 1000000) :
     let q := int ((r-1)*1000000+i) / 1000000
     Near (if q.isInt then q+frac 1 1000000 else q) ((r-1)*1000000+max 1 i) := by
@@ -146,7 +146,7 @@ private theorem normalized (y : Scalar) (low : -64*(scale:Int) ≤ y.units)
   have l : -80 ≤ r ∧ r ≤ 80 := by dsimp only [r];omega
   have k : 0 ≤ i ∧ i < 1000000 := by dsimp only [i];omega
   refine ⟨r,max 1 i,l.1,l.2,by omega,by omega,?_⟩
-  have step := unscale r i (by omega) (by omega) k.1 k.2
+  have step := Near.unscale r i (by omega) (by omega) k.1 k.2
   rw [show (r-1)*1000000+i = m by dsimp only [r,i];omega] at step
   exact step
 
@@ -250,13 +250,13 @@ theorem Phase.step {b : Body} {i k : Int} {d : Scalar} (h : Phase b i wide)
   unfold next
   by_cases small : i+k < 1000000
   · simp only [small, if_true]
-    have z := unscale b.pose.row (i+k) (by omega) (by omega) (by omega) small
+    have z := Near.unscale b.pose.row (i+k) (by omega) (by omega) (by omega) small
     rw [show max 1 (i+k) = i+k by omega] at z
     rw [Int.add_assoc]
     exact z
   · simp only [small, if_false]
     rw [show (b.pose.row-1)*1000000+i+k = (b.pose.row+1-1)*1000000+(i+k-1000000) by omega]
-    exact unscale (b.pose.row+1) (i+k-1000000) (by omega) (by omega) (by omega) (by omega)
+    exact Near.unscale (b.pose.row+1) (i+k-1000000) (by omega) (by omega) (by omega) (by omega)
 
 theorem Phase.fall {b c : Body} {i a z : Int} {d : Scalar} (h : Phase b i wide)
     (w : World) (height : -3 ≤ signed b.pose.y) (l : 0 < d) (u : d ≤ 1)
@@ -318,7 +318,8 @@ theorem Phase.turn {b : Body} {i : Int} (h : Phase b i wide) (w : World) (r : Ro
     simp only [dy,coordVal];omega
   have after := before.translate (by omega) (by omega) dy span.1 span.2
   refine ⟨lo,hi,(interior_turn w b h.inside r q n ok).1,?_⟩
-  simp only [Body.turn,(after_delay _).1,(after_delay _).2.2]
+  simp only [Body.turn,(after_delay _).1,(after_delay _).2.2,h.inside.cell.2.2,
+    Bool.and_false,Bool.false_eq_true,if_false]
   change Near (raw+int dy) ((q.row-1)*1000000+j) wide
   rwa [row]
 

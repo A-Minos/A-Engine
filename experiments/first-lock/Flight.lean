@@ -135,7 +135,7 @@ private theorem turned (w : World) (a : Stage) (s : State) (h : Fits a s) (hi : 
     (r : Rotation) (hs : horizontal w a s.body.pose r) :
     (rotate w s r).locked = s.locked ∧ Fits a (rotate w s r) := by
   simp only [horizontal] at hs
-  unfold rotate
+  simp only [rotate,hi.kick]
   split
   · exact ⟨rfl,h⟩
   · rename_i p test he
@@ -143,7 +143,8 @@ private theorem turned (w : World) (a : Stage) (s : State) (h : Fits a s) (hi : 
     dsimp only at hs
     obtain ⟨same,kick⟩ := of_decide_eq_true hs
     refine ⟨rfl,h.1,h.2.1,h.2.2.1,?_⟩
-    simp only [Body.turn,(after_delay _).2.2,same,Int.sub_self]
+    simp only [Body.turn,(after_delay _).2.2,same,Int.sub_self,(Inside.cell hi).2.2,
+      Bool.and_false,Bool.false_eq_true,if_false]
     split
     · rename_i used
       rw [(Inside.cell hi).1]

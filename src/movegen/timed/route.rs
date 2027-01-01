@@ -6,33 +6,50 @@ use InputKey::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Command {
     Tap(InputKey),
+    Pairs([InputKey; 2], u8),
     SoftDown,
     SoftUp,
 }
 use Command::*;
 
 #[cfg(test)]
-impl Serialize for Command {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Tap(MoveLeft) => "moveLeft",
-            Tap(MoveRight) => "moveRight",
-            Tap(RotateCw) => "rotateCW",
-            Tap(RotateCcw) => "rotateCCW",
-            Tap(Rotate180) => "rotate180",
-            Tap(Hold) => "hold",
-            Tap(HardDrop) => "hardDrop",
-            Tap(SoftDrop) => "softDrop",
-            SoftDown => "+softDrop",
-            SoftUp => "-softDrop",
-        })
+pub(super) fn export(keys: Keys) -> Vec<(u16, &'static str)> {
+    let name = |key| match key {
+        MoveLeft => "moveLeft",
+        MoveRight => "moveRight",
+        RotateCw => "rotateCW",
+        RotateCcw => "rotateCCW",
+        Rotate180 => "rotate180",
+        Hold => "hold",
+        HardDrop => "hardDrop",
+        SoftDrop => "softDrop",
+    };
+    let mut expanded = Vec::new();
+    for (beat, command) in keys {
+        match command {
+            Tap(key) => expanded.push((beat, name(key))),
+            Pairs(pair, n) => {
+                for _ in 0..n {
+                    expanded.extend(pair.map(|key| (beat, name(key))));
+                }
+            }
+            SoftDown => expanded.push((beat, "+softDrop")),
+            SoftUp => expanded.push((beat, "-softDrop")),
+        }
     }
+    expanded
 }
 
 type Keys = Vec<(u16, Command)>;
 
 mod alternatives;
-pub(super) use alternatives::Alternatives;
+use alternatives::Alternatives;
+
+#[derive(Default)]
+pub(super) struct Routes {
+    failed: Vec<bool>,
+    alternatives: Option<Box<Alternatives>>,
+}
 
 pub(crate) const fn rotation_key(from: u8, to: u8) -> InputKey {
     match (to + 4 - from) % 4 {
@@ -53,9 +70,16 @@ impl Step {
     fn required_y(self, mut clock: Clock, beat: u16, sdf: u8) -> f64 {
         let mut raw_y =
             height_origin(self.pose.piece) - f64::from(self.pose.y) - 1.0 + self.min_phase;
-        for _ in beat..self.beat {
-            raw_y -= envelope::max_distance(clock.gravity, sdf);
-            clock.advance(1);
+        if u64::from(self.beat - beat) * 5 <= clock.stable_ticks() {
+            let step = envelope::max_distance(clock.gravity, sdf);
+            for _ in beat..self.beat {
+                raw_y -= step;
+            }
+        } else {
+            for _ in beat..self.beat {
+                raw_y -= envelope::max_distance(clock.gravity, sdf);
+                clock.advance(1);
+            }
         }
         raw_y
     }
@@ -85,62 +109,107 @@ impl Step {
 }
 
 impl MenuSearch {
-    // On the first cut there is no flight to schedule. A change of
-    // height without a turn is a slam on a shift or on Hold.
-    pub(super) fn taps(&self, hold: bool, mut i: usize, keys: &mut Keys) {
-        keys.clear();
-        keys.push((0, Tap(HardDrop)));
-        loop {
-            let node = self.nodes[i];
-            let (key, slam) = match node.parent {
-                Parent::From(parent) => {
-                    i = parent;
-                    let from = self.nodes[i].pose;
-                    if from.rot != node.pose.rot {
-                        (rotation_key(from.rot, node.pose.rot), false)
-                    } else {
-                        let key = if from.x < node.pose.x {
-                            MoveRight
-                        } else {
-                            MoveLeft
-                        };
-                        (key, from.y != node.pose.y)
-                    }
-                }
-                Parent::HoldSlam => (Hold, true),
-                Parent::Spawn if hold => (Hold, false),
-                Parent::Spawn => break,
-                Parent::Air => unreachable!(),
-            };
-            if slam {
-                keys.extend([(0, SoftUp), (0, Tap(key)), (0, SoftDown)]);
-            } else {
-                keys.push((0, Tap(key)));
-            }
-            if key == Hold {
+    // Recover just the taps on the final cut and the pose they start
+    // from. On cut zero this is the entire approach, including Hold.
+    fn walk_taps(&self, hold: bool, i: usize, mut emit: impl FnMut(InputKey, bool)) -> PieceState {
+        let mut node = &self.nodes[i];
+        while let Parent::From(parent) = node.parent {
+            let from = &self.nodes[parent];
+            if from.beat != node.beat {
                 break;
             }
+            if from.pose.rot != node.pose.rot {
+                emit(rotation_key(from.pose.rot, node.pose.rot), false);
+            } else {
+                let key = if from.pose.x < node.pose.x {
+                    MoveRight
+                } else {
+                    MoveLeft
+                };
+                emit(key, from.pose.y != node.pose.y);
+            }
+            node = from;
         }
-        keys.reverse();
+        match node.parent {
+            Parent::HoldSlam => emit(Hold, true),
+            Parent::Spawn if hold => emit(Hold, false),
+            _ => {}
+        }
+        node.pose
     }
 
-    // The first geometric predecessor may require a rotation in a narrow
-    // shaft. Try other final edges before opening up the whole prefix.
-    pub(super) fn route(
+    pub(super) fn taps(&self, hold: bool, i: usize, keys: &mut Keys) -> PieceState {
+        keys.clear();
+        let beat = self.nodes[i].beat;
+        let pose = self.walk_taps(hold, i, |key, slam| {
+            if slam {
+                keys.extend([(beat, SoftUp), (beat, Tap(key)), (beat, SoftDown)]);
+            } else {
+                keys.push((beat, Tap(key)));
+            }
+        });
+        keys.reverse();
+        pose
+    }
+
+    // Each tap shares the opening timestamp. Append its edges backwards
+    // while following the parents; leave any initial releases in place.
+    #[inline]
+    pub(super) fn opening(&self, input: &Input, i: usize, inputs: &mut Vec<InputEvent>) {
+        use crate::realtime::KeyEdge::*;
+        let start = inputs.len();
+        let at = input.clock.now;
+        let event = |key, edge| InputEvent { at, key, edge };
+        self.walk_taps(input.hold, i, |key, slam| {
+            let up = event(key, Up);
+            let down = event(key, Down);
+            if slam {
+                inputs.extend_from_slice(&[event(SoftDrop, Up), up, down, event(SoftDrop, Down)]);
+            } else {
+                inputs.extend_from_slice(&[up, down]);
+            }
+        });
+        inputs[start..].reverse();
+    }
+
+    // The standalone planner has to recover each requested path itself.
+    // The first-lock search can instead resolve misses jointly.
+    pub(super) fn route(&self, input: &Input, goal: &Landing, routes: &mut Routes) -> Option<Keys> {
+        self.candidate(input, goal, &mut routes.failed, false)
+            .or_else(|| {
+                routes
+                    .alternatives
+                    .get_or_insert_with(|| Box::new(Alternatives::new(self, input)))
+                    .route(input, goal)
+            })
+    }
+
+    pub(super) fn candidate(
         &self,
         input: &Input,
         goal: &Landing,
-        alternatives: &mut Option<Box<Alternatives>>,
+        failed: &mut Vec<bool>,
+        greedy: bool,
     ) -> Option<Keys> {
         if goal.beat == 0 {
             let mut keys = Vec::with_capacity(10);
             self.taps(input.hold, goal.node, &mut keys);
+            keys.push((0, Tap(HardDrop)));
             return Some(keys);
         }
         let board = &input.board;
-        let trace = |mut i: usize, last: Option<PieceState>| {
-            let mut steps = Vec::new();
+        // Taps after the final descent cost no time or phase. If this
+        // particular prefix cannot reach the cut, changing those taps
+        // cannot repair it. Other entries into the same pose remain live.
+        let trace = |mut i: usize, last: Option<PieceState>, failed: &mut Vec<bool>| {
+            let mut entry = i;
+            let mut steps = Vec::with_capacity(12);
             let mut remaining = goal.beat;
+            let mut air_exit = None;
+            // On an uncharged finite flight the first segment already
+            // tries the opening pairs. Priming separately can change a
+            // phase reset before takeoff or survive a slam as immunity.
+            let mut prime = input.sdf == 41 || !input.hold && input.fall.turns != 0;
             if let Some(pose) = last {
                 steps.push(Step {
                     pose,
@@ -150,10 +219,28 @@ impl MenuSearch {
             }
             loop {
                 let node = self.nodes[i];
+                if node.beat == goal.beat {
+                    if failed.get(i) == Some(&true) {
+                        return None;
+                    }
+                    entry = i;
+                }
                 match node.parent {
                     Parent::Spawn | Parent::HoldSlam => {
-                        return compile(input, goal, node, &steps, false)
-                            .or_else(|| compile(input, goal, node, &steps, true));
+                        let mut keys = compile(input, goal, node, &steps, false, greedy);
+                        if keys.is_none() && prime {
+                            keys = compile(input, goal, node, &steps, true, greedy);
+                        }
+                        if keys.is_none()
+                            && let Some(k) = air_exit
+                        {
+                            keys = slide_in(input, goal, node, &mut steps, k, greedy);
+                        }
+                        if keys.is_none() {
+                            failed.resize(self.nodes.len(), false);
+                            failed[entry] = true;
+                        }
+                        return keys;
                     }
                     Parent::From(parent) => i = parent,
                     Parent::Air => {
@@ -183,46 +270,88 @@ impl MenuSearch {
                 let min_phase = steps
                     .last()
                     .map_or(0.0, |s| s.required_before(input, node.pose, beat));
+                if min_phase > 0. && input.sdf != 41 && matches!(node.parent, Parent::Air) {
+                    air_exit = Some(steps.len());
+                }
                 steps.push(Step {
                     pose: node.pose,
                     beat,
                     min_phase,
                 });
+                if beat == 0 {
+                    let from = self.nodes[i].pose;
+                    let via = PieceState {
+                        x: node.pose.x,
+                        ..from
+                    };
+                    // A horizontal kick can erase the fraction needed by
+                    // the first flight. Shift first and turn in place if
+                    // the intermediate pose fits and the shift won't slam.
+                    if min_phase > 0.1 + ROUNDING
+                        && from.rot != node.pose.rot
+                        && from.y == node.pose.y
+                        && from.x.abs_diff(node.pose.x) == 1
+                        && input.clock.gravity < 20.
+                        && !board.collides_active(&via)
+                    {
+                        steps.push(Step {
+                            pose: via,
+                            beat,
+                            min_phase,
+                        });
+                    } else {
+                        prime |= from.y != node.pose.y
+                            || from.rot != node.pose.rot && from.x != node.pose.x;
+                    }
+                }
             }
         };
-        if let Some(keys) = trace(goal.node, None) {
-            return Some(keys);
+        let first = trace(goal.node, None, failed);
+        if greedy || first.is_some() {
+            return first;
         }
+        // Later arrivals on the same layer can carry more phase than the
+        // first chain. Try those before revisiting the earliest entries.
+        let map = CollisionMap::new(board, input.spawn.piece);
         for (i, node) in self
             .nodes
             .iter()
             .enumerate()
+            .rev()
+            .take_while(|(_, n)| n.beat >= goal.beat)
             .filter(|(_, n)| n.beat == goal.beat)
         {
-            let shifts = [-1, 1]
-                .into_iter()
-                .filter_map(|dx| shift(board, node.pose, dx).map(|p| (p, Spin::None)));
+            if !failed.is_empty() {
+                if let Parent::From(parent) = node.parent
+                    && self.nodes[parent].beat == node.beat
+                    && failed[parent]
+                {
+                    failed[i] = true;
+                }
+                if failed[i] {
+                    continue;
+                }
+            }
+            let shifts = [-1, 1].into_iter().filter_map(|dx| {
+                let p = node.pose.offset(dx, 0);
+                (goal.key.1 == Spin::None && !map.collides(&p)).then_some((p, Spin::None))
+            });
             let rotations = rotation_targets(node.pose.rot)
                 .into_iter()
-                .filter_map(|to| rotate(board, node.pose, to).map(|r| (r.state, r.spin)));
+                .filter_map(|to| map.rotate(board, node.pose, to).map(|r| (r.state, r.spin)));
             for (pose, spin) in shifts.chain(rotations) {
                 let landed = PieceState {
-                    y: drop_y(board, &pose),
+                    y: map.drop_y(&pose),
                     ..pose
                 };
                 if output_key(&landed, spin) == goal.key
-                    && let Some(keys) = trace(i, Some(pose))
+                    && let Some(keys) = trace(i, Some(pose), failed)
                 {
                     return Some(keys);
                 }
             }
         }
-        if input.sdf != 41 {
-            return None;
-        }
-        alternatives
-            .get_or_insert_with(|| Box::new(Alternatives::new(self, input)))
-            .route(input, goal)
+        None
     }
 }
 
@@ -267,13 +396,13 @@ pub(crate) fn charge_site(
     board: &Board,
     pose: PieceState,
     allow_kick: bool,
-) -> Option<(i8, u8, [InputKey; 2])> {
+) -> Option<(i8, [InputKey; 2])> {
     [0, -1, 1].into_iter().find_map(|dx| {
         let site = pose.offset(dx, 0);
         if dx != 0 && board.collides_active(&site) {
             return None;
         }
-        charge_pair(board, site, allow_kick).map(|(rot, pair)| (dx, rot, pair))
+        charge_pair(board, site, allow_kick).map(|(_, pair)| (dx, pair))
     })
 }
 
@@ -329,7 +458,7 @@ struct Route<'a> {
     sdf: u8,
     deadline: u16,
     keys: Keys,
-    failed: std::collections::HashSet<Cut>,
+    failed: Option<std::collections::HashSet<Cut>>,
 }
 
 struct Descent<'a> {
@@ -351,12 +480,41 @@ impl Route<'_> {
         let target = flight.exit.pose;
         let end = flight.exit.beat;
         let goal_y = height_origin(target.piece) - f64::from(target.y);
+        let rows = goal_y - fall.raw_y.ceil();
         let required = flight.exit.required_y(clock, t, self.sdf);
-        let best_y = cycles.iter().fold(fall.raw_y, |y, c| {
-            y.max(c.raw_y + (fall.raw_y.floor() - c.raw_y.floor()))
-        });
+        let phase = |c: &Cycle| c.raw_y + (fall.raw_y.floor() - c.raw_y.floor());
+        let (least_y, best_y) = cycles
+            .iter()
+            .map(phase)
+            .fold((fall.raw_y, fall.raw_y), |(low, high), y| {
+                (low.min(y), high.max(y))
+            });
         if best_y <= required {
             return false;
+        }
+        if flight.landing && self.sdf != 41 && flight.exit.min_phase > 0. {
+            // Through .25G, even two beats earn only one soft minimum
+            // when left uncut. A tight flight must take every soft cut
+            // and use the fractional part of the last step before contact.
+            let mut last = clock;
+            last.advance(end - t - 1);
+            let soft = 0.05 * f64::from(self.sdf);
+            let fraction = (soft + 1.65).fract();
+            let error = f64::from(end - t) * ROUNDING;
+            if last.gravity <= 0.25
+                && best_y - required < (soft - last.gravity / 10.).min(fraction) - error
+            {
+                // Every soft cut adds a multiple of .05. The gap to the
+                // next grid point bounds how much phase can survive the
+                // last crossing, including a possible pre-kick charge.
+                let short = |y: f64| {
+                    let gap = ((y - error) * 20.).ceil() / 20. - y;
+                    fraction - gap + error < flight.exit.min_phase
+                };
+                if short(fall.raw_y) && cycles.iter().all(|c| short(c.raw_y)) {
+                    return false;
+                }
+            }
         }
         let sub = (clock.now.ticks() % 50 / 5) as u16;
         let limit = (end - t).min(10 - sub);
@@ -365,7 +523,7 @@ impl Route<'_> {
         // On a restored piece two charges can give identical speed but
         // leave different answers to whether the next kick resets phase.
         let boosted_kick = fall.turns > 30 && fall.total <= 30;
-        let max_reps = if cycles.is_empty() { 0 } else { 64 };
+        let max_reps: u8 = if cycles.is_empty() { 0 } else { 64 };
         let odd_limit = if cycles.iter().any(|c| c.split.is_some()) {
             max_reps
         } else {
@@ -382,28 +540,48 @@ impl Route<'_> {
             // A single long cut loses the finite SDF minimum of the
             // intermediate beats. Reject it before simulating each charge.
             // Only the first whole step and final fraction can round up.
-            let need = if later == 0 { goal_y - 1.0 } else { earliest } - best_y - 2.0 * ROUNDING;
+            // Even the last segment of this flight has to leave enough
+            // fractional height for the flight after the next set of taps.
+            let need = earliest - best_y - 2.0 * ROUNDING;
             let base = clock.gravity * frames;
             let finite = self.sdf != 41;
-            let fast = if finite {
-                base.max(0.05) * f64::from(self.sdf)
-            } else {
-                base
-            };
+            let soft = base.max(0.05) * f64::from(self.sdf);
+            // Only support can clip a fall. If even the least advanced
+            // phase overshoots the exit without boost, try natural fall
+            // directly. Allow for rounding just as at the lower bound.
+            let try_soft = finite && (flight.landing || least_y + soft <= goal_y + 2.0 * ROUNDING);
+            let fast = if try_soft { soft } else { base };
             if fast + 0.5 * frames * 33.0 < need {
                 continue;
             }
-            let counts = (0..=max_reps).step_by(2).chain((1..odd_limit).step_by(2));
-            for (soft, n) in [finite, false]
+            // Before the deadline prefer fast cuts. At the deadline try
+            // the shortest charge first. Beyond turn 30 each extra turn
+            // contributes half a row per frame. Truncate the inverse to
+            // keep the boundary turn for the exact floating-point check.
+            let last = t + dt == self.deadline;
+            let min = if fast < need {
+                (30 + ((need - fast) / (0.5 * frames)) as u8).saturating_sub(fall.turns)
+            } else if fast < earliest - fall.raw_y - 2.0 * ROUNDING {
+                // A better pre-kick phase only becomes available once
+                // some cycle reaches immunity, or the fall gets boost.
+                31u8.saturating_sub(cycles.iter().map(|c| c.total).fold(fall.turns, u8::max))
+            } else {
+                0
+            };
+            let (lo, hi) = if last {
+                (min, max_reps)
+            } else {
+                (0, max_reps.saturating_sub(min))
+            };
+            let counts = (((lo + 1) & !1)..=hi)
+                .step_by(2)
+                .chain(((lo | 1)..=hi.min(odd_limit)).step_by(2));
+            for (soft, n) in [try_soft, false]
                 .into_iter()
-                .take(if self.sdf == 41 { 1 } else { 2 })
+                .take(if try_soft { 2 } else { 1 })
                 .flat_map(|soft| counts.clone().map(move |n| (soft, n)))
             {
-                let reps = if t + dt == self.deadline {
-                    n
-                } else {
-                    max_reps - n
-                };
+                let reps = if last { n } else { max_reps - n };
                 let mut charged = fall;
                 charged.rotate(reps);
                 let distance = if soft { fast } else { base }
@@ -413,7 +591,6 @@ impl Route<'_> {
                 }
                 // In the air the last step may be fractional. On support
                 // that same attempt would force a lock before the next tap.
-                let rows = goal_y - fall.raw_y.ceil();
                 let distance = if flight.landing
                     && self.sdf != 41
                     && later == 0
@@ -441,7 +618,7 @@ impl Route<'_> {
                         && c.total + reps > 30
                     {
                         // Charging before a kick can preserve the earlier phase.
-                        next.raw_y = c.raw_y + (fall.raw_y.floor() - c.raw_y.floor());
+                        next.raw_y = phase(c);
                     }
                     if previous == Some(next.raw_y) {
                         continue;
@@ -451,12 +628,31 @@ impl Route<'_> {
                         next.resets = (next.resets + 2).min(31);
                     }
                     let y = next.descend(target.piece, distance);
-                    if (later == 0 && y != target.y)
-                        || (later != 0 && (y <= target.y || next.raw_y <= earliest))
+                    if next.raw_y <= earliest
+                        || (later == 0 && y != target.y)
+                        || (later != 0 && y <= target.y)
                     {
                         continue;
                     }
+                    // Append in-place charges and soft edges in order. A
+                    // soft release also creates the next integration cut.
+                    let pending = match cycle {
+                        Some(c) if c.at == insert && c.dx == 0 => {
+                            self.keys.push((t, Pairs(c.pair, reps / 2)));
+                            None
+                        }
+                        _ => cycle,
+                    };
+                    if soft {
+                        self.keys.extend([(t, SoftDown), (t + dt, SoftUp)]);
+                    } else if needs_cut && cycle.is_none() {
+                        self.keys.extend([(t, SoftDown), (t, SoftUp)]);
+                    }
                     if !self.resume(flight, t + dt, after, next, y) {
+                        self.keys.truncate(insert);
+                        if self.failed.is_none() {
+                            return false;
+                        }
                         // Keep alternative phases for setting up the last
                         // tap and fall. Earlier in a finite flight, try one
                         // charge per cut length and leave other phases to
@@ -466,31 +662,21 @@ impl Route<'_> {
                         }
                         continue;
                     }
-                    // Insert on unwind so failed cuts never alter the tape.
-                    if soft {
-                        self.keys
-                            .splice(insert..insert, [(t, SoftDown), (t + dt, SoftUp)]);
-                    }
-                    if let Some(c) = cycle {
+                    if let Some(c) = pending {
                         let split = if odd { c.split } else { None };
                         let replace = usize::from(odd);
                         let shift =
                             |dx| (dx != 0).then_some(if dx < 0 { MoveLeft } else { MoveRight });
-                        let turns = c.pair.into_iter().cycle().take(usize::from(reps) - replace);
                         self.keys.splice(
                             c.at..c.at + replace,
                             shift(c.dx)
+                                .map(Tap)
                                 .into_iter()
-                                .chain(turns)
-                                .chain(shift(-c.dx))
-                                .chain(split.into_iter().flatten())
-                                .map(|key| (t, Tap(key))),
+                                .chain((reps >= 2).then_some(Pairs(c.pair, reps / 2)))
+                                .chain(shift(-c.dx).map(Tap))
+                                .chain(split.into_iter().flatten().map(Tap))
+                                .map(|command| (t, command)),
                         );
-                    } else if needs_cut && !soft {
-                        // A zero-duration tap creates an integration boundary
-                        // without holding soft drop during the fall.
-                        self.keys
-                            .splice(insert..insert, [(t, SoftDown), (t, SoftUp)]);
                     }
                     return true;
                 }
@@ -517,7 +703,11 @@ impl Route<'_> {
             resets: fall.resets,
             total: fall.total,
         };
-        if self.failed.contains(&state) {
+        if self
+            .failed
+            .as_ref()
+            .is_some_and(|failed| failed.contains(&state))
+        {
             return false;
         }
         let mark = self.keys.len();
@@ -532,7 +722,7 @@ impl Route<'_> {
                 },
                 fall.total > 30,
             )
-            .map(|(dx, _, pair)| Cycle {
+            .map(|(dx, pair)| Cycle {
                 at: mark,
                 dx,
                 pair,
@@ -544,7 +734,9 @@ impl Route<'_> {
         };
         if !ok {
             self.keys.truncate(mark);
-            self.failed.insert(state);
+            if let Some(failed) = &mut self.failed {
+                failed.insert(state);
+            }
         }
         ok
     }
@@ -558,7 +750,7 @@ impl Route<'_> {
         mut fall: FallState,
         mut prime: bool,
     ) -> bool {
-        let mut cycles = Vec::new();
+        let mut cycles = smallvec::SmallVec::<[Cycle; 6]>::new();
         while let Some((&exit, tail)) = steps.split_last() {
             steps = tail;
             let Step {
@@ -570,8 +762,7 @@ impl Route<'_> {
                 && let Some((_, pair)) = charge_pair(self.board, pose, fall.total > 30)
             {
                 if prime {
-                    self.keys
-                        .extend(pair.into_iter().cycle().take(32).map(|key| (t, Tap(key))));
+                    self.keys.push((t, Pairs(pair, 16)));
                     fall.rotate(32);
                     prime = false;
                 }
@@ -645,13 +836,61 @@ impl Route<'_> {
     }
 }
 
-fn compile(input: &Input, goal: &Landing, root: Node, steps: &[Step], prime: bool) -> Option<Keys> {
+// Contact can clip the phase needed after the next kick. In the open
+// band, fall beside the support instead and slide back on the same cut.
+fn slide_in(
+    input: &Input,
+    goal: &Landing,
+    root: Node,
+    steps: &mut Vec<Step>,
+    k: usize,
+    greedy: bool,
+) -> Option<Keys> {
+    let exit = steps[k];
+    if !input.board.collides_active(&exit.pose.offset(0, -1)) {
+        return None;
+    }
+    let map = CollisionMap::new(&input.board, input.spawn.piece);
+    for dx in [-1, 1] {
+        let side = exit.pose.offset(dx, 0);
+        let top = PieceState {
+            y: input.spawn.y,
+            ..side
+        };
+        if map.collides(&top) || map.drop_y(&top) >= side.y {
+            continue;
+        }
+        steps.insert(k + 1, Step { pose: side, ..exit });
+        steps.insert(
+            k + 2,
+            Step {
+                pose: top,
+                beat: 0,
+                min_phase: 0.,
+            },
+        );
+        if let Some(keys) = compile(input, goal, root, steps, false, greedy) {
+            return Some(keys);
+        }
+        steps.drain(k + 1..k + 3);
+    }
+    None
+}
+
+fn compile(
+    input: &Input,
+    goal: &Landing,
+    root: Node,
+    steps: &[Step],
+    prime: bool,
+    greedy: bool,
+) -> Option<Keys> {
     let mut route = Route {
         board: &input.board,
         sdf: input.sdf,
         deadline: goal.beat,
-        keys: Vec::with_capacity(steps.len() + 4),
-        failed: Default::default(),
+        keys: Vec::with_capacity(steps.len() + 3 * usize::from(goal.beat) + 2),
+        failed: (!greedy).then(Default::default),
     };
     let mut fall = input.fall.branch(input.hold, input.spawn);
     if input.hold {

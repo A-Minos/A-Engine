@@ -320,6 +320,33 @@ fn replay() {
         }
         emit(&mut out, &format!("well-{sdf}"), s);
     }
+    // Soft 20G becomes available on beat three. Safety still forbids
+    // a hard drop. Waiting from there to beat six expires the lock delay;
+    // recharging after contact forces the same lock on beat five.
+    let mut cols = [0; 10];
+    cols[3] = wall;
+    cols[4] = 1 << 6;
+    cols[6] = wall;
+    let mut s = position(
+        Piece::O.spawn(),
+        cols,
+        Handling {
+            sdf: 40.,
+            may_20g: true,
+            safelock: true,
+            ..Handling::default()
+        },
+    );
+    s.now = Time::from_frame_subframe(7200, 7);
+    s.gravity = 0.49996;
+    s.falling_y = Some(18.);
+    s.locking = Some(29.75);
+    s.lock_resets = 31;
+    s.rotation_resets = 63;
+    s.total_rotations = 63;
+    s.safe_lock_steps = 7;
+    let end = s.now + a_engine::Duration::from_subframes(6);
+    assert_eq!(solve(&mut out, "window-forced", s, Some(end)), 1);
     // The O needs to cross the open shaft between two windows. Both
     // descents reach the same row, but after frame 7201 a horizontal
     // tap drops the O into the shaft before it can reach the far side.
@@ -343,6 +370,25 @@ fn replay() {
             solve(&mut out, &format!("window-20g-{frame}"), s, Some(end)),
             count
         );
+    }
+    // At 19.99996G the first right tap can leave the O suspended at y=2.
+    // It reaches y=0 on the frame boundary and can cross the slit. At
+    // 20G the same tap slams to y=-1, losing all three exits on the right.
+    for (name, gravity, count) in [
+        ("window-before-20g", 19.99996, 9),
+        ("window-at-20g", 20., 6),
+    ] {
+        let mut s = position(
+            Piece::O.spawn().offset(0, -18),
+            [0, 0, 0, 0, 6, 0, 0, 9, 0, 0],
+            Handling::default(),
+        );
+        s.now = Time::from_frame_subframe(7200, 9);
+        s.gravity = gravity;
+        s.lowest_y = -1;
+        s.safe_lock_steps = 2;
+        let end = s.now + a_engine::Duration::from_subframes(2);
+        assert_eq!(solve(&mut out, name, s, Some(end)), count);
     }
     // On this surface the Mini needs a final turn near the left wall.
     // The third case crosses the effective 20G threshold at frame end.
@@ -460,6 +506,22 @@ fn replay() {
     s.locking = Some(29.95);
     let end = s.now + a_engine::Duration::from_subframes(7);
     assert_eq!(solve(&mut out, "window-air-kick", s, Some(end)), 70);
+
+    // The first fall can reach row 18. Test 4 of the clockwise Z turn
+    // crosses both boundaries to row 16, opening the Mini and the rays
+    // under the shelf. The one-beat closure has 17 direct and 11 late locks.
+    let s = position(
+        Piece::Z.spawn(),
+        [0, 0, 0, 0, (1 << 17) | (1 << 19), 1 << 18, 1 << 16, 0, 0, 0],
+        Handling {
+            sdf: 6.,
+            ..infinite()
+        },
+    );
+    assert_eq!(
+        solve(&mut out, "window-double-kick", s, Some(Time::from_ticks(5))),
+        28
+    );
     // Restored local charge and lifetime rotations are independent.
     // A wall kick can reset the phase after a boosted approach.
     for (piece, cols, sdf, gravity, raw, tick, low, resets, turns, total) in [
@@ -707,12 +769,141 @@ fn hard_cases(out: &mut impl Write) {
         );
         assert_eq!(solve(out, &format!("ledge-{sdf}"), s, None), full);
     }
+    // In these restored games the last safety step expires during the
+    // fall. Some paths lock naturally; the rest still need a hard drop.
+    // The airborne Spin is lost before the first legal hard drop.
+    let handling = Handling {
+        das: 10.,
+        arr: 2.,
+        dcd: 0.,
+        ..infinite()
+    };
+    let mut s = position(
+        PieceState {
+            piece: Piece::S,
+            rot: 2,
+            x: 5,
+            y: 29,
+        },
+        [
+            87862609952,
+            34896675072,
+            68721606692,
+            275146866756,
+            17039363,
+            280246617088,
+            71076806816,
+            67121152,
+            137439379520,
+            1677756416,
+        ],
+        handling,
+    );
+    s.game.observable.hold_used = false;
+    s.game.observable.queue[1] = Piece::S;
+    s.game.observable.last_was_clear = false;
+    s.now = Time::from_ticks(4014695);
+    s.gravity = 19.999997;
+    s.falling_y = Some(8.7);
+    s.lowest_y = 26;
+    s.rotation_resets = 13;
+    s.total_rotations = 67;
+    s.lock_resets = 20;
+    s.locking = Some(29.95);
+    s.safe_lock_steps = 1;
+    s.spin = a_engine::Spin::Full;
+    s.left.held = true;
+    s.left.das = Some(9.99);
+    s.left.arr = Some(1.99);
+    s.last_horizontal = Some(InputKey::MoveLeft);
+    let end = s.now + a_engine::Duration::from_subframes(1);
+    assert_eq!(solve(out, "window-safe-s", s, Some(end)), 220);
+
+    let mut s = position(
+        PieceState {
+            piece: Piece::I,
+            rot: 3,
+            x: 8,
+            y: 11,
+        },
+        [
+            70464585728,
+            536875024,
+            29630848,
+            17179871234,
+            268435456,
+            1208502276,
+            2258633748,
+            8619434112,
+            13438552328,
+            8730575360,
+        ],
+        Handling {
+            sdf: 31.,
+            ..handling
+        },
+    );
+    s.game.observable.hold_used = false;
+    s.game.observable.queue[1] = Piece::S;
+    s.game.observable.last_was_clear = true;
+    s.now = Time::from_ticks(3462670);
+    s.gravity = 9.;
+    s.falling_y = Some(25.96);
+    s.lowest_y = 7;
+    s.rotation_resets = 44;
+    s.total_rotations = 8;
+    s.lock_resets = 25;
+    s.safe_lock_steps = 1;
+    s.spin = a_engine::Spin::Mini;
+    let end = s.now + a_engine::Duration::from_subframes(1);
+    assert_eq!(solve(out, "window-safe-i", s, Some(end)), 147);
+
+    // Dropping to a new low resets the counters. One route back up
+    // stays below the reset cap and opens 17 exits at the 20G boundary.
+    let mut s = position(
+        PieceState {
+            piece: Piece::S,
+            rot: 0,
+            x: 4,
+            y: 19,
+        },
+        [
+            275146875408,
+            5368734720,
+            346021691560,
+            8623506688,
+            278648,
+            1073741824,
+            77326471184,
+            2440,
+            141809484298,
+            274947114562,
+        ],
+        Handling {
+            sdf: 5.,
+            ..handling
+        },
+    );
+    s.now = Time::from_ticks(375045);
+    s.gravity = 19.999997;
+    s.falling_y = Some(18.7088);
+    s.lowest_y = 17;
+    s.rotation_resets = 1;
+    s.total_rotations = 54;
+    s.lock_resets = 25;
+    let end = s.now + a_engine::Duration::from_subframes(1);
+    assert_eq!(solve(out, "window-recharge", s, Some(end)), 52);
+
     // The six narrow gates are independently enumerated by lock-frontier.
     for (k, cols) in frontier_cases::GATES {
         let s = position(k.spawn(), cols, infinite());
         if k == Piece::L {
             // Include the first gravity cut, with later climbs still absent.
             solve(out, "window-climb", s.clone(), Some(Time::from_ticks(5)));
+            // The first 12 late locks arrive on beat 451. The final
+            // seven require beat 453, just beyond this deadline.
+            let end = Time::from_ticks(452 * 5);
+            assert_eq!(solve(out, "window-climb-late", s.clone(), Some(end)), 126);
         }
         emit(out, &format!("climb-{k:?}"), s);
     }

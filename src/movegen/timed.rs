@@ -20,9 +20,9 @@ use {
 };
 
 // Use the same millionths of a row as the client's height accumulator.
-pub(super) const ROW: u32 = 1_000_000;
+pub(crate) const ROW: u32 = 1_000_000;
 const KICK_PHASE: u32 = 100_000;
-const TURN_STEP: u32 = ROW / 20;
+pub(crate) const TURN_STEP: u32 = ROW / 20;
 pub(crate) const ROUNDING: f64 = 0.000002;
 
 // Allow for rounding and the integer nudge even at the end of a slam.
@@ -81,7 +81,7 @@ impl Start {
         let goal = rows as u32 * ROW;
         let boosted_kick = self.kick_resets_phase && self.turns > 30;
         // With a nonzero residue on the .05 grid no cut can hit an
-        // integer. Jump directly to the crossing within this frame.
+        // integer. Jump through as many constant-gravity frames as fit.
         if !boosted_kick
             && sdf != 41
             && flight.gravity <= 0.5
@@ -89,7 +89,7 @@ impl Start {
         {
             let step = (33 + u32::from(sdf)) * TURN_STEP;
             let arrival = (goal - progress) / step + 1;
-            if u64::from(arrival) * 5 <= 50 - flight.now.ticks() % 50 {
+            if u64::from(arrival) * 5 <= flight.stable_ticks() {
                 return (arrival <= u32::from(beats))
                     .then_some((arrival as u16, progress + arrival * step - goal));
             }
@@ -181,7 +181,16 @@ impl Clock {
         }
     }
 
-    fn advance(&mut self, beats: u16) {
+    // The fall ending at the next gravity change still uses this rate.
+    // Only taps at that boundary see the updated gravity.
+    pub(crate) fn stable_ticks(self) -> u64 {
+        let t = self.now.ticks();
+        ((rules::GRAVITY_MARGIN + 1) * 50)
+            .saturating_sub(t)
+            .max(50 - t % 50)
+    }
+
+    pub(crate) fn advance(&mut self, beats: u16) {
         let end = self.now + Duration::from_subframes(beats.into());
         for frame in self.now.logic_frame_floor() + 1..=end.logic_frame_floor() {
             rules::finish_gravity_frame(&mut self.gravity, frame);
@@ -207,7 +216,7 @@ impl Clock {
 
 mod envelope;
 mod route;
-pub(crate) use envelope::Envelope;
+pub(crate) use envelope::{Envelope, OpenBand};
 pub(crate) use route::{charge_pair, charge_site, rotation_key};
 
 #[derive(Clone, Copy)]
@@ -242,44 +251,61 @@ struct MenuSearch {
 
 // Only legal poses reach the queue. A 4×4 origin can extend three cells
 // left or below the board. Keep the per-search phase table within 27 KiB.
-pub(crate) const PHASE_SLOTS: usize = 4 * 13 * 43 * VERDICT_N;
+pub(crate) const POSE_SLOTS: usize = 4 * 13 * 43;
+pub(crate) const PHASE_SLOTS: usize = POSE_SLOTS * VERDICT_N;
 
-pub(crate) fn phase_index(pose: PieceState, spin: Spin) -> usize {
+pub(crate) fn pose_index(pose: PieceState) -> usize {
     let x = (pose.x + 3) as usize;
     let y = (pose.y + 3) as usize;
-    ((pose.rot as usize * 13 + x) * 43 + y) * VERDICT_N + spin as usize
+    (pose.rot as usize * 13 + x) * 43 + y
+}
+
+pub(crate) fn phase_index(pose: PieceState, spin: Spin) -> usize {
+    pose_index(pose) * VERDICT_N + spin as usize
 }
 
 // Keep both optimistic extremes: a faster approach can be worse if it
 // forces an early lock. Below the historical low grant a free reset.
-struct Layer<const CHECK_LOCK: bool> {
-    best: [u32; PHASE_SLOTS],
+struct Layer<const CHECK_LOCK: bool, const N: usize> {
+    // Zero is unseen. A closed label stores MAX - beat, above any phase.
+    best: [u32; N],
     // Before the first fall count lock resets. After it count the fewest
     // new rotations still carried into a possible second landing.
-    cheapest: [u8; PHASE_SLOTS],
+    cheapest: [u8; N],
     low: i8,
     queue: Vec<Node>,
     beat: u16,
 }
 
-impl<const CHECK_LOCK: bool> Layer<CHECK_LOCK> {
+// Keep the three in-place turn probes adjacent to the source label.
+fn label<const N: usize>(pose: PieceState, spin: Spin) -> usize {
+    let cell = (pose.y + 3) as usize * 13 + (pose.x + 3) as usize;
+    let slot = cell * 4 + pose.rot as usize;
+    if N == POSE_SLOTS {
+        slot
+    } else {
+        slot * VERDICT_N + spin as usize
+    }
+}
+
+impl<const CHECK_LOCK: bool, const N: usize> Layer<CHECK_LOCK, N> {
     fn cost(&self, pose: PieceState, spin: Spin) -> u8 {
         if CHECK_LOCK {
-            self.cheapest[phase_index(pose, spin)]
+            self.cheapest[label::<N>(pose, spin)]
         } else {
             0
         }
     }
 
     fn push(&mut self, pose: PieceState, spin: Spin, phase: u32, parent: Parent, cost: u8) {
-        let index = phase_index(pose, spin);
+        let index = label::<N>(pose, spin);
         let slot = &mut self.best[index];
         let cost = if !CHECK_LOCK || pose.y < self.low || self.beat > 1 {
             0
         } else {
             cost
         };
-        if *slot < phase || (CHECK_LOCK && *slot != u32::MAX && cost < self.cheapest[index]) {
+        if *slot < phase || (CHECK_LOCK && *slot <= ROW && cost < self.cheapest[index]) {
             *slot = (*slot).max(phase);
             if CHECK_LOCK {
                 self.cheapest[index] = self.cheapest[index].min(cost);
@@ -310,8 +336,34 @@ fn search_layers<const CHECK_LOCK: bool>(
     start: Start,
     envelope: Option<envelope::Limits>,
 ) -> MenuSearch {
-    let mut clock = start.clock;
     let map = CollisionMap::new(board, spawn.piece);
+    // A non-T turn yields Mini exactly when all four neighbours collide.
+    // A shift or descent always leaves a legal neighbour behind. Thus Spin
+    // is a function of pose if the branch starts mobile with no saved Spin.
+    // A Hold slam either keeps that spawn or comes from the row above.
+    if !CHECK_LOCK
+        && spawn.piece != Piece::T
+        && envelope.is_some_and(|e| e.spin == Spin::None)
+        && [(0, -1), (0, 1), (-1, 0), (1, 0)]
+            .into_iter()
+            .any(|(dx, dy)| !map.collides(&spawn.offset(dx, dy)))
+    {
+        run_layers::<false, POSE_SLOTS>(board, spawn, hold, may20g, start, envelope, &map)
+    } else {
+        run_layers::<CHECK_LOCK, PHASE_SLOTS>(board, spawn, hold, may20g, start, envelope, &map)
+    }
+}
+
+fn run_layers<const CHECK_LOCK: bool, const N: usize>(
+    board: &Board,
+    spawn: PieceState,
+    hold: bool,
+    may20g: bool,
+    start: Start,
+    envelope: Option<envelope::Limits>,
+    map: &CollisionMap,
+) -> MenuSearch {
+    let mut clock = start.clock;
     // A trapped piece must kick before it can fall, shift, or build up
     // enough turns to preserve its starting phase. A direct lock costs zero.
     let start_phase = if start.kick_resets_phase
@@ -330,22 +382,35 @@ fn search_layers<const CHECK_LOCK: bool>(
         y: map.drop_y(&s),
         ..s
     };
-    let mut layer = Layer::<CHECK_LOCK> {
-        best: [0; PHASE_SLOTS],
-        cheapest: [u8::MAX; PHASE_SLOTS],
+    let mut layer = Layer::<CHECK_LOCK, N> {
+        best: [0; N],
+        cheapest: [u8::MAX; N],
         low: start.low.unwrap_or(spawn.y),
         queue: Vec::with_capacity(512),
         beat: 0,
     };
-    let mut projected = NodeSet::new();
-    let extras = envelope.and_then(|e| e.extra_count);
+    let mut projected = [[[0u64; MAP_WIDTH]; 4]; VERDICT_N];
+    // Offsets to canonical cells; retain the real orientation on the route.
+    let projection: [(u8, i8, i8); 4] = match spawn.piece {
+        Piece::O => [(0, 0, 0); 4],
+        Piece::I | Piece::S | Piece::Z => [(0, 0, 0), (1, 0, 0), (0, 0, -1), (1, -1, 0)],
+        _ => [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)],
+    };
+    let open = envelope.and_then(|e| e.open);
+    let extras = open.map(|e| e.count);
     // A restored Spin may give the initial hard drop a verdict that
     // cannot be earned by rotating here. Otherwise the spatial set
     // bounds the number of distinct terminals on every layer.
     let count = extras.or_else(|| {
         envelope
             .filter(|e| e.spin == Spin::None && e.beats != 0)
-            .map(|_| landings(board, spawn).len())
+            .map(|_| {
+                if N == POSE_SLOTS {
+                    geometry(board, spawn).len()
+                } else {
+                    landings(board, spawn).len()
+                }
+            })
     });
     let mut goals = Vec::<Landing>::with_capacity(count.unwrap_or(48));
     let mandatory = envelope.is_some() && clock.gravity >= 20.0;
@@ -368,7 +433,7 @@ fn search_layers<const CHECK_LOCK: bool>(
         .cols
         .iter()
         .fold(board.unknown_garbage_rows, |a, b| a | b);
-    let top = (64 - terrain.leading_zeros()) as i8;
+    let top = open.map_or((64 - terrain.leading_zeros()) as i8, |e| e.top);
     let gap = spawn.y - top;
     // With infinite soft drop each soft segment from open air goes
     // straight to support, already seeded below. The band then covers
@@ -377,8 +442,14 @@ fn search_layers<const CHECK_LOCK: bool>(
     // can even carry boost into that kick. Keep the actual airborne
     // predecessors when a witness may need to schedule the reset.
     let air_kick = start.kick_resets_phase && (start.phase < KICK_PHASE || start.turns > 30);
-    let compress =
-        envelope.is_none_or(|e| e.extra_count.is_some() && (sdf == 41 || !may20g && !air_kick));
+    // A lowered active piece and its replacement can have very different
+    // clearances. A finite flight can skip the sky on either branch.
+    let compress = envelope.is_none()
+        || if sdf == 41 {
+            open.is_some()
+        } else {
+            !may20g && !air_kick
+        };
     let mut entry = if compress && gap >= 3 && spawn.y <= 35 {
         start.air_entry(spawn.y, gap, sdf, envelope.map_or(u16::MAX, |e| e.beats))
     } else {
@@ -392,10 +463,11 @@ fn search_layers<const CHECK_LOCK: bool>(
         0
     };
     let mut head = 0;
-    if extras.is_some() && may20g && sdf == 41 && gap >= 3 && spawn == spawn.piece.spawn() {
-        // Preserve the open columns for route recovery, but start the
-        // zero-time closure at support. Every wall-legal pose has an
-        // adjacent column from which the last shift can slam.
+    let slam = may20g && sdf == 41 && gap >= 3;
+    let fly = !may20g && sdf != 41 && entry.is_some();
+    if extras.is_some() && (slam || fly) && spawn == spawn.piece.spawn() {
+        // Keep direct alignments for route recovery. Search from support
+        // on an instant slam, or from the first air layer on a finite flight.
         let phase = start_phase.max(KICK_PHASE);
         for rot in 0..4 {
             let center = PieceState { rot, ..spawn };
@@ -416,19 +488,26 @@ fn search_layers<const CHECK_LOCK: bool>(
         head = layer.queue.len();
         for i in 0..head {
             let n = layer.queue[i];
-            let from = if n.pose.x == spawn.x {
-                i + 1
-            } else if let Parent::From(parent) = n.parent {
-                parent
-            } else {
-                unreachable!()
-            };
-            layer.best[phase_index(n.pose, Spin::None)] = u32::MAX;
-            layer.push(land(n.pose), Spin::None, phase, Parent::From(from), 0);
+            layer.best[label::<N>(n.pose, Spin::None)] = u32::MAX;
+            if slam {
+                // Every wall-legal pose has an adjacent launch column.
+                let from = if n.pose.x == spawn.x {
+                    i + 1
+                } else if let Parent::From(parent) = n.parent {
+                    parent
+                } else {
+                    unreachable!()
+                };
+                layer.push(land(n.pose), Spin::None, phase, Parent::From(from), 0);
+            }
         }
     } else if hold && (may20g || clock.gravity >= 20.0) {
         layer.push(land(spawn), Spin::None, start_phase, Parent::HoldSlam, 0);
     }
+    // From a mobile start O cannot enter an immobile pose. Its turns
+    // change neither geometry nor phase; fall_bound grants full charge.
+    let turns = N != POSE_SLOTS || spawn.piece != Piece::O;
+    let mut in_place = [0; POSE_SLOTS];
     let mut deferred = Vec::new();
     'layers: while head < layer.queue.len() || entry.is_some() || !deferred.is_empty() {
         if head == layer.queue.len() && deferred.is_empty() {
@@ -450,6 +529,11 @@ fn search_layers<const CHECK_LOCK: bool>(
                         rot,
                         ..spawn
                     };
+                    // The compressed band can end at a buried opening.
+                    // A flight through the sky must still enter from above.
+                    if map.collides(&pose.offset(0, 1)) {
+                        continue;
+                    }
                     let mut remaining = phase;
                     while !map.collides(&pose) {
                         layer.push(pose, Spin::None, remaining.min(phase_limit), Parent::Air, 0);
@@ -462,6 +546,13 @@ fn search_layers<const CHECK_LOCK: bool>(
                 }
             }
         }
+        // A fall stays on the same hard-drop ray. Its lock was already
+        // projected at launch unless the snapshot carried a Spin.
+        let mut project_from = if beat > 0 && envelope.is_some_and(|e| e.spin == Spin::None) {
+            layer.queue.len()
+        } else {
+            head
+        };
         let first = head;
         let fall = clock.fall_bound(sdf);
         // If unboosted fall is at most one row per beat, arriving sooner
@@ -470,24 +561,36 @@ fn search_layers<const CHECK_LOCK: bool>(
         let boosted = beat > 0 && beat < air_rows && fall <= ROW + 33 * TURN_STEP;
         // Close same-timestamp moves before committing a positive-time edge.
         while head < layer.queue.len() {
-            let parent = head;
-            let Node {
-                pose, spin, phase, ..
-            } = layer.queue[head];
-            let cost = layer.cost(pose, spin);
-            head += 1;
-            let rest = land(pose);
-            // An open-spawn caller already emitted every direct drop.
-            // Their poses still supply routes to the remaining chambers.
-            if projected.insert(node_index(rest.rot, rest.x, rest.y, spin))
-                && (extras.is_none()
-                    || spin != Spin::None
-                    || map.drop_y(&PieceState { y: spawn.y, ..rest }) != rest.y)
-            {
-                let key = output_key(&rest, spin);
-                if !goals.iter().any(|g| g.key == key) {
+            // Project newly discovered poses before expanding another
+            // predecessor. The final goal can retire the pending queue.
+            for parent in project_from..layer.queue.len() {
+                let Node { pose, spin, .. } = layer.queue[parent];
+                if extras.is_some() && spin == Spin::None && map.highest_entry(pose) >= spawn.y {
+                    continue;
+                }
+                let rest = land(pose);
+                let (rot, dx, dy) = projection[rest.rot as usize];
+                let ray =
+                    &mut projected[spin as usize][rot as usize][(rest.x + dx + MAP_X_OFF) as usize];
+                let bit = 1 << (rest.y + dy + NODE_Y_OFF);
+                if *ray & bit == 0 {
+                    *ray |= bit;
+                    // In the pose-only graph the four cells determine Spin.
+                    // The row below a hard drop is already blocked.
+                    let spin = if N == POSE_SLOTS {
+                        let x = (rest.x + MAP_X_OFF) as usize;
+                        let columns = &map.legal[rest.rot as usize];
+                        let mobile = columns[x - 1] | columns[x + 1] | (columns[x] >> 1);
+                        if mobile & (1 << (rest.y + NODE_Y_OFF)) == 0 {
+                            Spin::Mini
+                        } else {
+                            Spin::None
+                        }
+                    } else {
+                        spin
+                    };
                     goals.push(Landing {
-                        key,
+                        key: output_key(&rest, spin),
                         rest,
                         beat,
                         node: parent,
@@ -497,10 +600,20 @@ fn search_layers<const CHECK_LOCK: bool>(
                     }
                 }
             }
-            let parent = Parent::From(parent);
+            project_from = layer.queue.len();
+            let parent = Parent::From(head);
+            let Node {
+                pose, spin, phase, ..
+            } = layer.queue[head];
+            let cost = layer.cost(pose, spin);
+            head += 1;
+            // From a legal pose the map padding covers shifts and every
+            // SRS test. Spin probes start from the legal turn destination.
+            let bit = 1u64 << (pose.y + NODE_Y_OFF);
             for dx in [-1, 1] {
                 let next = pose.offset(dx, 0);
-                if !map.collides(&next) {
+                let legal = map.legal[pose.rot as usize][(next.x + MAP_X_OFF) as usize];
+                if legal & bit != 0 {
                     let moved = if beat == 0 {
                         (cost + 1).min(crate::realtime::MAX_LOCK_RESETS)
                     } else {
@@ -515,23 +628,58 @@ fn search_layers<const CHECK_LOCK: bool>(
                     }
                 }
             }
+            if !turns {
+                continue;
+            }
             for to in rotation_targets(pose.rot) {
-                if let Some(turn) = map.rotate(board, pose, to) {
+                let slot = label::<POSE_SLOTS>(PieceState { rot: to, ..pose }, Spin::None);
+                // Only a legal destination can have a label, so a blocked
+                // first test still tries all kicks. With multiple possible
+                // Spins, only another in-place turn guarantees the same one.
+                let seen = if N == POSE_SLOTS {
+                    layer.best[slot]
+                } else {
+                    in_place[slot]
+                };
+                if !CHECK_LOCK && seen >= phase {
+                    continue;
+                }
+                // All tests and neighbour probes use the target orientation.
+                let columns = &map.legal[to as usize];
+                let blocked = |p: &PieceState| {
+                    columns[(p.x + MAP_X_OFF) as usize] & (1 << (p.y + NODE_Y_OFF)) == 0
+                };
+                if let Some((dest, test)) = crate::movement::turn_pose(pose, to, pose.y, blocked) {
+                    // Above the open band there are no buried exits or
+                    // downward kicks. A return must fall through a ray
+                    // already seeded at the first possible crossing.
+                    if fly && open.is_some() && beat != 0 && dest.y > top {
+                        continue;
+                    }
+                    if N != POSE_SLOTS && !CHECK_LOCK && test == 1 {
+                        in_place[slot] = phase;
+                    }
                     // A kick can reset the fraction to 0.1 or leave it unchanged.
-                    let p = if turn.test > 1 && !boosted {
+                    let p = if test > 1 && !boosted {
                         phase.max(KICK_PHASE)
                     } else {
                         phase
                     };
-                    layer.push(turn.state, turn.spin, p, parent, (cost + 1).min(63));
+                    let spin = if N == POSE_SLOTS {
+                        Spin::None
+                    } else {
+                        crate::movement::turn_spin(board, dest, test, blocked)
+                    };
+                    layer.push(dest, spin, p, parent, (cost + 1).min(63));
                 }
             }
         }
         if envelope.is_some_and(|e| beat >= e.beats) {
             break;
         }
+        let closed = u32::MAX - u32::from(beat);
         for n in &layer.queue[first..head] {
-            layer.best[phase_index(n.pose, n.spin)] = u32::MAX;
+            layer.best[label::<N>(n.pose, n.spin)] = closed;
         }
         let gravity = clock.gravity;
         let phase_limit = start.phase_limit(beat + 1, gravity, sdf);
@@ -557,6 +705,16 @@ fn search_layers<const CHECK_LOCK: bool>(
             if rest == pose {
                 continue;
             }
+            // A neighbour one row lower on this beat is ahead even
+            // with the smallest phase. Descend only from the bottom
+            // of the run, except for phase-preserving slams and while
+            // compressed launches skip their own fall edges.
+            if sdf != 41
+                && entry.is_none()
+                && layer.best[label::<N>(pose.offset(0, -1), Spin::None)] == closed
+            {
+                continue;
+            }
             let parent = Parent::From(i);
             // The most advanced phase and the smallest counter can come
             // from different parents. Grant both before ruling out an exit.
@@ -570,7 +728,7 @@ fn search_layers<const CHECK_LOCK: bool>(
             {
                 // Track counters only if an elevated second contact can
                 // open a new pose. Direct locks were already projected.
-                if layer.best[phase_index(rest, Spin::None)] == u32::MAX {
+                if layer.best[label::<N>(rest, Spin::None)] > ROW {
                     continue;
                 }
                 if !CHECK_LOCK {
@@ -654,7 +812,7 @@ pub(crate) fn planner(
         if spawn.piece != p.state.piece {
             return None;
         }
-        let (input, menu, alternatives) = branches[usize::from(hold)].get_or_insert_with(|| {
+        let (input, menu, routes) = branches[usize::from(hold)].get_or_insert_with(|| {
             let input = Input {
                 board: Board {
                     cols: game.board().cols,
@@ -669,11 +827,11 @@ pub(crate) fn planner(
                 sdf: 41,
             };
             let menu = input.search();
-            (input, menu, None)
+            (input, menu, route::Routes::default())
         });
         let target = output_key(&p.state, p.spin);
         let goal = menu.goals.iter().find(|g| g.key == target)?;
-        let keys = menu.route(input, goal, alternatives)?;
+        let keys = menu.route(input, goal, routes)?;
         let mut inputs = Vec::new();
         append_events(clock.now, releases, &keys, &mut inputs);
         Some(inputs)
@@ -701,6 +859,10 @@ fn append_events(
                 });
                 (key, KeyEdge::Up)
             }
+            Command::Pairs(pair, n) => {
+                crate::realtime::turn_pairs(events, at, pair, usize::from(n));
+                continue;
+            }
             Command::SoftDown => (InputKey::SoftDrop, KeyEdge::Down),
             Command::SoftUp => (InputKey::SoftDrop, KeyEdge::Up),
         };
@@ -712,7 +874,7 @@ fn append_events(
 fn check_hold_lock(
     mut game: crate::realtime::RealtimeGame,
     swap: bool,
-    target: OutputKey,
+    target: ([(i8, i8); 4], Spin),
     delay: crate::Duration,
 ) {
     let candidate = game
@@ -720,7 +882,7 @@ fn check_hold_lock(
         .into_iter()
         .find(|m| {
             let p = m.action.placement();
-            m.action.uses_hold() == swap && output_key(&p.state, p.spin) == target
+            m.action.uses_hold() == swap && (cells_key(p.state.cells()), p.spin) == target
         })
         .unwrap();
     assert_eq!(candidate.lower_bound, delay);
@@ -741,7 +903,11 @@ fn check_hold_lock(
                 ..
             } = event
             {
-                locks.push((at, output_key(&placement.state, placement.spin), used_hold));
+                locks.push((
+                    at,
+                    (cells_key(placement.state.cells()), placement.spin),
+                    used_hold,
+                ));
             }
         }
     }
@@ -828,7 +994,11 @@ fn clutch_well_needs_seventeen_beats() {
         clock: Clock::league(Time::ZERO),
     };
     let menu = input.search();
-    let goal = menu.goals.iter().find(|g| g.key == target).unwrap();
+    let goal = menu
+        .goals
+        .iter()
+        .find(|g| (cells_key(g.rest.cells()), g.key.1) == target)
+        .unwrap();
     assert_eq!(goal.beat, 17);
     use crate::realtime::{Handling, RealtimeGame};
     let mut snapshot = RealtimeGame::new(
@@ -858,9 +1028,11 @@ fn clutch_well_needs_seventeen_beats() {
         crate::Duration::from_subframes(17),
     );
     if let Some(dir) = std::env::var_os("TIMING_OUTPUT") {
-        let path = menu.route(&input, goal, &mut None).unwrap();
+        let path = menu
+            .route(&input, goal, &mut route::Routes::default())
+            .unwrap();
         let file = std::fs::File::create(std::path::PathBuf::from(dir).join("well.json")).unwrap();
-        serde_json::to_writer(file, &path).unwrap();
+        serde_json::to_writer(file, &route::export(path)).unwrap();
     }
 }
 
@@ -1005,14 +1177,14 @@ pub(super) fn compare_public(board: &Board, spawn: PieceState) -> usize {
     let actual = landings(board, spawn);
     let mut keys = actual
         .iter()
-        .map(|(s, spin)| output_key(&s, spin))
+        .map(|(s, spin)| (cells_key(s.cells()), spin))
         .collect::<Vec<_>>();
     keys.sort_unstable();
     assert_eq!(
         keys,
         expected
             .iter()
-            .map(|p| output_key(&p.state, p.spin))
+            .map(|p| (cells_key(p.state.cells()), p.spin))
             .collect::<Vec<_>>(),
         "spin {spawn:?} {:?}",
         board.cols
@@ -1020,7 +1192,7 @@ pub(super) fn compare_public(board: &Board, spawn: PieceState) -> usize {
     keys.dedup_by_key(|k| k.0);
     let mut cells = geometry(board, spawn)
         .iter()
-        .map(|s| output_key(&s, Spin::None).0)
+        .map(|s| cells_key(s.cells()))
         .collect::<Vec<_>>();
     cells.sort_unstable();
     assert_eq!(
@@ -1234,7 +1406,7 @@ fn compare_menus() {
                     y,
                     rot,
                 };
-                expected.push(((b.hold, b.piece.index(), output_key(&p, spin)), beat));
+                expected.push(((b.hold, b.piece.index(), cells_key(p.cells()), spin), beat));
             }
         }
         if b.hold {
@@ -1285,12 +1457,17 @@ fn compare_menus() {
         let targets = m.targets.unwrap();
         assert_eq!(menu.goals.len(), targets.len());
         let mut results = Vec::new();
-        let mut alternatives = None;
+        let mut routes = route::Routes::default();
         for (goal, (x, y, rot, spin, time, _)) in menu.goals.iter().zip(targets) {
             counts[time as usize] += 1;
+            let cells = cells_key(goal.rest.cells());
             assert_eq!(
-                (goal.key, goal.beat),
-                (output_key(&PieceState { piece, x, y, rot }, spin), time),
+                (cells, goal.key.1, goal.beat),
+                (
+                    cells_key(PieceState { piece, x, y, rot }.cells()),
+                    spin,
+                    time
+                ),
                 "{} {} {} {}",
                 b.case,
                 b.player,
@@ -1299,7 +1476,10 @@ fn compare_menus() {
             );
             let candidate = actions.next().unwrap();
             let placement = candidate.action.placement();
-            assert_eq!(output_key(&placement.state, placement.spin), goal.key);
+            assert_eq!(
+                (cells_key(placement.state.cells()), placement.spin),
+                (cells, spin)
+            );
             assert_eq!(
                 candidate.lower_bound,
                 crate::Duration::from_subframes(time.into())
@@ -1317,8 +1497,8 @@ fn compare_menus() {
                 runtime.now() + candidate.lower_bound
             );
             if export.is_some() {
-                let keys = menu.route(&input, goal, &mut alternatives).unwrap();
-                results.push((x, y, rot, spin, time, time, goal.key.0, keys));
+                let keys = menu.route(&input, goal, &mut routes).unwrap();
+                results.push((x, y, rot, spin, time, time, cells, route::export(keys)));
             }
         }
         if let Some(output) = &mut export {
@@ -1350,6 +1530,8 @@ fn compare_menus() {
         (23150, 2, [559168, 1676, 46])
     );
     assert_eq!(births.len(), 11576);
+    let mut samples = Vec::with_capacity(births.len() * 37);
+    let mut slowest = (0, 0, 0);
     for sdf in (5u8..=41).rev() {
         use crate::realtime::{FirstLockTable, RealtimeGame, RuntimeEvent};
         let mut games = Vec::with_capacity(births.len());
@@ -1385,7 +1567,8 @@ fn compare_menus() {
                 let key = (
                     lock.used_hold,
                     lock.state.piece.index(),
-                    output_key(&lock.state, lock.spin),
+                    cells_key(lock.state.cells()),
+                    lock.spin,
                 );
                 actual.push((key, lock.at));
                 edges += lock.inputs.len();
@@ -1420,7 +1603,34 @@ fn compare_menus() {
             games.len(),
             times[10] as f64 / games.len() as f64
         );
+
+        // Time each call separately from the throughput run. Keep all
+        // observations for percentiles, but rank boards by their median.
+        let first = samples.len();
+        samples.resize(first + games.len(), [0u64; 11]);
+        let group = &mut samples[first..];
+        for round in 0..11 {
+            for (game, ns) in games.iter().zip(&mut *group) {
+                let start = Instant::now();
+                black_box(game).first_locks_into(end, &mut buffer);
+                black_box(&buffer);
+                ns[round] = start.elapsed().as_nanos() as u64;
+            }
+        }
+        for (id, ns) in group.iter_mut().enumerate() {
+            ns.sort_unstable();
+            slowest = slowest.max((ns[5], sdf, id));
+        }
     }
+    let ns = samples.as_flattened_mut();
+    ns.sort_unstable();
+    let (median, sdf, id) = slowest;
+    println!(
+        "{} calls: P99 {} ns, P99.9 {} ns; slowest median {median} ns at SDF {sdf} birth {id}",
+        ns.len(),
+        ns[(ns.len() * 99).div_ceil(100) - 1],
+        ns[(ns.len() * 999).div_ceil(1000) - 1]
+    );
     for high in [false, true] {
         let group = cases
             .iter()
@@ -1457,9 +1667,9 @@ fn compare_menus() {
     };
     let all_routes = |c: &Input| {
         let menu = c.search();
-        let mut alternatives = None;
+        let mut routes = route::Routes::default();
         for goal in &menu.goals {
-            black_box(menu.route(c, goal, &mut alternatives).unwrap());
+            black_box(menu.route(c, goal, &mut routes).unwrap());
         }
     };
     type Run = fn(&Input);

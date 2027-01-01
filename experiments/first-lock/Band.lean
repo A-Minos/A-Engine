@@ -68,7 +68,7 @@ def Band.turned (a : Band) (test : Nat) : Band :=
     total := min 31 (a.total+1), lo := limits.1, hi := limits.2}
 
 def Band.fell (a : Band) (y : Coord) : Band :=
-  if signed y < signed a.low then ⟨y, a.lo, a.hi, 0, 0, 0, 0, a.total, false, false⟩
+  if y.val < a.low.val then ⟨y, a.lo, a.hi, 0, 0, 0, 0, a.total, false, false⟩
   else {a with wide:=false}
 
 theorem Band.delayed (h : a.Fits b) : a.Fits b.resetDelay := by
@@ -120,14 +120,17 @@ private theorem after_fall (h : a.Counts b) (hc : Interior c) (d : Scalar)
     obtain ⟨p,y⟩ := pair
     have eq : b.recordFall p y = c := Option.some.inj e
     subst c
+    have lower : signed p.y < signed b.low ↔ p.y.val < b.low.val := by
+      change (p.y.val:Int)-128 < (b.low.val:Int)-128 ↔ _
+      omega
     unfold Body.recordFall at hc ⊢
     split at hc <;> rename_i low
     · rw [if_pos low]
-      have yes := (Pressure.new_low p y b hc).mp low
+      have yes := lower.mp ((Pressure.new_low p y b hc).mp low)
       have total := h.2.2.2.2.2.1
       simp only [Band.fell,← h.1,yes,if_true,Band.Counts]; simp; omega
     · rw [if_neg low]
-      have no : ¬signed p.y < signed b.low := fun lt => low ((Pressure.new_low p y b hc).mpr lt)
+      have no := mt ((Pressure.new_low p y b hc).trans lower).mpr low
       simp only [Band.fell,← h.1,no,if_false];exact ⟨rfl,h.2⟩
 
 -- The direct projection removes a whole-row step without changing the
@@ -155,6 +158,61 @@ def Mark.Fits (m : Mark) (b : Body) (held : Bool) :=
 def Mark.below (m : Mark) : Mark :=
   let p := m.q.pose.move 0 (-1)
   ⟨⟨p,.plain,m.q.held⟩,m.band.fell p.y⟩
+
+private def down (m : Mark) : Mark :=
+  let y := m.q.pose.y - 1
+  ⟨⟨{m.q.pose with y},.plain,m.q.held⟩,m.band.fell y⟩
+
+@[csimp] theorem Mark.below_eq : Mark.below = down := by
+  funext m
+  have prev (x : Coord) : coord (signed x + -1) = x-1 := by
+    apply Fin.ext
+    simp only [coord,show signed x = (x.val:Int)-128 from rfl,Fin.ofNat,Fin.sub_def,
+      show (1:Coord).val = 1 from rfl]
+    have := Int.toNat_of_nonneg (show 0 ≤ ((x.val:Int)-128 + -1 + 128)%256 by omega)
+    omega
+  simp only [below,Pose.move,Pose.make,Int.add_zero,restore_coord,prev,down]
+
+private theorem fell_twice (a : Band) (y z x : Coord) (h : x.val = min y.val z.val) :
+    (a.fell y).fell z = a.fell x := by
+  by_cases le : y.val ≤ z.val
+  · rw [show x = y from Fin.ext (by omega)]
+    simp only [Band.fell]
+    split <;> simp only <;> rw [if_neg (by omega)]
+  · rw [show x = z from Fin.ext (by omega)]
+    simp only [Band.fell]
+    split <;> simp only
+    rw [if_pos (by omega),if_pos (by omega)]
+
+-- A nonempty fall clears spin and width once. Subtraction in Coord wraps
+-- at -128; the minimum over the rows crossed saturates there instead.
+def Mark.jump (m : Mark) : Nat → Mark
+  | 0 => m
+  | k+1 =>
+    let first := m.q.pose.y - 1
+    let low : Coord := ⟨first.val-k,by omega⟩
+    let y := first - Fin.ofNat k
+    ⟨⟨{m.q.pose with y},.plain,m.q.held⟩,m.band.fell low⟩
+
+theorem Mark.jump_succ (m : Mark) (n : Nat) : m.jump (n+1) = (m.jump n).below := by
+  cases n with
+  | zero =>
+    have eq (y : Coord) : y - Fin.ofNat 0 = y := by
+      apply Fin.ext
+      simp only [Fin.sub_def,Fin.ofNat]
+      omega
+    simp only [jump,below_eq,down,eq,Nat.sub_zero]
+  | succ k =>
+    have eq (y : Coord) : y - Fin.ofNat (k+1) = y - Fin.ofNat k - 1 := by
+      apply Fin.ext
+      simp only [Fin.sub_def,Fin.ofNat,show (1:Coord).val = 1 from rfl]
+      omega
+    simp only [jump,below_eq,down,← eq]
+    congr 1
+    apply Eq.symm
+    apply fell_twice
+    simp only [Fin.sub_def,Fin.ofNat,show (1:Coord).val = 1 from rfl]
+    omega
 
 -- The final partial step intersects at most two rows. Rounding to an
 -- integer puts the raw height one millionth into the new row.

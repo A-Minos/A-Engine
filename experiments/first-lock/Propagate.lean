@@ -15,27 +15,54 @@ inductive Partition where
   | phased
   deriving Repr
 
--- Keep a bucket in one immediate integer instead of hashing a nested
--- product at every exit. Sheet.has still compares the entire target and band.
-def bucket (mode : Partition) (m : Mark) : Nat :=
+-- Only the finite part of the key uses machine arithmetic. The partition
+-- offset is added as a Nat even for an unrestricted proposed band.
+private def packed (kind : Fin 7) (spin : Fin 3) (held : Bool) (rot : Rotation) (x y low : Coord) :=
+  let shape := ((kind.val*3+spin.val)*2+held.toNat)*4+rot.val
+  (((shape*256+x.val)*256+y.val)*256+low.val)*64
+
+private def packed64 (kind : Fin 7) (spin : Fin 3) (held : Bool) (rot : Rotation) (x y low : Coord) :=
+  let shape := ((kind.val.toUInt64*3+spin.val.toUInt64)*2+held.toUInt64)*4+rot.val.toUInt64
+  ((((shape*256+x.val.toUInt64)*256+y.val.toUInt64)*256+low.val.toUInt64)*64).toNat
+
+@[csimp] theorem packed_eq : packed = packed64 := by
+  funext kind spin held rot x y low
+  have add (a b : UInt64) : (a+b).toNat = (a.toNat+b.toNat) % UInt64.size := rfl
+  have mul (a b : UInt64) : (a*b).toNat = (a.toNat*b.toNat) % UInt64.size := rfl
+  have nat (a : Nat) : a.toUInt64.toNat = a % UInt64.size := rfl
+  have lit (n : Nat) : (OfNat.ofNat n : UInt64).toNat = n % UInt64.size := rfl
+  have flag : held.toUInt64.toNat = held.toNat := by cases held <;> rfl
+  have bit : held.toNat ≤ 1 := by cases held <;> decide
+  simp (disch := omega) only [packed,packed64,add,mul,nat,lit,flag,UInt64.size,Nat.mod_eq_of_lt]
+
+-- Nat hashes to its own low bits. In merged mode the lowest 14 bits
+-- are identical for all poses with the same record low. Mix the packed
+-- key for indexing, retaining the complete integer for equality.
+structure Bucket where
+  code : Nat
+  deriving BEq
+
+instance : Hashable Bucket where
+  hash k := mixHash k.code.toUInt64 (k.code.toUInt64 >>> 14)
+
+def bucket (mode : Partition) (m : Mark) : Bucket :=
   let p := m.q.pose
-  let kind := match p.piece with
+  let kind : Fin 7 := match p.piece with
     | .i => 0 | .o => 1 | .t => 2 | .l => 3 | .j => 4 | .s => 5 | .z => 6
-  let spin := match m.q.spin with | .plain => 0 | .mini => 1 | .full => 2
+  let spin : Fin 3 := match m.q.spin with | .plain => 0 | .mini => 1 | .full => 2
   let separate := match mode with
     | .merged => 0
     | .charged => if m.band.fresh then min 31 m.band.least else 32
     | .counted => m.band.least
     | .phased => m.band.hi.toNat / 50000
-  let shape := ((kind*3+spin)*2+m.q.held.toNat)*4+p.rot.val
-  (((shape*256+p.x.val)*256+p.y.val)*256+m.band.low.val)*64+separate
+  ⟨packed kind spin m.q.held p.rot p.x p.y m.band.low + separate⟩
 
 def merge (a b : Band) : Band :=
   ⟨a.low,min a.lo b.lo,max a.hi b.hi,min a.least b.least,max a.most b.most,
     min a.resets b.resets,max a.excess b.excess,min a.total b.total,a.fresh && b.fresh,a.wide || b.wide⟩
 
 structure Pool where
-  ids : HashMap Nat Nat := {}
+  ids : HashMap Bucket Nat := {}
   data : Array Mark := #[]
   todo : List Nat := []
   queued : Array Bool := #[]
@@ -80,25 +107,36 @@ def barrier (w : World) (xs : Rows Target) (start : State) (dates : Dates) (sinc
     if !changed then break
   return ⟨since,fun p => ⟨low,levels.findD p 0⟩,keys⟩
 
+-- Fold the cached moves directly into the queue, in children order.
+def expand (mode : Partition) (r : Routes) (normal soft : Bool) (p : Pool) (m : Mark) :=
+  let apply := fun q (move : Move) => Pool.add mode q (move.apply m.band)
+  let q := r.turns.foldl apply (Pool.add mode p m)
+  let q := (r.moves normal).foldl apply q
+  if soft = normal then q else (r.moves soft).foldl apply q
+
+theorem expand_eq (mode : Partition) (r : Routes) (normal soft : Bool) (p : Pool) (m : Mark) :
+    expand mode r normal soft p m = (children r normal soft m).foldl (Pool.add mode) p := by
+  by_cases eq : soft = normal <;>
+    simp [expand,children,eq,List.foldl_map,List.foldl_append,Function.comp_def]
+
 -- Revisit a bucket only after processing its latest band. Many different
 -- sends and zero-time moves can widen it before its turn in the queue.
-def close (mode : Partition) (expand : Mark → List Mark) : Nat → List Nat → Pool → Pool
+def close (visit : Pool → Mark → Pool) : Nat → List Nat → Pool → Pool
   | 0,_,p => p
   | n+1,[],p => if p.todo.isEmpty then p else
-      close mode expand n p.todo.reverse {p with todo:=[]}
+      close visit n p.todo.reverse {p with todo:=[]}
   | n+1,i::rest,p =>
     if h : i < p.data.size then
-      let next := expand p.data[i]
+      let m := p.data[i]
       let p := {p with queued:=p.queued.set! i false}
-      close mode expand n rest (next.foldl (Pool.add mode) p)
+      close visit n rest (visit p m)
     else p
 
 def send (mode : Partition) (plan : Target → Routes) (f : Speeds) (p : Pool) (m : Mark) : Pool :=
   let room := (plan m.q).room
   if room == 0 then Pool.add mode p m else
   (charges f m.band).foldl (fun z r =>
-    let z := (landing room m r false).live.foldl (Pool.add mode) z
-    (landing room m r true).live.foldl (Pool.add mode) z) p
+    (landing room m r).live.foldl (Pool.add mode) z) p
 
 -- Keep the exact prefix when even the wider initial band cannot
 -- certify the restored height on the microcell grid.
@@ -107,7 +145,7 @@ def seed? (s : State) : Option Mark :=
   if Micro.Phase s.body m.band.lo m.band.wide then some m else none
 
 def build (mode : Partition) (w : World) (start : State) (seeds : List State) (xs : Rows Target)
-    (cs : List Claim) (limit unlisted : Nat) : Option Schedule := Id.run do
+    (cs : List Claim) (limit unlisted : Nat) : Option (Σ a : Schedule, Plan w a.dates) := Id.run do
   let due := cs.foldl (fun (m : HashMap Spatial.Signature Nat) c => m.insert c.z.key c.time) {}
   let dates := fun key => due.findD key unlisted
   let rule := match mode with
@@ -117,7 +155,8 @@ def build (mode : Partition) (w : World) (start : State) (seeds : List State) (x
         some (barrier w xs start dates since)
       else none
     | _ => none
-  let plan := lookup w xs dates (compile w xs dates)
+  let moves := prepare w xs dates
+  let plan := moves.val
   let grouped := match mode with | .merged => true | _ => false
   let first := (start.now.val+4)/5
   let num := (limit+4)/5-first
@@ -137,8 +176,8 @@ def build (mode : Partition) (w : World) (start : State) (seeds : List State) (x
     pools := pools.erase i
     let normal := w.instant {base with soft:=false}
     let soft := w.instant {base with soft:=true}
-    let expand := fun m => if retired w rule base m then [] else children (plan m.q) normal soft m
-    let p := close mode expand stateSpace.count [] work
+    let visit := fun p m => if retired w rule base m then p else expand mode (plan m.q) normal soft p m
+    let p := close visit stateSpace.count [] work
     let active := p.data.filter fun m => !retired w rule base m
     if base.safe.val == 0 && active.any (fun m => (plan m.q).date > base.now.val) then
       return none
@@ -160,6 +199,6 @@ def build (mode : Partition) (w : World) (start : State) (seeds : List State) (x
     for (j,job) in pending do
       pools := pools.insert j job.get
     base := advance base 0
-  return some ⟨levels,id,limit,dates,rule,grouped⟩
+  return some ⟨⟨levels,id,limit,dates,rule,grouped⟩,moves⟩
 
 end FirstLock.Timed

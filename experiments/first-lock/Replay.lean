@@ -253,19 +253,35 @@ inductive Mode where
   | timeline
   deriving BEq
 
+-- Report the first bad path as before, but pass the proof of a successful
+-- replay to the spatial checker instead of running every input twice.
+private def verifyTapes (name : String) (w : World) (p : Game) (cs : List Claim) :
+    Read (PLift (cs.all (checkTape w p) = true)) :=
+  match h : cs.find? (fun c => !checkTape w p c) with
+  | some c =>
+    let dest := (after w p c.path).1
+    .error s!"{name}: expected {repr c.z} at {c.time}; got {repr dest}"
+  | none => .ok ⟨by
+      induction cs with
+      | nil => rfl
+      | cons c cs ih =>
+        rw [List.find?_cons] at h
+        cases valid : checkTape w p c
+        · simp [valid] at h
+        · simp [valid] at h
+          simp [valid,ih h]⟩
+
 def check (line : String) (mode : Mode) : Read Checked := do
   let j ← Json.parse line
   let name ← text j "name"
   let (w,p,cs) ← readMenu j
   let limit ← j.getObjValAs? (Option Nat) "deadline"
   let cutoff := limit.getD (2^64-1)
-  if !distinctKeys cs then throw s!"{name}: duplicate lock"
+  let some ⟨unique⟩ := if h : distinctKeys cs then some (PLift.up h) else none
+    | throw s!"{name}: duplicate lock"
   let some ⟨fits⟩ := if h : cs.all (fun c => decide (c.time ≤ cutoff)) then some (PLift.up h) else none
     | throw s!"{name}: result past deadline"
-  for c in cs do
-    if !checkTape w p c then
-      let dest := (after w p c.path).1
-      throw s!"{name}: expected {repr c.z} at {c.time}; got {repr dest}"
+  let ⟨tapes⟩ ← verifyTapes name w p cs
   let accept (pass : Verified w p cs cutoff) : Checked := ⟨w,p,cs,limit,pass⟩
   let roots := (openings p.1).map fun i => (after w p i).1
   if mode != .timeline && roots.any (fun s => !s.done && s.now.val ≤ cutoff) then
@@ -280,14 +296,17 @@ def check (line : String) (mode : Mode) : Read Checked := do
     let seeds := (states.filter fun r => !r.done && decide (Interior r.body)).map State.target
     let children q := Spatial.keys.map (Spatial.edge w q)
     let xs := (enumerate children (poseSpace.count*spinSpace.count*2) (seeds.foldl Work.add {})).rows
-    let space := Spatial.checkShapes w p xs cs
+    let space := Spatial.check w p xs (cs.map fun c => c.z.key)
+    have shapes (pass : space) : Spatial.checkShapes w p xs cs := by
+      simp only [Spatial.checkShapes,tapes,unique,Bool.true_and]
+      exact pass
     let complete : Option (PLift (Spatial.Exhaustive w p cs)) := match pre with
       | some exact =>
         if ok : Boundary.check w p exact xs cs then
           some ⟨Boundary.exhaustive w p exact xs cs ok⟩
         else none
       | none =>
-        if ok : space then some ⟨Spatial.exhaustive w p xs cs ok⟩ else
+        if ok : space then some ⟨Spatial.exhaustive w p xs cs (shapes ok)⟩ else
         let table := prices w roots
         let f := fun pose => table.findD pose absent
         if ok : Pressure.checkLabels w p xs f cs then
@@ -307,11 +326,11 @@ def check (line : String) (mode : Mode) : Read Checked := do
       if air : space ∧ p.1.now.val % 5 = 0 ∧ w.instant {p.1 with soft := true} = false then
         let stages := roofs w p.1 last
         if ok : Flight.checkFlight w p xs cs last stages then
-          return finish (Flight.exact_flight w p xs cs air.1 last stages ok)
+          return finish (Flight.exact_flight w p xs cs (shapes air.1) last stages ok)
       let (prefixStates,seeds) := inputs last
       for mode in modes do
-        if let some a := Timed.build mode w p.1 seeds xs cs last 0 then
-          if ok : Timed.check w p xs cs prefixStates a then
+        if let some ⟨a,plan⟩ := Timed.build mode w p.1 seeds xs cs last 0 then
+          if ok : Timed.check w p xs cs prefixStates a plan then
             return finish (Timed.exact_schedule w p xs cs prefixStates a covered ok)
       let before : Cover := ⟨← timeline name w roots cs (last-1),last-1⟩
       if ok : Spatial.checkPrefix w p cs before then
@@ -326,7 +345,7 @@ def check (line : String) (mode : Mode) : Read Checked := do
           return accept (Flight.exact_window w p xs cs cutoff stages ok)
       let (prefixStates,seeds) := inputs (cutoff+1)
       for mode in modes do
-        if let some a := Timed.build mode w p.1 seeds xs cs (cutoff+1) (cutoff+1) then
+        if let some ⟨a,_⟩ := Timed.build mode w p.1 seeds xs cs (cutoff+1) (cutoff+1) then
           if ok : Timed.checkWindow w p xs cs prefixStates a cutoff then
             return accept (Timed.exact_window w p xs cs prefixStates a cutoff ok)
     else if mode == .batch then

@@ -68,21 +68,140 @@ fn shift<T: Column>(v: T, dy: i8) -> T {
 // A later SRS test is available only where all earlier destinations collide.
 // Compute that predicate simultaneously for every source height in a column.
 #[inline(always)]
-fn kick_sources<T: Column>(
-    valid: &Mask<T>,
+fn exclude_earlier<T: Column, const WIDTH: usize>(
+    valid: &[T; WIDTH],
     x: usize,
     mut origins: T,
     earlier: impl Iterator<Item = (i8, i8)>,
 ) -> T {
-    if origins != T::from(0) {
-        for (dx, dy) in earlier {
-            let prev = (x as i8 + dx) as usize;
-            if prev < W {
-                origins &= !shift(valid[prev], -dy);
-            }
+    for (dx, dy) in earlier {
+        let prev = (x as i8 + dx) as usize;
+        if prev < WIDTH {
+            origins &= !shift(valid[prev], -dy);
         }
     }
     origins
+}
+
+// Invert the final turn in clockwise, counterclockwise, half-turn order.
+fn source_angles(r: u8) -> [u8; 3] {
+    let [cw, ccw, half] = rotation_targets(r);
+    [ccw, cw, half]
+}
+
+// Each mask marks every height reached by one particular SRS test.
+// Fixed test indices let LLVM fold the earlier-test vetoes into shifts.
+#[inline(always)]
+fn kick_masks<T: Column, const WIDTH: usize>(
+    piece: Piece,
+    free: &[[T; WIDTH]; 4],
+    seen: &[T; WIDTH],
+    x: usize,
+    r: u8,
+    mut hit: impl FnMut(u8, u8, T),
+) {
+    let valid = &free[r as usize];
+    let angles = source_angles(r);
+    macro_rules! add {
+        ($slot:literal, $($i:literal),*) => {{
+            let from = angles[$slot];
+            let source = &free[from as usize];
+            let mut offsets = kick_offsets(piece, from, r);
+            $(if let Some((dx, dy)) = offsets.next() {
+                let sx = (x as i8 - dx) as usize;
+                if sx < WIDTH {
+                    let origins = seen[sx] & source[sx] & !valid[sx];
+                    let earlier = kick_offsets(piece, from, r).take($i);
+                    let bits = shift(exclude_earlier(valid, sx, origins, earlier), dy);
+                    hit($slot, $i, bits);
+                }
+            })*
+        }};
+    }
+    add!(0, 0, 1, 2, 3);
+    add!(1, 0, 1, 2, 3);
+    add!(2, 0, 1, 2, 3, 4);
+}
+
+#[inline(always)]
+fn kicks_into<T: Column, const WIDTH: usize>(
+    piece: Piece,
+    free: &[[T; WIDTH]; 4],
+    seen: &[T; WIDTH],
+    x: usize,
+    r: usize,
+    hit: impl FnMut(u8, u8, T),
+) {
+    let visit = |piece, r| kick_masks(piece, free, seen, x, r, hit);
+    // All non-I pieces that kick use the same JLSTZ table.
+    match (piece, r) {
+        (Piece::O, _) => {}
+        (Piece::I, 0) => visit(Piece::I, 0),
+        (Piece::I, 1) => visit(Piece::I, 1),
+        (Piece::I, 2) => visit(Piece::I, 2),
+        (Piece::I, _) => visit(Piece::I, 3),
+        (_, 0) => visit(Piece::T, 0),
+        (_, 1) => visit(Piece::T, 1),
+        (_, 2) => visit(Piece::T, 2),
+        (_, _) => visit(Piece::T, 3),
+    }
+}
+
+impl CollisionMap {
+    // Five slots per source angle, one per kick after the in-place test.
+    // Extract only hits on the requested row, in the original tap order.
+    pub(crate) fn kick_sources(&self, dest: PieceState) -> impl Iterator<Item = (PieceState, u8)> {
+        const STRIDE: u8 = 5;
+        let mut hits = 0u16;
+        kicks_into(
+            dest.piece,
+            &self.legal,
+            &[u64::MAX; MAP_WIDTH],
+            (dest.x + MAP_X_OFF) as usize,
+            dest.rot as usize,
+            |slot, i, rows| {
+                let hit = (rows >> (dest.y + NODE_Y_OFF)) & 1;
+                hits |= (hit as u16) << (slot * STRIDE + i);
+            },
+        );
+        std::iter::from_fn(move || {
+            if hits == 0 {
+                return None;
+            }
+            let index = hits.trailing_zeros() as u8;
+            hits &= hits - 1;
+            let rot = source_angles(dest.rot)[(index / STRIDE) as usize];
+            let i = index % STRIDE;
+            let (dx, dy) = kick_offsets(dest.piece, rot, dest.rot)
+                .nth(i as usize)
+                .unwrap();
+            let from = PieceState {
+                rot,
+                ..dest.offset(-dx, -dy)
+            };
+            Some((from, i + 2))
+        })
+    }
+}
+
+#[inline(never)]
+fn incoming<T: Column>(
+    piece: Piece,
+    free: &Planes<T>,
+    seen: &Mask<T>,
+    x: usize,
+    r: usize,
+) -> (T, T) {
+    let mut ordinary = T::from(0);
+    let mut promoted = T::from(0);
+    kicks_into(piece, free, seen, x, r, |_, i, bits| {
+        if grants_full_override(i + 2) {
+            promoted |= bits;
+        } else {
+            ordinary |= bits;
+        }
+    });
+    (ordinary, promoted)
 }
 
 // Every legal orientation at the same origin is one in-place turn away.
@@ -115,23 +234,8 @@ fn finish(piece: Piece, free: &Planes, mut seen: Mask) -> Mask {
                 if n == 1 || missing & !seen[x] == 0 {
                     continue;
                 }
-                for from in rotation_targets(r as u8) {
-                    let source = &free[from as usize];
-                    for (i, (dx, dy)) in kick_offsets(piece, from, r as u8).enumerate() {
-                        let sx = (x as i8 - dx) as usize;
-                        if sx >= W {
-                            continue;
-                        }
-                        let origins = seen[sx] & source[sx] & !valid[sx] & shift(missing, -dy);
-                        if origins != 0 {
-                            let earlier = kick_offsets(piece, from, r as u8).take(i);
-                            seen[x] |= shift(kick_sources(valid, sx, origins, earlier), dy);
-                        }
-                    }
-                    if missing & !seen[x] == 0 {
-                        break;
-                    }
-                }
+                let (ordinary, promoted) = incoming(piece, free, &seen, x, r);
+                seen[x] |= missing & (ordinary | promoted);
             }
             changed |= before != seen[x];
         }
@@ -172,10 +276,10 @@ struct Timing<'a> {
 
 // Tell the open-column consumer which masks can contain anything
 // besides its direct drops.
-enum Extras {
+enum Extras<'a> {
     None,
     VerticalMinis,
-    General,
+    General(&'a Planes),
 }
 
 #[inline(always)]
@@ -244,7 +348,6 @@ fn generate<const N: usize, const SPIN: bool, Out>(
     }
     let mut seen = free;
     let mut union = [0; W];
-    let mut complete = false;
     if missing != 0 {
         for r in 0..N {
             seen[r] = ray(free[r]);
@@ -253,22 +356,23 @@ fn generate<const N: usize, const SPIN: bool, Out>(
             opposite(&mut free);
             opposite(&mut seen);
         }
-        missing = 0;
+    }
+    // If every support is on a sky ray, all poses above it in the same
+    // interval are too. Even the last edge of a T spin needs no more flood.
+    missing = 0;
+    for x in 0..W {
+        union[x] = seen[0][x] | seen[1][x] | seen[2][x] | seen[3][x];
+        missing |= (goals[0][x] | goals[1][x] | goals[2][x] | goals[3][x]) & !union[x];
+    }
+    if missing != 0 {
+        union = finish(piece, &free, union);
         for x in 0..W {
-            union[x] = seen[0][x] | seen[1][x] | seen[2][x] | seen[3][x];
-            missing |= (goals[0][x] | goals[1][x] | goals[2][x] | goals[3][x]) & !union[x];
-        }
-        if missing != 0 {
-            union = finish(piece, &free, union);
-            complete = true;
-            for x in 0..W {
-                if N == 2 {
-                    goals[0][x] &= union[x] | (union[x] >> 1);
-                    goals[1][x] &= union[x] | if x + 1 < W { union[x + 1] } else { 0 };
-                } else {
-                    for g in &mut goals[..N] {
-                        g[x] &= union[x];
-                    }
+            if N == 2 {
+                goals[0][x] &= union[x] | (union[x] >> 1);
+                goals[1][x] &= union[x] | if x + 1 < W { union[x + 1] } else { 0 };
+            } else {
+                for g in &mut goals[..N] {
+                    g[x] &= union[x];
                 }
             }
         }
@@ -303,12 +407,6 @@ fn generate<const N: usize, const SPIN: bool, Out>(
                 any |= special[x];
             }
             if any != 0 {
-                if !complete {
-                    for x in 0..W {
-                        union[x] = seen[0][x] | seen[1][x] | seen[2][x] | seen[3][x];
-                    }
-                    union = finish(piece, &free, union);
-                }
                 t_spins(
                     &free, &union, special, board, &mut goals, &mut mini, &mut full,
                 );
@@ -332,7 +430,7 @@ fn generate<const N: usize, const SPIN: bool, Out>(
             time_extras(piece, timing, &free, &direct, [&goals, &mini, &full], board);
         }
     }
-    collect([&goals, &mini, &full], Extras::General)
+    collect([&goals, &mini, &full], Extras::General(&seen))
 }
 
 fn t_spins<T: Column>(
@@ -344,8 +442,11 @@ fn t_spins<T: Column>(
     mini: &mut Planes<T>,
     full: &mut Planes<T>,
 ) {
-    for r in 0..4 {
-        for x in 1..W - 1 {
+    for x in 1..W - 1 {
+        if special[x] == T::from(0) {
+            continue;
+        }
+        for r in 0..4 {
             let target = (normal[r][x] | mini[r][x]) & special[x];
             if target == T::from(0) {
                 continue;
@@ -355,27 +456,11 @@ fn t_spins<T: Column>(
             normal[r][x] &= !target | side | ((union[x] & valid[x]) >> 1);
             mini[r][x] &= !target;
             let facing = corners(board, x).1[r];
-            for from in rotation_targets(r as u8) {
-                let source = &free[from as usize];
-                let basic = target & source[x];
-                full[r][x] |= basic & facing;
-                mini[r][x] |= basic & !facing;
-                for (i, (dx, dy)) in kick_offsets(Piece::T, from, r as u8).enumerate() {
-                    let sx = (x as i8 - dx) as usize;
-                    if sx >= W {
-                        continue;
-                    }
-                    let origins = union[sx] & source[sx] & !valid[sx] & shift(target, -dy);
-                    let earlier = kick_offsets(Piece::T, from, r as u8).take(i);
-                    let bits = shift(kick_sources(valid, sx, origins, earlier), dy);
-                    if grants_full_override(i as u8 + 2) {
-                        full[r][x] |= bits;
-                    } else {
-                        full[r][x] |= bits & facing;
-                        mini[r][x] |= bits & !facing;
-                    }
-                }
-            }
+            // All other T orientations add the same missing fourth arm.
+            let basic = free[r ^ 2][x];
+            let (ordinary, promoted) = incoming(Piece::T, free, union, x, r);
+            full[r][x] |= target & (((basic | ordinary) & facing) | promoted);
+            mini[r][x] |= target & (basic | ordinary) & !facing;
         }
     }
 }
@@ -508,10 +593,18 @@ impl OpenLandings {
                         out.collect(piece, rot, Spin::Mini, &masks[1][rot]);
                     }
                 }
-                Extras::General => {
-                    for spin in [Spin::None, Spin::Mini, Spin::Full] {
-                        for (rot, plane) in masks[spin as usize].iter().enumerate() {
-                            out.collect(piece, rot, spin, plane);
+                Extras::General(direct) => {
+                    // A sky ray intersects exactly its direct support.
+                    for (rot, ray) in direct[..n as usize].iter().enumerate() {
+                        let extra = std::array::from_fn(|x| masks[0][rot][x] & !ray[x]);
+                        out.collect(piece, rot, Spin::None, &extra);
+                    }
+                    for (rot, plane) in masks[1][..n as usize].iter().enumerate() {
+                        out.collect(piece, rot, Spin::Mini, plane);
+                    }
+                    if piece == Piece::T {
+                        for (rot, plane) in masks[2].iter().enumerate() {
+                            out.collect(piece, rot, Spin::Full, plane);
                         }
                     }
                 }
@@ -521,13 +614,12 @@ impl OpenLandings {
     }
 
     fn collect(&mut self, piece: Piece, rot: usize, spin: Spin, plane: &Mask) {
-        if spin != Spin::None && plane.iter().all(|&v| v == 0) {
+        if *plane == [0; W] {
             return;
         }
         for (x, &mask) in plane.iter().enumerate() {
             let mut bits = mask;
-            // The highest normal bit is already in the direct table.
-            while bits != 0 && (spin != Spin::None || !bits.is_power_of_two()) {
+            while bits != 0 {
                 let state = PieceState {
                     piece,
                     rot: rot as u8,
@@ -579,58 +671,48 @@ pub(super) fn low(board: &Board, spawn: PieceState) -> Option<[u32; 10]> {
     (occupied < 1 << spawn.y).then(|| board.cols.map(|v| (v | board.unknown_garbage_rows) as u32))
 }
 
-// In a closed stack the initial reachable set is sparse, so propagate
-// newly reached heights forward rather than probing every empty pocket.
-fn flood(spawn: PieceState, free: &Planes<u64>) -> Mask<u64> {
-    let start = (spawn.x + 2) as usize;
-    let mut seen = [0u64; W];
-    seen[start] = 1u64 << (spawn.y + 2);
-    let mut done = [0u64; W];
+// Propagate only from changed columns. Keep the collision map's padding
+// until projection so even a two-column I kick stays inside the array.
+fn flood(spawn: PieceState, map: &CollisionMap) -> [u64; MAP_WIDTH] {
+    let start = (spawn.x + MAP_X_OFF) as usize;
+    let mut seen = [0u64; MAP_WIDTH];
+    seen[start] = 1u64 << (spawn.y + NODE_Y_OFF);
     let mut pending = 1u16 << start;
     while pending != 0 {
         let x = pending.trailing_zeros() as usize;
         pending &= pending - 1;
-        let fresh = seen[x] & !done[x];
-        done[x] |= fresh;
-        let mut push = |col: usize, bits: u64| {
+        // Close straight falls before testing the neighbours. At every
+        // row an in-place turn can choose any orientation that fits both
+        // heights. This visits a shaft once instead of once per cell.
+        let mut here = seen[x];
+        let mut falls = 0;
+        for valid in &map.legal {
+            falls |= valid[x] & (valid[x] << 1);
+        }
+        loop {
+            let next = here | ((here & falls) >> 1);
+            if next == here {
+                break;
+            }
+            here = next;
+        }
+        seen[x] = here;
+
+        // Collect shifts and successful turns by dx (-2..=2). SRS keeps
+        // the first legal destination for each source height and turn.
+        let mut next = [0u64; 5];
+        for valid in &map.legal {
+            next[1] |= here & valid[x] & valid[x - 1];
+            next[3] |= here & valid[x] & valid[x + 1];
+        }
+        map.column_kicks(spawn.piece, x, |dx, dy, origins| {
+            next[(dx + 2) as usize] |= shift(here & origins, dy);
+        });
+        for (i, bits) in next.into_iter().enumerate() {
+            let col = x + i - 2;
             if bits & !seen[col] != 0 {
                 seen[col] |= bits;
                 pending |= 1 << col;
-            }
-        };
-        for (r, valid) in free.iter().enumerate() {
-            let here = valid[x] & fresh;
-            if here == 0 {
-                continue;
-            }
-            push(x, (here >> 1) & valid[x]);
-            if x > 0 {
-                push(x - 1, here & valid[x - 1]);
-            }
-            if x + 1 < W {
-                push(x + 1, here & valid[x + 1]);
-            }
-            if spawn.piece == Piece::O {
-                break;
-            }
-            for to in rotation_targets(r as u8) {
-                let dest = &free[to as usize];
-                let mut left = here & !dest[x];
-                if left == 0 {
-                    continue;
-                }
-                for (dx, dy) in kick_offsets(spawn.piece, r as u8, to) {
-                    let z = (x as i8 + dx) as usize;
-                    if z >= W {
-                        continue;
-                    }
-                    let moved = shift(left, dy) & dest[z];
-                    push(z, moved);
-                    left &= !shift(moved, -dy);
-                    if left == 0 {
-                        break;
-                    }
-                }
             }
         }
     }
@@ -639,7 +721,7 @@ fn flood(spawn: PieceState, free: &Planes<u64>) -> Mask<u64> {
 
 // All reachable rotations share an origin plane. Starting from a single
 // legal pose also handles Clutch, a partially played piece and closed caves.
-#[inline(never)]
+#[inline(always)]
 fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3] {
     let mut goals = [[0u64; W]; 4];
     let mut mini = goals;
@@ -649,29 +731,26 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
     }
     let piece = spawn.piece;
     let map = CollisionMap::new(board, piece);
-    let free: Planes<u64> = std::array::from_fn(|r| {
-        std::array::from_fn(|x| map.legal[r][x + MAP_X_OFF as usize - 2] >> (NODE_Y_OFF - 2))
-    });
-    let union = flood(spawn, &free);
-    for r in 0..4 {
-        let valid = &free[r];
+    let seen = flood(spawn, &map);
+    const DX: usize = MAP_X_OFF as usize - 2;
+    const DY: i8 = NODE_Y_OFF - 2;
+    for (r, valid) in map.legal.iter().enumerate() {
         for x in 0..W {
-            let rest = union[x] & valid[x] & !(valid[x] << 1);
-            goals[r][x] = rest;
+            let col = x + DX;
+            let rest = seen[col] & valid[col] & !(valid[col] << 1);
             if SPINS {
-                let mut mobile = valid[x] >> 1;
-                if x > 0 {
-                    mobile |= valid[x - 1];
-                }
-                if x + 1 < W {
-                    mobile |= valid[x + 1];
-                }
-                mini[r][x] = rest & !mobile;
-                goals[r][x] &= mobile;
+                let mobile = (valid[col] >> 1) | valid[col - 1] | valid[col + 1];
+                mini[r][x] = (rest & !mobile) >> DY;
+                goals[r][x] = (rest & mobile) >> DY;
+            } else {
+                goals[r][x] = rest >> DY;
             }
         }
     }
     if SPINS && piece == Piece::T {
+        let unpad = |m: &[u64; MAP_WIDTH]| std::array::from_fn(|x| m[x + DX] >> DY);
+        let free = std::array::from_fn(|r| unpad(&map.legal[r]));
+        let union = unpad(&seen);
         let mut padded = [u64::MAX; 16];
         for (x, col) in board.cols.iter().enumerate() {
             padded[x + 2] = col | board.unknown_garbage_rows;
@@ -692,23 +771,11 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
         // case a Mini still needs a successful rotation into the pose.
         if y == spawn.y
             && mini[r][x] & bit != 0
-            && !rotation_targets(spawn.rot).iter().any(|&from| {
-                if free[from as usize][x] & bit != 0 {
-                    return true;
-                }
-                kick_offsets(piece, from, spawn.rot).any(|(dx, dy)| {
-                    let src = PieceState {
-                        rot: from,
-                        ..spawn.offset(-dx, -dy)
-                    };
-                    let sx = (src.x + 2) as usize;
-                    sx < W
-                        && src.y >= -2
-                        && (union[sx] & free[from as usize][sx] & (1u64 << (src.y + 2))) != 0
-                        && map
-                            .rotate(board, src, spawn.rot)
-                            .is_some_and(|turn| turn.state == spawn)
-                })
+            && !rotation_targets(spawn.rot)
+                .iter()
+                .any(|&from| map.legal[from as usize][x + DX] & (bit << DY) != 0)
+            && !map.kick_sources(spawn).any(|(src, _)| {
+                seen[(src.x + MAP_X_OFF) as usize] & (1 << (src.y + NODE_Y_OFF)) != 0
             })
         {
             mini[r][x] &= !bit;

@@ -156,12 +156,12 @@ private theorem o_spin (w : World) (p : Pose) (ho : p.piece = .o) (r : Rotation)
   have no : (p.piece == .t) = false := by rw [ho];decide
   simp only [verdict,grounded,h,no,Bool.false_and,Bool.false_eq_true,if_false]
 
-private theorem o_turn (w : World) (p : Pose) (ho : p.piece = .o) (r : Rotation) :
-    turn w.board p r =
+private theorem o_turn (w : World) (p : Pose) (ho : p.piece = .o) (r : Rotation) (lower : Bool) :
+    turn w.board p r lower =
       if blocked w.board p then none else some ({p with rot:=p.rot+r},1) := by
   have shift : p.move 0 0 = p := by simp [Pose.move,Pose.make,restore_coord]
   have no : kicks p.piece p.rot (p.rot+r) = [] := by simp [kicks,ho]
-  simp only [turn,no,List.enum,List.enumFrom,List.map,shift,List.find?_cons,o_clear w.board p ho]
+  simp only [turn,no,List.enum,List.enumFrom,List.map,ite_self,shift,List.find?_cons,o_clear w.board p ho]
   cases blocked w.board p <;>rfl
 
 theorem o_rotation (w : World) (s : State) (ho : s.body.pose.piece = .o) (r t : Rotation) :

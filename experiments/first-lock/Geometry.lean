@@ -118,9 +118,11 @@ def verdict (b : Board) (p : Pose) (test : Nat) : Spin :=
   else if blocked b (p.move (-1) 0) && blocked b (p.move 1 0) && blocked b (p.move 0 1)
     then .mini else .plain
 
-def turn (b : Board) (p : Pose) (byRot : Rotation) : Option (Pose × Nat) :=
+def turn (b : Board) (p : Pose) (byRot : Rotation) (lower : Bool := false) : Option (Pose × Nat) :=
   let rot := p.rot + byRot
-  let candidates := ((0,0) :: kicks p.piece p.rot rot).enum.map fun (i,(x,y)) =>
+  let offsets := kicks p.piece p.rot rot
+  let steps := if lower then offsets.map (fun (x,y) => (x,y-1)) else offsets
+  let candidates := ((0,0) :: steps).enum.map fun (i,(x,y)) =>
     ({ p.move x y with rot }, i + 1)
   candidates.find? fun (q,_) => !blocked b q
 

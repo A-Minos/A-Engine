@@ -84,6 +84,25 @@ def arrive : Nat → Travel → Mark → Exits
     ⟨none,m.split (if m.band.wide then wideLo else lo) (if m.band.wide then wideHi else hi)⟩
   | k+1, .row t, m => arrive k t m.below
 
+-- Count only whole rows that fit. An extra probe at zero clearance
+-- still hits; an exact stop on that same row stays live.
+private def project (m : Mark) : Nat → Travel → Nat → Exits
+  | k+1, .row t, n => project m k t (n+1)
+  | k, t, n => arrive k t (m.jump n)
+
+private def projected (room : Nat) (t : Travel) (m : Mark) := project m room t 0
+
+@[csimp] theorem arrive_eq : arrive = projected := by
+  funext room t m
+  suffices ∀ n, arrive room t (m.jump n) = project m room t n from this 0
+  induction room generalizing t with
+  | zero => intro n; cases t <;> rfl
+  | succ k ih =>
+    intro n
+    cases t with
+    | stop | part => rfl
+    | row t => rw [arrive,project,← Mark.jump_succ,ih]
+
 -- Several charges may share a flight if every whole probe agrees.
 -- Only the last fractional probe may widen, never a stop or collision.
 def Travel.covers : Travel → Travel → Bool

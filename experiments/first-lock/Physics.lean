@@ -86,12 +86,19 @@ def Body.moved (b : Body) : Body := { b with resets := cap 15 (b.resets.val+1) }
 
 def Body.resetDelay (b : Body) := if b.resets.val < 15 then { b with locking := 0 } else b
 
+-- ComputeKick tries the current pose in place. At an exact integer
+-- floor(y)+.1 belongs to the next row, so the remaining tests start
+-- there while the phase reset is still active.
+def Body.lowerKick (b : Body) := b.y.isInt && b.total.val ≤ 30
+
 def Body.turn (b : Body) (w : World) (p : Pose) (test : Nat) : Body :=
-  let y := if test > 1 && b.total.val ≤ 30 then int b.y.floor + frac 1 10 else b.y
+  let reset := decide (test > 1) && decide (b.total.val ≤ 30)
+  let y := if reset then int b.y.floor + frac 1 10 else b.y
+  let dy := signed b.pose.y - signed p.y
   let next := { b.moved with
     pose := p
     spin := verdict w.board p test
-    y := y + int (signed b.pose.y - signed p.y)
+    y := y + int (if reset && b.y.isInt then dy-1 else dy)
     turns := cap 63 (b.turns.val + 1)
     total := cap 31 (b.total.val + 1) }
   next.resetDelay
@@ -141,7 +148,7 @@ def swap (w : World) (s : State) : State :=
     { s with held := true, body := if w.instant s then slam w 41 b else b }
 
 def rotate (w : World) (s : State) (d : Rotation) : State :=
-  match turn w.board s.body.pose d with
+  match turn w.board s.body.pose d s.body.lowerKick with
   | none => s
   | some (p,test) => { s with body := s.body.turn w p test }
 

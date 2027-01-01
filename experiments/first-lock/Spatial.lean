@@ -110,7 +110,7 @@ private theorem shifted (ok : Closed w xs ys) (s : State) (dx : Int) (h : Live x
 
 private theorem turned (s : State) (r : Rotation) (h : Live xs s.body s.held)
     (mem : xs.has (twist w s.target r)) (hl : s.locked = false) : Covered xs ys (rotate w s r) := by
-  simp only [rotate]
+  simp only [rotate,h.1.kick]
   simp only [twist,State.target] at mem
   cases e : turn w.board s.body.pose r with
   | none => simp only [Covered,hl,Bool.false_eq_true,if_false]; exact .inr h

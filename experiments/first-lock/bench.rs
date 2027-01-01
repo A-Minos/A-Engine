@@ -136,6 +136,63 @@ fn measure(games: &[RealtimeGame], solve: fn(&RealtimeGame) -> Vec<FirstLock>) -
 pub(super) fn run() {
     let games = sample();
     batch(&games);
+
+    // Open wall-legal columns give 9, 17 or 34 distinct hard drops.
+    // Select boards with no other geometric exits on either branch.
+    let straight = games
+        .iter()
+        .filter(|g| {
+            let board = g.game().board();
+            [g.game().active(), g.game().hold_piece().spawn()]
+                .into_iter()
+                .all(|p| {
+                    let columns = match p.piece {
+                        Piece::O => 9,
+                        Piece::I | Piece::S | Piece::Z => 17,
+                        _ => 34,
+                    };
+                    a_engine::landings(board, p).len() == columns
+                })
+        })
+        .collect::<Vec<_>>();
+    let deadline = Time::from_ticks(u64::MAX);
+    let mut buffer = a_engine::realtime::FirstLockTable::default();
+    let mut times = [0u128; 25];
+    for ns in &mut times {
+        let start = Instant::now();
+        for _ in 0..500 {
+            for &g in &straight {
+                black_box(g).first_locks_into(black_box(deadline), &mut buffer);
+                black_box(&buffer);
+            }
+        }
+        *ns = start.elapsed().as_nanos();
+    }
+    times.sort_unstable();
+    println!(
+        "straight: {} boards, median {:.1} ns/board",
+        straight.len(),
+        times[12] as f64 / (500 * straight.len()) as f64
+    );
+
+    for (piece, cols) in frontier_cases::GATES {
+        let game = RealtimeGame::restore(position(piece.spawn(), cols, infinite())).unwrap();
+        let keys = validate(&game, &game.first_locks());
+        let mut times = [0u128; 11];
+        for ns in &mut times {
+            let start = Instant::now();
+            black_box(&game).first_locks_into(deadline, &mut buffer);
+            black_box(&buffer);
+            *ns = start.elapsed().as_nanos();
+        }
+        times.sort_unstable();
+        println!(
+            "climb-{piece:?}: {} locks through {} ticks, median {} ns",
+            keys.len(),
+            keys.last().unwrap().0.ticks(),
+            times[5]
+        );
+    }
     // Keep the boards and phases fixed. Compare finite rates in the
     // opening, then at the last cut before gravity increases in frame 7201.
     for (sdf, may_20g, late) in [

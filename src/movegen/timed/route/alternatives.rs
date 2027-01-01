@@ -116,13 +116,7 @@ impl Alternatives {
                 Action::Start => break,
                 Action::Tap(k) => keys.push((t, Tap(k))),
                 Action::Slam(k) => keys.extend([(t, SoftUp), (t, Tap(k)), (t, SoftDown)]),
-                Action::Pump(pair, count) => keys.extend(
-                    pair.into_iter()
-                        .rev()
-                        .cycle()
-                        .take(count.into())
-                        .map(|k| (t, Tap(k))),
-                ),
+                Action::Pump(pair, count) => keys.push((t, Pairs(pair, count / 2))),
                 Action::Soft => keys.extend([(t, SoftUp), (t - 1, SoftDown)]),
                 Action::Fall => {
                     // Make a cut explicit if no other event lands on this beat.

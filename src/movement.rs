@@ -37,7 +37,7 @@ pub(crate) fn hard_drop(board: &Board, state: PieceState) -> PieceState {
 }
 
 pub(crate) fn rotate(board: &Board, state: PieceState, to: u8) -> Option<Rotation> {
-    rotate_with(board, state, to, |p| board.collides_active(p))
+    rotate_with(board, state, to, state.y, |p| board.collides_active(p))
 }
 
 // Searches can supply the precomputed collision columns. T corners
@@ -47,22 +47,49 @@ pub(crate) fn rotate_with(
     board: &Board,
     state: PieceState,
     to: u8,
+    kick_y: i8,
     blocked: impl Fn(&PieceState) -> bool,
 ) -> Option<Rotation> {
+    let (state, test) = turn_pose(state, to, kick_y, &blocked)?;
+    let spin = turn_spin(board, state, test, blocked);
+    Some(Rotation { state, test, spin })
+}
+
+#[inline(always)]
+pub(crate) fn turn_pose(
+    state: PieceState,
+    to: u8,
+    kick_y: i8,
+    blocked: impl Fn(&PieceState) -> bool,
+) -> Option<(PieceState, u8)> {
     debug_assert!(to < 4);
     let attempt = PieceState { rot: to, ..state };
-    let (state, test) = if !blocked(&attempt) {
-        (attempt, 1)
-    } else {
-        kick_offsets(state.piece, state.rot, to)
-            .enumerate()
-            .find_map(|(index, (dx, dy))| {
-                let kicked = attempt.offset(dx, dy);
-                (!blocked(&kicked)).then_some((kicked, index as u8 + 2))
-            })?
+    if !blocked(&attempt) {
+        return Some((attempt, 1));
+    }
+    // Only tests after the in-place attempt use the kick phase.
+    let base = PieceState {
+        y: kick_y,
+        ..attempt
     };
-    // Spin is decided at the rotation's destination, before hard drop.
-    let spin = if !blocked(&state.offset(0, -1)) {
+    kick_offsets(state.piece, state.rot, to)
+        .enumerate()
+        .find_map(|(index, (dx, dy))| {
+            let kicked = base.offset(dx, dy);
+            (!blocked(&kicked)).then_some((kicked, index as u8 + 2))
+        })
+}
+
+// Forward and inverse turns use the selected SRS test at the destination,
+// before any hard drop.
+#[inline(always)]
+pub(crate) fn turn_spin(
+    board: &Board,
+    state: PieceState,
+    test: u8,
+    blocked: impl Fn(&PieceState) -> bool,
+) -> Spin {
+    if !blocked(&state.offset(0, -1)) {
         Spin::None
     } else if state.piece == Piece::T
         && let (3.., facing) = t_corners(board, &state)
@@ -79,25 +106,18 @@ pub(crate) fn rotate_with(
         Spin::Mini
     } else {
         Spin::None
-    };
-    Some(Rotation { state, test, spin })
+    }
 }
 
 fn t_corners(board: &Board, state: &PieceState) -> (u32, bool) {
-    let cx = state.x + 1;
-    let cy = state.y + 1;
-    let corner = |dx: i8, dy: i8| board.occupied(cx + dx, cy + dy);
-    let (north_west, north_east, south_east, south_west) =
-        (corner(-1, 1), corner(1, 1), corner(1, -1), corner(-1, -1));
-    let filled = u32::from(north_west)
-        + u32::from(north_east)
-        + u32::from(south_east)
-        + u32::from(south_west);
-    let facing = match state.rot {
-        0 => north_west && north_east,
-        1 => north_east && south_east,
-        2 => south_east && south_west,
-        _ => south_west && north_west,
+    // A legal T can put its lower corners one row below the floor.
+    // Pad that row, then pack SW, SE, NW, NE from low to high.
+    let pair = |x: i8| {
+        let col =
+            board.cols.get(x as usize).copied().unwrap_or(u64::MAX) | board.unknown_garbage_rows;
+        ((col << 1 | 1) >> (state.y + 1)) as u8 & 0b0101
     };
-    (filled, facing)
+    let corners = pair(state.x) | (pair(state.x + 2) << 1);
+    let front = [0b1100, 0b1010, 0b0011, 0b0101][state.rot as usize];
+    (corners.count_ones(), corners & front == front)
 }

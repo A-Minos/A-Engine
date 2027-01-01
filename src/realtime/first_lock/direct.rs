@@ -207,8 +207,10 @@ impl Plan {
     }
 
     pub(super) fn stamp(&self, inputs: &mut [InputEvent], at: Time) {
-        for event in &mut inputs[..self.end as usize] {
-            event.at = at;
+        let (taps, _) = inputs[..self.end as usize].as_chunks_mut::<2>();
+        for [press, release] in taps {
+            press.at = at;
+            release.at = at;
         }
     }
 

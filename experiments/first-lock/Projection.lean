@@ -9,6 +9,9 @@ def Pose.row (p : Pose) := p.piece.origin - signed p.y
 
 def Interior (b : Body) := Inside b.y b.pose.row
 
+theorem Interior.kick {b : Body} (h : Interior b) : b.lowerKick = false := by
+  simp only [Body.lowerKick,(Inside.cell h).2.2,Bool.false_and]
+
 private theorem cast_coord (x : Coord) : signed x = (x.val:Int) - 128 := rfl
 
 theorem row_range (p : Pose) : -199 ≤ p.row ∧ p.row < 200 := by
@@ -21,7 +24,7 @@ theorem restore_coord (x : Coord) : coord (signed x) = x := by
   rw [Int.emod_eq_of_lt (by omega) (by omega)]
   exact Nat.mod_eq_of_lt x.isLt
 
-private theorem signed_coord (x : Int) (l : -128 ≤ x) (h : x < 128) : signed (coord x) = x := by
+theorem signed_coord (x : Int) (l : -128 ≤ x) (h : x < 128) : signed (coord x) = x := by
   simp only [cast_coord,coord,Fin.ofNat]
   rw [Int.emod_eq_of_lt (by omega) (by omega)]
   have eq := Int.toNat_of_nonneg (show 0 ≤ x+128 by omega)
@@ -144,6 +147,28 @@ private theorem found {α : Type} (pred : α → Bool) (l : List α) (a : α)
     · exact List.mem_cons.mpr (.inl (Option.some.inj h).symm)
     · exact List.mem_cons.mpr (.inr (ih h))
 
+-- Test 1 is independent of the kick phase. Every element in the tail
+-- has a positive zero-based index and hence a test number of at least 2.
+theorem turn_at {board : Board} {p q : Pose} {r : Rotation} {test : Nat}
+    (ok : turn board p r = some (q,test)) (lower : Bool) (keep : test = 1 ∨ lower = false) :
+    turn board p r lower = some (q,test) := by
+  rcases keep with rfl|rfl
+  · simp only [turn,List.enum,List.enumFrom,List.map,List.find?_cons] at ok ⊢
+    split at ok
+    · exact ok
+    · obtain ⟨⟨i,x,y⟩,mem,eq⟩ := List.mem_map.mp (found _ _ _ ok)
+      have after (ds : List Cell) (n : Nat) (h : (i,(x,y)) ∈ ds.enumFrom n) : n ≤ i := by
+        induction ds generalizing n with
+        | nil => cases h
+        | cons d ds ih =>
+          rcases List.mem_cons.mp h with e|t
+          · have : i = n := congrArg Prod.fst e;omega
+          · exact Nat.le_trans (Nat.le_succ _) (ih _ t)
+      have := after _ _ mem
+      have : i+1 = 1 := congrArg Prod.snd eq
+      omega
+  · exact ok
+
 theorem kind_turn (board : Board) (p q : Pose) (r : Rotation) (test : Nat)
     (h : turn board p r = some (q,test)) : q.piece = p.piece := by
   unfold turn at h
@@ -171,7 +196,8 @@ theorem interior_turn (w : World) (b : Body) (h : Interior b) (r : Rotation) (q 
     rw [← change]
     have bounds := row_range q
     exact old.translate _ range.1 range.2 (by omega) (by omega)
-  simp only [Interior,Body.turn,(after_delay _).1,(after_delay _).2.1,(after_delay _).2.2]
+  simp only [Interior,Body.turn,(after_delay _).1,(after_delay _).2.1,(after_delay _).2.2,
+    (Inside.cell h).2.2,Bool.and_false,Bool.false_eq_true,if_false]
   exact ⟨new,trivial,trivial⟩
 
 theorem interior_spawn (p : Pose) : Inside (int p.row - frac 4 100) p.row :=
