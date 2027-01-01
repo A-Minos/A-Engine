@@ -6,7 +6,7 @@ import Lifetime
    The trace forgets geometry and the identity of keys, not the consumption
    of pending batches and live signatures. All bounds apply to prefixes.
    Count logical calls, layers and edges. Not included: geometric witness
-   generation (direct_locks and forecast), table internals except the
+   generation (direct_locks, forecast and launch), table internals except the
    final-turn queues, allocation, sorting, visit and hash-table costs. -/
 namespace FirstLock.QueryCost
 
@@ -16,7 +16,7 @@ structure Clock where
 
 structure Window where
   start : Nat
-  launch : Bool -- still consuming first_cuts
+  launch : Bool -- first_cuts forces a singleton at or after unlock
   firstSlam : Option Nat
 
 -- cap = min(deadline, next pending beat - 1). firstSlam is the result
@@ -227,8 +227,8 @@ private theorem through_fee (p cut shared : Nat) (tags : Nat → Nat) (pos : 0 <
   dsimp only [through];omega
 
 -- On a loose rejection no rollback occurs. A loose hit calls through
--- even when the resulting tight probe fails. The final candidate of
--- the interval has no loose probe.
+-- even when the resulting tight probe fails. A direct through (.last)
+-- skips the loose probe. These choices can vary at every cut.
 inductive Visit where
   | reject
   | retry (tags : Nat → Nat)
@@ -353,6 +353,7 @@ structure Cursor where
   pending : Nat -- signatures, not BTreeMap keys
   live : Nat
   left : Nat -- remaining first cuts
+  armed : Bool := true -- the one-shot unlock probe has not been consumed
 
 -- Padded counters. layers pays for *one* call up to each check; the
 -- multiplicities of Sample, Exact and survives are applied separately.
@@ -364,6 +365,7 @@ structure Counts where
   refined : Nat := 0
   settled : Nat := 0
   waits : Nat := 0
+  unlocks : Nat := 0
   extended : Nat := 0
   peak : Nat := 0
   tags : Nat := 0
@@ -373,7 +375,7 @@ structure Counts where
 
 def Counts.plus (x y : Counts) : Counts :=
   ⟨x.layers+y.layers,x.checks+y.checks,x.cuts+y.cuts,x.slices+y.slices,
-    x.refined+y.refined,x.settled+y.settled,x.waits+y.waits,
+    x.refined+y.refined,x.settled+y.settled,x.waits+y.waits,x.unlocks+y.unlocks,
     x.extended+y.extended,max x.peak y.peak,x.tags+y.tags,
     x.survivals+y.survivals,x.late+y.late,max x.pendingPeak y.pendingPeak⟩
 
@@ -397,6 +399,12 @@ inductive Event (c : Clock) (allowed : Window → Nat → Prop) : Cursor → Cur
   | activate (s : Cursor) (t cap n added : Nat)
       (later : s.beat ≤ t) (take : 0 < n) (available : n ≤ s.pending) (fresh : added ≤ n) :
       Event c allowed s {s with beat:=t, cap:=cap, pending:=s.pending-n, live:=s.live+added} {}
+  -- Before building any Slice. A miss also clears the flag; a hit can
+  -- empty the live set without paying for a Sample or an Exact attempt.
+  | unlock (s : Cursor) (w : Window) (ready : Inside c w s.cap s.beat)
+      (limit : allowed w s.cap) (armed : s.armed) (safe : 1 < c.safe.val)
+      (due : s.beat = c.safe.val) (n : Nat) (found : n ≤ s.live) :
+      Event c allowed s {s with live:=s.live-n, armed:=false} {settled:=n,unlocks:=1}
   | probe (s : Cursor) (w : Window) (ready : Inside c w s.cap s.beat)
       (limit : allowed w s.cap)
       (o : Outcome s.beat (check c (w.last c s.cap) s.beat))
@@ -439,6 +447,11 @@ private theorem Step.paid (step : Step T c s d m) (pos : 0 < s.beat) : Paid T c 
       exact Nat.add_le_add (Nat.mul_le_mul_right _ (by omega))
         ((reserve_mono _ _ _ _ _ _ (by split <;> omega)).1 rfl)
     · split <;> omega
+  | unlock =>
+    constructor <;> dsimp only <;> try omega
+    unfold Cursor.balance Cursor.changes;dsimp only
+    rw [Nat.zero_add]
+    exact Nat.add_le_add_right (Nat.mul_le_mul_right _ (by omega)) _
   | activate t gate n added later take available fresh =>
     constructor <;> dsimp only <;> try omega
     have save := discount T (2*(s.pending-n)+(s.live+added)) s.changes
@@ -464,16 +477,18 @@ private theorem Step.paid (step : Step T c s d m) (pos : 0 < s.beat) : Paid T c 
     · split <;> omega
 
 def rank (T : Nat) (s : Cursor) :=
-  s.changes + (T+1-s.beat) + s.left
+  s.changes + (T+1-s.beat) + s.left + s.armed.toNat
 
 -- No uncharged restart cycle. A check either advances its scan or
--- consumes a live key. Activation consumes at least one pending key.
+-- consumes a live key. Activation consumes at least one pending key;
+-- even an unsuccessful Unlock consumes the one-shot flag.
 theorem Step.decreases (step : Step T c s d m) (pos : 0 < s.beat) :
     rank T d < rank T s := by
   have h := step.paid pos
   have cuts := h.cuts
   have count := h.checks
-  cases step <;> dsimp only [rank,Cursor.changes,expense] at * <;> omega
+  cases step <;> dsimp only [rank,Cursor.changes,expense] at * <;> try omega
+  simp [show s.armed = true from ‹s.armed›];omega
 
 inductive History (c : Clock) (allowed : Window → Nat → Prop) : Cursor → Cursor → Counts → Prop where
   | stop (s : Cursor) : History c allowed s s {}
@@ -494,6 +509,8 @@ theorem History.limit {allowed : Window → Nat → Prop} (h : History c allowed
     | first n skip left found => exact .first _ n skip left found
     | activate t cap n added later take available fresh =>
       exact .activate _ t cap n added later take available fresh
+    | unlock w ready ok armed safe due n found =>
+      exact .unlock _ w ready (bound _ _ ok) armed safe due n found
     | probe w ready ok o found a safety =>
       exact .probe _ w ready (bound _ _ ok) o found a safety
 
@@ -513,7 +530,7 @@ private structure Extended (T : Nat) (m : Counts) : Prop where
 
 private theorem Step.extended (step : Step T c s d m) : Extended T m := by
   cases step with
-  | first | activate => constructor <;> exact Nat.zero_le _
+  | first | activate | unlock => constructor <;> exact Nat.zero_le _
   | probe win ready limit o _ a safety =>
     let j := check c (win.last c s.cap) s.beat
     obtain ⟨lo,hi,_⟩ := ready.progress limit
@@ -570,6 +587,7 @@ structure Run (T K : Nat) where
   clock : Clock
   charged : Option Nat
   trial : ∀ n, charged = some n → n ≤ T
+  eligible : charged.isSome → clock.safe.val ≤ 1
   warm : Nat
   initial : Cursor
   first : initial.beat = 1
@@ -578,6 +596,47 @@ structure Run (T K : Nat) where
   final : Cursor
   counts : Counts
   trace : Trace T clock initial final counts
+
+private theorem Trace.unlocks (h : Trace T c s d m) :
+    m.unlocks + d.armed.toNat ≤ s.armed.toNat ∧
+    (0 < m.unlocks → 1 < c.safe.val ∧ c.safe.val ≤ T) := by
+  induction h with
+  | stop => simp
+  | @more a b d x y step _ ih =>
+    dsimp only [Counts.plus]
+    cases step with
+    | unlock w ready limit armed safe due =>
+      have := ready.shape
+      simp [armed] at ih ⊢;omega
+    | first | activate | probe => simpa only [expense,Nat.zero_add] using ih
+
+-- The initial Charged trial and the later Unlock probe are disjoint.
+-- Re-entering the unlock beat after a hit does not re-arm the probe.
+theorem Run.unlocks (r : Run T K) :
+    r.counts.unlocks ≤ 1 ∧
+    (0 < r.counts.unlocks → 1 < r.clock.safe.val ∧ r.clock.safe.val ≤ T ∧ r.charged = none) := by
+  obtain ⟨count,guard⟩ := r.trace.unlocks
+  refine ⟨by cases h : r.initial.armed <;> simp [h] at count <;> omega,?_⟩
+  intro used
+  obtain ⟨safe,limit⟩ := guard used
+  refine ⟨safe,limit,?_⟩
+  cases h : r.charged with
+  | none => rfl
+  | some => exact False.elim (Nat.not_le_of_lt safe (r.eligible (by rw [h];rfl)))
+
+def Run.trialLayers (r : Run T K) :=
+  (r.charged.map Nat.succ).getD 0 + r.counts.unlocks * (r.clock.safe.val+1)
+
+theorem Run.trial_bound (r : Run T K) : r.trialLayers ≤ T+1 := by
+  unfold trialLayers
+  rcases Nat.eq_zero_or_pos r.counts.unlocks with zero|used
+  · rw [zero,Nat.zero_mul,Nat.add_zero]
+    cases h : r.charged with
+    | none => exact Nat.zero_le _
+    | some n => exact Nat.succ_le_succ (r.trial n h)
+  · obtain ⟨_,limit,none⟩ := r.unlocks.2 used
+    rw [none,show r.counts.unlocks = 1 by have := r.unlocks.1;omega,Nat.one_mul]
+    exact Nat.le_trans (Nat.le_of_eq (Nat.zero_add _)) (Nat.succ_le_succ limit)
 
 def layers (T K : Nat) := 2*K*(T+1)+phase T
 
@@ -663,6 +722,8 @@ private theorem Step.rounds (step : Step T c s d m) (pos : 0 < s.beat) :
     have := mark_mono s.cap later
     dsimp only [Cursor.fuel,Cursor.changes,Cursor.survivalFuel]
     by_cases empty : s.pending = 0 <;> simp only [empty,if_true,if_false] <;> omega
+  | unlock =>
+    dsimp only [Cursor.fuel,Cursor.changes,Cursor.survivalFuel];omega
   | activate t gate n added later =>
     have := remaining_mono T c.stable pos later
     have : mark gate t ≤ 1 := by unfold mark;split <;> omega
@@ -733,7 +794,7 @@ private theorem History.late {allowed : Window → Nat → Prop} (h : History c 
     have each : x.late ≤ x.settled + x.survivals := by
       have gate : x.pendingPeak ≤ 65535 := by omega
       cases step with
-      | first | activate => exact Nat.zero_le _
+      | first | activate | unlock => exact Nat.zero_le _
       | probe win ready =>
         have le : check c (win.last c a.cap) a.beat ≤ a.cap := by
           have := ready.shape
@@ -837,40 +898,46 @@ abbrev Work := Item → Nat
 
 def Work.Within (x y : Work) := ∀ item, x item ≤ y item
 
+-- Three words, reset budget and record heights. ReverseCost.Masks
+-- pays for the initial queue and all later pushes from this same sum.
+def maskWrites := 192 + 16 + 40
+
 -- B counts distinct bodies at one physical time in one pass, before
 -- projecting to the visit key. It must also cover the boundary projection
 -- (slot, raw height, kick row, total). A duplicate stack pop is not an
 -- expansion: charge it separately to the edge that pushed it.
 --
--- Per check: two Sample + Exact pairs, one survives. Warm-up: Charged
--- plus two Opening layers, instant and boundary_landings. Per expansion:
+-- Per check: two Sample + Exact pairs, one survives. Separately: Charged
+-- or Unlock, two Opening layers, instant and boundary_landings. Per expansion:
 -- 9 immediate, 1 burst, 20 wait edges (hard drop is a vertex test).
 -- For first_wait separately try both rates from each boundary start.
 -- The saved frontier has at most B entries at zero and at each first cut.
 --
 -- One Slice per new window, plus each safety refinement. Count extend
 -- calls by the saved levels and the actual sequence of rollback tests.
--- last_turns runs TurnQueue.solve once or twice, each with fuel 192V.
+-- Each Slice caches two final-turn tables. Each of the two Exact calls
+-- per check may also build one table apiece for two and three beats left.
 -- Time-zero record writes at most once per key; each later tape requires
--- a successful remove. Projection witnesses are not Search::tape calls.
-private def charge (T B V charged writes : Nat) (m : Counts) : Work
+-- a successful remove. Geometric witnesses are separate, including
+-- the record/tape calls made inside launch's drive before scheduling.
+private def charge (T B V trialLayers writes : Nat) (m : Counts) : Work
   | .checks => m.checks
   | .candidates => m.cuts
   | .sampleLayers | .exactLayers => 2*m.layers
   | .survivalLayers => m.layers
-  | .expansions => (5*m.layers+charged+4)*B
-  | .actions => 30*((5*m.layers+charged+4)*B) + 2*m.waits*B
+  | .expansions => (5*m.layers+trialLayers+4)*B
+  | .actions => 30*((5*m.layers+trialLayers+4)*B) + 2*m.waits*B
   | .stackPops => 1+5*B + m.checks + 29*(m.layers*B)
   | .frontierTests => (2*m.cuts+2*m.checks)*(1+(m.waits+1)*B)
   | .slices => m.slices+m.refined
   | .extensions => m.extended
   | .tagChecks => m.tags
   | .peakFrames => (m.slices+m.refined)*((T+9)/10)
-  | .maskPops => 2*(m.slices+m.refined)*(192*V)
+  | .maskPops => (2*(m.slices+m.refined) + 4*m.checks)*(maskWrites*V)
   | .tapeEvents => writes*tape T B
 
 def Run.bill (r : Run T K) (B V : Nat) : Work :=
-  charge T B V (r.charged.map Nat.succ |>.getD 0)
+  charge T B V r.trialLayers
     (K+r.warm+r.counts.settled) r.counts
 
 def budget (T K B V : Nat) : Work :=
@@ -910,19 +977,17 @@ theorem budget_mono {a b : Nat} (h : a ≤ b) (K B V : Nat) :
       (Nat.mul_le_mul_left 2 (Nat.add_le_add_right h _)) checks) K) h
   | tagChecks => exact Nat.mul_le_mul (by omega) (Nat.sub_le_sub_right h _)
   | peakFrames => exact Nat.mul_le_mul (Nat.add_le_add_right checks K) (by omega)
-  | maskPops => exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 2 (Nat.add_le_add_right checks K))
+  | maskPops => exact Nat.mul_le_mul_right _ (Nat.add_le_add
+      (Nat.mul_le_mul_left 2 (Nat.add_le_add_right checks K)) (Nat.mul_le_mul_left 4 checks))
   | tapeEvents => exact Nat.mul_le_mul_left _ inputs
 
 theorem Run.bound (r : Run T K) (B V : Nat) :
     (r.bill B V).Within (budget T K B V) := by
   obtain ⟨paid,cuts,_,slices,refined,writes,first⟩ := r.amortized
   have := r.rounds
-  have trial : (r.charged.map Nat.succ |>.getD 0) ≤ T+1 := by
-    cases h : r.charged with
-    | none => exact Nat.zero_le _
-    | some n => exact Nat.succ_le_succ (r.trial n h)
+  have trial := r.trial_bound
   have nodes := Nat.mul_le_mul_right B
-    (show 5*r.counts.layers+(r.charged.map Nat.succ |>.getD 0)+4 ≤ 5*layers T K+(T+1)+4 by omega)
+    (show 5*r.counts.layers+r.trialLayers+4 ≤ 5*layers T K+(T+1)+4 by omega)
   intro item
   cases item <;> dsimp only [bill,budget,charge] <;> try omega
   · exact Nat.add_le_add (Nat.mul_le_mul_left _ nodes) (Nat.mul_le_mul_right _ (by omega))
@@ -952,8 +1017,8 @@ theorem Run.opening_only (r : Run T K) (B V : Nat) (span : r.counts.peak ≤ 1) 
     rw [Nat.sub_eq_zero_of_le (by omega : min T r.counts.peak ≤ 1),Nat.mul_zero] at h
     exact Nat.eq_zero_of_le_zero h
 
--- Each off-grid cut either locks immediately or starts ONE aligned
--- first_locks_into. Use a common bound for those independent calls.
+-- Each off-grid cut either locks, is covered by an earlier live cut,
+-- or starts ONE aligned first_locks_into.
 theorem opening_count (s : State) : (openings s).length ≤ 10 := by
   have aux (xs : List (Fin 10)) (f : Fin 10 → Option (List Action)) :
       (xs.filterMap f).length ≤ xs.length := by
@@ -964,6 +1029,50 @@ theorem opening_count (s : State) : (openings s).length ≤ 10 := by
   unfold openings;split
   · decide
   · exact aux _ _
+
+-- earlier.iter().rev().any: count one advance_motion even for a trial
+-- that locks. Push every live cut, including a covered one, after testing.
+private def tried (test : α → Bool) : List α → Nat
+  | [] => 0
+  | x::xs => 1 + if test x then 0 else tried test xs
+
+def splitProbes (covers : α → α → Bool) : List α → List α → Nat
+  | _,[] => 0
+  | earlier,x::xs => tried (fun y => covers y x) earlier + splitProbes covers (x::earlier) xs
+
+private theorem pairs (covers : α → α → Bool) (earlier xs : List α) :
+    2 * splitProbes covers earlier xs + xs.length ≤
+      xs.length * (2*earlier.length + xs.length) := by
+  have scan (test : α → Bool) (ys : List α) : tried test ys ≤ ys.length := by
+    induction ys with
+    | nil => exact Nat.le_refl _
+    | cons y ys ih => rw [tried,List.length_cons];split <;> omega
+  induction xs generalizing earlier with
+  | nil => simp [splitProbes]
+  | cons x xs ih =>
+    have := scan (fun y => covers y x) earlier
+    have tail := ih (x::earlier)
+    simp only [splitProbes,List.length_cons,Nat.succ_mul,Nat.mul_succ,Nat.mul_add,Nat.mul_one] at tail ⊢
+    omega
+
+-- live selects the cuts within the inclusive deadline whose first
+-- advance did not lock. Failed advances never enter the earlier list.
+theorem off_grid_probes (s : State) (live : List Action → Bool)
+    (covers : List Action → List Action → Bool) :
+    let xs := (openings s).filter live
+    let probes := splitProbes covers [] xs
+    probes ≤ xs.length*(xs.length-1)/2 ∧ probes ≤ 45 ∧ (openings s).length + probes ≤ 55 := by
+  intro xs probes
+  have h : 2*probes + xs.length ≤ xs.length*xs.length := by
+    simpa only [List.length_nil,Nat.mul_zero,Nat.zero_add] using pairs covers [] xs
+  have cuts := opening_count s
+  have count (ys : List (List Action)) : (ys.filter live).length ≤ ys.length := by
+    induction ys with
+    | nil => exact Nat.le_refl _
+    | cons y ys ih => cases h : live y <;> simp [List.filter_cons,h] <;> omega
+  have liveCount : xs.length ≤ 10 := Nat.le_trans (count _) cuts
+  have bound := Nat.mul_le_mul liveCount (Nat.sub_le_sub_right liveCount 1)
+  rw [Nat.mul_sub_left_distrib,Nat.mul_one] at bound ⊢;omega
 
 def offGrid (s : State) (suffix : List Action → Option (Run T K)) (B V : Nat) : Work :=
   fun item => sum (fun init => match suffix init with

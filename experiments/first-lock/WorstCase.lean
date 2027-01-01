@@ -59,6 +59,7 @@ structure Grid (g : World) (s : State) (deadline : Nat) where
   aligned : s.now.val%5 = 0
   charged : Option (Fin 65536)
   trial : ∀ n, charged = some n → n.val ≤ deadline
+  eligible : charged.isSome → s.safe.val ≤ 1
   warm : Nat
   initial : Cursor
   first : initial.beat = 1
@@ -73,7 +74,7 @@ structure Grid (g : World) (s : State) (deadline : Nat) where
   history : History (clock s) (fun w cap => cap ≤ deadline ∧ Launch g s w.start) initial final counts
 
 def Grid.run (q : Grid g s deadline) : QueryCost.Run (horizon deadline) PoseRange.keyWidth := by
-  refine ⟨clock s,q.charged.map Fin.val,?_,q.warm,q.initial,q.first,q.prefixCuts,?_,
+  refine ⟨clock s,q.charged.map Fin.val,?_,?_,q.warm,q.initial,q.first,q.prefixCuts,?_,
     q.final,q.counts,q.history.limit (fun _ _ h => h.2.bound q.source h.1)⟩
   · intro n ok
     cases e : q.charged with
@@ -81,6 +82,9 @@ def Grid.run (q : Grid g s deadline) : QueryCost.Run (horizon deadline) PoseRang
     | some i =>
       rw [e] at ok;cases ok
       exact Nat.le_min.mpr ⟨q.trial i e,Nat.le_trans (Nat.le_of_lt i.isLt) (by decide)⟩
+  · intro enabled
+    apply q.eligible
+    cases h : q.charged <;> rw [h] at enabled <;> exact enabled
   · rw [q.partition]
     exact PoseRange.length_le _ q.owned q.clear q.unique
 
@@ -230,12 +234,13 @@ structure Check (g : World) (s : State) where
 def Check.cost (c : Check g s) := sum Pass.cost c.passes
 
 -- The receipt is the sum of check+1 from the scheduling trace. The
--- four other slots are instant, boundary_landings and both Opening rows.
+-- one independent trial is Charged or Unlock, never both. The four
+-- other slots are instant, boundary_landings and both Opening rows.
 theorem forward (q : Grid g s deadline) (checks : List (Check g s))
     (receipt : sum (fun c => c.last+1) checks = q.counts.layers)
-    (launch : Pass g s ((q.run.charged.map Nat.succ).getD 0))
+    (trial : Pass g s q.run.trialLayers)
     (warm : List (Layer g s)) (early : warm.length ≤ 4) :
-    sum Check.cost checks + launch.cost + sum (fun r => r.nodes.length) warm ≤
+    sum Check.cost checks + trial.cost + sum (fun r => r.nodes.length) warm ≤
       ceiling deadline .expansions := by
   have main (xs : List (Check g s)) :
       sum Check.cost xs ≤ 5 * sum (fun c => c.last+1) xs * Capacity.width := by
@@ -251,9 +256,9 @@ theorem forward (q : Grid g s deadline) (checks : List (Check g s))
   have paid := main checks
   rw [receipt] at paid
   apply Nat.le_trans _ (grid q .expansions)
-  change _ ≤ (5*q.counts.layers+(q.run.charged.map Nat.succ).getD 0+4)*Capacity.width
+  change _ ≤ (5*q.counts.layers+q.run.trialLayers+4)*Capacity.width
   rw [Nat.add_mul,Nat.add_mul]
-  refine Nat.add_le_add (Nat.add_le_add paid (Nat.le_trans (pass_bound q launch)
+  refine Nat.add_le_add (Nat.add_le_add paid (Nat.le_trans (pass_bound q trial)
     (Nat.mul_le_mul (Nat.min_le_left ..) (Capacity.root_bound g s)))) ?_
   exact Nat.le_trans (sum_bound warm _ _ (fun r _ =>
     Capacity.layer q.source q.aligned r.nodes r.live r.accepted)) (Nat.mul_le_mul early (Capacity.root_bound g s))
@@ -262,9 +267,9 @@ theorem forward (q : Grid g s deadline) (checks : List (Check g s))
 -- receipts, independently of the sum of their padded window lengths.
 theorem forward_live (q : Grid g s deadline) (checks : List (Check g s))
     (once : checks.length ≤ q.counts.checks)
-    (launch : Pass g s ((q.run.charged.map Nat.succ).getD 0))
+    (trial : Pass g s q.run.trialLayers)
     (warm : List (Layer g s)) (early : warm.length ≤ 4) :
-    let visited := sum Check.cost checks + launch.cost + sum (fun r => r.nodes.length) warm
+    let visited := sum Check.cost checks + trial.cost + sum (fun r => r.nodes.length) warm
     visited ≤ (5*q.counts.checks*(Lifetime.liveLimit+1)+65536+4)*Capacity.atRoot g s ∧
     visited ≤ 9459343004756822239919517389190 := by
   let B := Capacity.atRoot g s
@@ -273,15 +278,22 @@ theorem forward_live (q : Grid g s deadline) (checks : List (Check g s))
     apply Nat.le_trans (sum_bound c.passes _ (span*B) (fun p _ =>
       Nat.le_trans (pass_bound q p) (Nat.mul_le_mul_right _ (Nat.min_le_right ..))))
     exact Nat.mul_le_mul_right _ c.calls
-  have charged : (q.run.charged.map Nat.succ).getD 0 ≤ 65536 := by
-    change ((q.charged.map Fin.val).map Nat.succ).getD 0 ≤ 65536
-    cases q.charged <;> dsimp <;> omega
+  have charged : q.run.trialLayers ≤ 65536 := by
+    unfold Run.trialLayers
+    rcases Nat.eq_zero_or_pos q.run.counts.unlocks with zero|used
+    · rw [zero,Nat.zero_mul,Nat.add_zero]
+      change ((q.charged.map Fin.val).map Nat.succ).getD 0 ≤ 65536
+      cases q.charged <;> dsimp <;> omega
+    · rw [(q.run.unlocks.2 used).2.2]
+      have := q.run.unlocks.1
+      rw [show q.run.counts.unlocks = 1 by omega,Nat.one_mul]
+      dsimp;omega
   intro visited
   have bound : visited ≤ (5*q.counts.checks*span+65536+4)*B := by
     rw [Nat.add_mul,Nat.add_mul,Nat.mul_comm 5,Nat.mul_assoc,Nat.mul_assoc]
     exact Nat.add_le_add (Nat.add_le_add
       (Nat.le_trans (sum_bound checks _ _ (fun c _ => per c)) (Nat.mul_le_mul_right _ once))
-      (Nat.le_trans (pass_bound q launch)
+      (Nat.le_trans (pass_bound q trial)
         (Nat.mul_le_mul_right _ (Nat.le_trans (Nat.min_le_left ..) charged))))
       (Nat.le_trans (sum_bound warm _ _ (fun r _ =>
         Capacity.layer q.source q.aligned r.nodes r.live r.accepted)) (Nat.mul_le_mul_right _ early))
@@ -290,20 +302,133 @@ theorem forward_live (q : Grid g s deadline) (checks : List (Check g s))
   exact Nat.le_trans (Nat.mul_le_mul (Nat.add_le_add_right (Nat.add_le_add_right
     (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 5 count)) _) _) (Capacity.root_bound g s)) (by decide)
 
--- Every live opening has to supply its aligned run. Only a first wait
--- that already finished is exempt. Initial motion and tape copies are
--- accounted for separately by QueryCost.off_grid_merge.
+-- Only issued calls need an aligned run. Live cuts outside the deadline
+-- or covered by an earlier split have none. QueryCost.off_grid_probes
+-- and off_grid_merge account for initial motion, trials and tape copies.
 def Suffixes (w : World) (p : Game) (n : Nat) :=
-  ∀ init ∈ openings p.1, (after w p init).1.done = false → Grid w (after w p init).1 n
+  ∀ init ∈ openings p.1, (after w p init).1.done = false → Option (Grid w (after w p init).1 n)
 
 def openingWork (w : World) (p : Game) (n : Nat) (calls : Suffixes w p n) :=
   offGrid p.1 (fun init =>
     if h : init ∈ openings p.1 ∧ (after w p init).1.done = false then
-      some (calls init h.1 h.2).run else none) Capacity.width PoseRange.width
+      (calls init h.1 h.2).map Grid.run else none) Capacity.width PoseRange.width
 
 theorem off_grid (w : World) (p : Game) (n : Nat) (calls : Suffixes w p n) :
     (openingWork w p n calls).Within (fun item => 10 * ceiling n item) := by
   unfold openingWork;apply QueryCost.off_grid
+
+-- A second positive segment consumes another safety step. It need not
+-- give the same descent: off_grid actually tests the two resulting bodies.
+private def sooner (s : State) := {s with safe:=cap 7 (s.safe.val-1)}
+
+private theorem descent (w : World) (dt : Scalar) (forced : Bool) (n : Nat) (d : Scalar) (s : State) :
+    let q := descend w dt forced n d s
+    descend w dt forced n d (sooner s) = sooner q ∧ (q.held,q.soft) = (s.held,s.soft) := by
+  induction n generalizing d s with
+  | zero => exact ⟨rfl,rfl⟩
+  | succ n ih =>
+    simp only [descend,show (sooner s).body = s.body from rfl]
+    split
+    · exact ⟨rfl,rfl⟩
+    · generalize (if d < 1 then d else 1) = step
+      cases fallStep w s.body step with
+      | none => dsimp only;split <;> exact ⟨rfl,rfl⟩
+      | some b =>
+        let next := if b.pose.y == s.body.pose.y then b else {b with spin:=Spin.plain}
+        exact ih (d-step) {s with body:=next}
+
+private theorem segment (w : World) (s : State) (d : Fin 10) :
+    let q := gravity w s d
+    gravity w (sooner s) d = sooner q ∧ (q.held,q.soft) = (s.held,s.soft) := by
+  let f := decide (s.body.resets.val ≥ 15) && grounded w.board s.body.pose
+  let a := {sooner s with now:=Fin.ofNat' (endTick s d) (by decide)}
+  have ⟨eq,same⟩ := descent w (duration s d) f 41 (fallDistance w s (duration s d) f) a
+  simp only [gravity,show (sooner s).done = s.done from rfl,
+    show legalCut (sooner s) d = legalCut s d from rfl,show endTick (sooner s) d = endTick s d from rfl]
+  split
+  · exact ⟨rfl,rfl⟩
+  · split
+    · exact ⟨congrArg (fun q => {q with gravity:=s.gravity+Scalar.increment}) eq,same⟩
+    · exact ⟨eq,same⟩
+
+-- Do not blindly replay disabled hard drops: one of them might now lock.
+-- Omit no-op inputs, and commute every other step with the extra decrement.
+private theorem earlier_path (w : World) (s : State) (l : List Action) :
+    ∃ k, Agenda.play w (sooner s) k = sooner (Agenda.play w s l) := by
+  induction l generalizing s with
+  | nil => exact ⟨[],rfl⟩
+  | cons a l ih =>
+    let q := (motion w).step s a
+    obtain ⟨k,tail⟩ := ih q
+    by_cases noop : q = s
+    · exact ⟨k,(congrArg (fun t => Agenda.play w (sooner t) k) noop.symm).trans tail⟩
+    have step : (motion w).step (sooner s) a = sooner q := by
+      cases a with
+      | wait d => exact (segment w s d).1
+      | release key =>
+        cases key <;> try rfl
+        simp only [q,Motion.step,motion,sooner,State.done];split <;> rfl
+      | press key =>
+        change press w s key ≠ s at noop
+        by_cases drop : key = .drop
+        · subst key
+          have ready : s.safe.val = 0 :=
+            Nat.eq_zero_of_not_pos (fun pos => noop (by simp [press,pos]))
+          simp [q,Motion.step,motion,press,sooner,State.done,lock,ready,cap]
+          split <;> simp [ready]
+        cases key <;> try contradiction
+        all_goals simp only [q,Motion.step,motion,press,sooner,State.done,shift,swap,rotate,World.instant]
+        all_goals repeat' first | rfl | split
+    exact ⟨a::k,by change Agenda.play w ((motion w).step (sooner s) a) k = _;rw [step];exact tail⟩
+
+private theorem wait_keys (w : World) (p : Game) (i : Fin 10) :
+    let q := (after w p [.wait i]).1
+    (q.held,q.soft) = (p.1.held,p.1.soft) := by
+  have auto (s : State) (xs : List Bool) :
+      let q := (motion w).auto s xs
+      (q.held,q.soft) = (s.held,s.soft) := by
+    induction xs generalizing s with
+    | nil => rfl
+    | cons x xs ih =>
+      apply (ih (press w s (horizontal x))).trans
+      cases x <;> simp only [horizontal,press,shift,Bool.false_eq_true,if_true,if_false] <;>
+        repeat' first | rfl | split
+  let shifts := ((repeatController w).tick p.1 p.2 i).2
+  exact (segment w ((motion w).auto p.1 shifts) i).2.trans (auto _ shifts)
+
+-- Local certificate for a successful split probe. The common timestamp
+-- fixes dynamic gravity, including an increment at the end of the frame.
+-- Realize releases the two directions before the new wait. No assumptions
+-- on regular height, timers, Spin, Hold availability or repeat histories.
+theorem off_grid_dominates (w : World) (p : Game) (i j d : Fin 10) :
+    let a := after w p [.wait i]
+    let b := after w p [.wait j]
+    let trial := gravity w a.1 d
+    trial.now = b.1.now → trial.done = false → b.1.done = false →
+    trial.body = b.1.body → trial.safe.val = b.1.safe.val-1 →
+    ∀ z l t, FirstLock.Run w b z l t → ∃ k, FirstLock.Run w a z k t := by
+  intro a b trial time live on body safe z l t run
+  let path (x : Fin 10) := normalize (motion w) (repeatController w) p [.wait x]
+  have left : (path i ++ [Action.wait d]).foldl (motion w).step p.1 = trial := by
+    rw [List.foldl_append,show (path i).foldl (motion w).step p.1 = a.1 from normalize_exact ..];rfl
+  have rate : trial.gravity = b.1.gravity :=
+    Natural.same_rate w p.1 _ (path j) left (normalize_exact ..) time
+  have keys : (trial.held,trial.soft) = (b.1.held,b.1.soft) :=
+    (segment w a.1 d).2.trans ((wait_keys w p i).trans (wait_keys w p j).symm)
+  have gate : trial.safe = cap 7 (b.1.safe.val-1) := Fin.ext (by simp only [cap];omega)
+  have eq : trial = sooner b.1 := by
+    obtain ⟨held,soft⟩ := Prod.mk.inj keys
+    simp only [State.done,Bool.or_eq_false_iff] at live on
+    change State.mk trial.body trial.now trial.gravity trial.soft trial.held trial.safe
+      trial.locked trial.dead = sooner b.1
+    rw [sooner,body,time,rate,held,soft,gate,live.1,live.2,on.1,on.2]
+  obtain ⟨k,hit⟩ := earlier_path w b.1 (normalize (motion w) (repeatController w) b l)
+  refine ⟨realize (.wait d::k),?_⟩
+  unfold FirstLock.Run Executes
+  rw [realize_exact,List.foldl_cons]
+  change score z (Agenda.play w trial k) = some t
+  rw [eq,hit,Agenda.play,normalize_exact]
+  exact run
 
 -- Build, extend and survives use different queues. Count a scan by the
 -- number of visited slots; the cost of hashing and allocation is external.

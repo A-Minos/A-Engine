@@ -1,4 +1,4 @@
-import MinElapsed
+import QueryCost
 
 /- Queue accounting for reverse.rs. Erase failed offers; log every changed
    cell, including silent changes. An enqueue buys one pop and its entire
@@ -77,6 +77,91 @@ private theorem bound {offer : Table α → Target → α → Prop} {t : Table �
   | @change t i x xs mem op ne _ ih =>
     obtain ⟨next,less⟩ := spend t i x start mem op ne
     exact Nat.le_trans (Nat.add_le_add_left (ih next) _) ((burn vs w room t i x less).2 mem)
+
+namespace Masks
+
+-- Log one write from NONE for each nonempty seed (after folding all
+-- exits), then every successful close_masks merge. These are postconditions
+-- on the stored slot, not on the candidate passed to Turns::merge.
+structure Slot where
+  words : TurnQueue.Turns
+  budget : Fin 17
+  recharge : Int
+
+def empty : Slot := ⟨TurnQueue.empty,0,127⟩
+
+def Offer (vs : List Target) (t : Table Slot) (i : Target) (x : Slot) :=
+  Sub (t i).words x.words ∧ (t i).budget.val ≤ x.budget.val ∧
+  (x.budget.val = 16 → x.recharge = 127) ∧
+  (x.budget.val < 16 → x.recharge ≤ (t i).recharge) ∧
+  (x.recharge = 127 ∨ ∃ v ∈ vs, x.recharge = signed v.pose.y)
+
+private def Valid (x : Slot) :=
+  (x.budget.val = 16 → x.recharge = 127) ∧
+  (x.recharge = 127 ∨ -2 ≤ x.recharge ∧ x.recharge ≤ 37)
+
+-- The sentinel has 40 possible improvements. At ANY, canonicalizing
+-- recharge back to i8::MAX discards that credit permanently.
+private def room (x : Slot) :=
+  TurnQueue.room x.words + (16 - x.budget.val) +
+    if x.budget.val = 16 then 0 else min 40 (x.recharge+2).toNat
+
+private theorem changed (a b : Slot) (old : Valid a) (next : Valid b)
+    (bits : Sub a.words b.words) (budget : a.budget.val ≤ b.budget.val)
+    (low : b.budget.val < 16 → b.recharge ≤ a.recharge) (ne : b ≠ a) :
+    room b < room a := by
+  have words : TurnQueue.room b.words ≤ TurnQueue.room a.words ∧
+      (TurnQueue.room b.words = TurnQueue.room a.words → b.words = a.words) := by
+    by_cases eq : b.words = a.words
+    · rw [eq]; exact ⟨Nat.le_refl _,fun _ => rfl⟩
+    have := TurnQueue.strict bits eq
+    exact ⟨by omega,fun _ => by omega⟩
+  apply Nat.lt_of_not_ge
+  intro le
+  have eq : TurnQueue.room b.words = TurnQueue.room a.words ∧
+      b.budget.val = a.budget.val ∧ b.recharge = a.recharge := by
+    unfold Valid at old next
+    have := Int.toNat_of_nonneg (by omega : 0 ≤ a.recharge + 2)
+    have := Int.toNat_of_nonneg (by omega : 0 ≤ b.recharge + 2)
+    unfold room at le
+    split at le <;> split at le <;> omega
+  apply ne
+  cases a; cases b
+  simp only [Slot.mk.injEq,Fin.ext_iff]
+  exact ⟨words.2 eq.1,eq.2⟩
+
+-- Each pop spends one enqueue, including repeats with identical words.
+theorem pops {g : World} (clear : ∀ v ∈ vs, blocked g.board v.pose = false)
+    (trace : Writes vs (Offer vs) (fun _ => empty) xs) : Paid vs xs QueryCost.maskWrites := by
+  apply bound trace (fun t => ∀ v ∈ vs, Valid (t v)) _ room
+  · intro v _
+    simp only [room,empty,TurnQueue.room_empty]; decide
+  · rintro t i x ok mem ⟨bits,budget,full,low,src⟩ ne
+    have next : Valid x := by
+      refine ⟨full,?_⟩
+      rcases src with top|⟨v,hv,eq⟩
+      · exact .inl top
+      · rw [eq]; exact .inr (PoseRange.clear_y (w:=g) (clear v hv))
+    refine ⟨fun j hj => ?_,changed _ _ (ok i mem) next bits budget low ne⟩
+    unfold put; split
+    · exact next
+    · exact ok j hj
+  · intro v _; exact ⟨fun _ => rfl,.inl rfl⟩
+
+-- Slice caches any/low. An Exact call can add the depth-two and
+-- depth-three closures once each; its depth-one lookup uses cached any.
+theorem bill {g : World} (clear : ∀ v ∈ vs, blocked g.board v.pose = false)
+    {T K : Nat} (r : QueryCost.Run T K) (B calls : Nat) (last extra : List (List Target))
+    (cached : last.length ≤ 2*(r.counts.slices+r.counts.refined))
+    (exactCalls : calls ≤ 2*r.counts.checks) (layers : extra.length ≤ 2*calls)
+    (logs : ∀ log ∈ last ++ extra, Writes vs (Offer vs) (fun _ => empty) log) :
+    QueryCost.sum List.length (last ++ extra) ≤ r.bill B vs.length .maskPops := by
+  apply Nat.le_trans (QueryCost.sum_bound _ _ (QueryCost.maskWrites * vs.length)
+    (fun log h => (pops clear (logs log h)).count))
+  apply Nat.mul_le_mul_right
+  rw [List.length_append]; omega
+
+end Masks
 
 -- Count strictly smaller possible values, with repetitions. Even a
 -- duplicate source cannot hide the strict decrease on a successful write.

@@ -42,6 +42,49 @@ private theorem slam_count (w : World) (n : Nat) (b : Body) :
       · rw [eq];exact r
       · exact .inr zero
 
+-- A successful tap spends a reset before any whole probes. If the
+-- landing did not keep that count it must lie below the old record.
+private theorem slam_record (v : Reach.Valid w b) (n : Nat) :
+    let c := slam w n b
+    signed c.pose.y ≤ signed b.pose.y ∧ signed c.low ≤ signed b.low ∧
+      (c.resets = b.resets ∨ signed c.pose.y < signed b.low) := by
+  induction n generalizing b with
+  | zero => exact ⟨Int.le_refl _,Int.le_refl _,.inl rfl⟩
+  | succ n ih =>
+    rw [slam]
+    cases hit : fallStep w b 1 with
+    | none => exact ⟨Int.le_refl _,Int.le_refl _,.inl rfl⟩
+    | some c =>
+      dsimp only
+      obtain ⟨active,_,drop,_⟩ := BoundaryFlight.full v hit
+      obtain ⟨lower,low,paid⟩ := ih (Reach.restored active.1 (Window.cell active.good).2.1)
+      rcases (Natural.Power.record active hit).2 with ⟨record,atRow,_⟩|⟨_,same,_,count⟩
+      · rw [atRow] at low
+        exact ⟨by omega,by omega,.inr (by omega)⟩
+      · rw [same] at low paid
+        rw [count] at paid
+        exact ⟨by omega,low,paid⟩
+
+-- Pull the strict reset budget back across a tap at the new pose.
+-- With zero budget even a fresh arrival must still reach a deeper
+-- record. The unrestricted budget (16) survives a saturated tap.
+theorem tap_budget (v : Reach.Valid w b) (n budget : Nat) (record : Int) :
+    let c := (slam w n b.moved).resetDelay
+    c.resets.val < budget ∨ record < signed c.low →
+    b.resets.val < (if budget < 16 then budget-1 else budget) ∨
+      (if budget = 0 ∨ n = 0 then record else min record (signed c.pose.y)) < signed b.low := by
+  have valid : Reach.Valid w b.moved := ⟨v.free,v.band,v.fresh⟩
+  obtain ⟨_,low,paid⟩ := slam_record valid n
+  have cost : b.moved.resets.val = min 15 (b.resets.val+1) := rfl
+  change signed (slam w n b.moved).low ≤ signed b.low at low
+  have step : (slam w n b.moved).resets = b.moved.resets ∨
+      (n ≠ 0 ∧ signed (slam w n b.moved).pose.y < signed b.low) := by
+    cases n
+    · exact .inl rfl
+    · exact paid.imp_right fun below => ⟨by omega,below⟩
+  dsimp only [Body.resetDelay]
+  split <;> (try dsimp only) <;> split <;> split <;> omega
+
 private theorem button (key : Key) (live : (press w s key).done = false)
     (before : 14 ≤ s.body.resets.val) (after : 14 ≤ (press w s key).body.resets.val) :
     let c := (press w s key).body

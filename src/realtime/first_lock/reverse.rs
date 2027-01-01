@@ -4,16 +4,21 @@
 //! those that have already spent more than 30 rotations. A boosted flight
 //! usually leaves only the second lane available.
 use super::{
-    Body, CollisionMap, Entrance, HashSet, PieceState, RealtimeGame, Spin, Target, Time, VisitSet,
-    expiring, output_key,
+    Body, CollisionMap, Entrance, EntryStep, PieceState, RealtimeGame, Spin, Target, Time,
+    VisitSet, expiring, output_key,
 };
 use crate::movegen::timed::{PHASE_SLOTS, ROW, TURN_STEP, phase_index};
 use crate::realtime::{MAX_LOCK_RESETS, kick_row};
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+mod approach;
 mod last;
+mod launch;
+mod pair;
 mod pressure;
+mod square;
 
 const IMPOSSIBLE: u32 = u32::MAX;
 const KICK_PHASE: u32 = 100_002;
@@ -25,6 +30,29 @@ const HALF_STEP: u32 = TURN_STEP / 2;
 // 400 G for base gravity; finite soft drop cannot slow the piece.
 pub(super) fn minimum_travel(gravity: f64, turns: u8) -> f64 {
     (gravity.min(400.) / 10. + 0.05 * f64::from(turns.saturating_sub(30))).min(40.)
+}
+
+// Overrun uses the unrounded distance. The shortest difference between
+// adjacent frame endpoints can be less than .1 even at a whole-row rate.
+pub(super) fn minimum_probe(gravity: f64, turns: u8) -> f64 {
+    const SPAN: f64 = {
+        let mut i = 0;
+        let mut shortest = 1.0f64;
+        while i < 10 {
+            shortest = shortest.min((i + 1) as f64 / 10. - i as f64 / 10.);
+            i += 1;
+        }
+        shortest
+    };
+    (gravity.min(400.) * SPAN + 0.5 * SPAN * f64::from(turns.saturating_sub(30))).min(40.)
+}
+
+// Keep advance_motion's endpoint subtraction and process_gravity's
+// multiplication order: either side of exactly one row can matter.
+pub(super) fn flight(ticks: u64, gravity: f64, beats: u64) -> impl Fn(u8) -> f64 {
+    let t = ticks % 50;
+    let span = (t + 5 * beats) as f64 / 50. - t as f64 / 50.;
+    move |turns| gravity * span + 0.5 * span * f64::from(turns.saturating_sub(30))
 }
 
 // A cut long enough to travel N whole rows cannot stop in the air
@@ -55,6 +83,9 @@ struct ApproachRows {
 struct Natural {
     start_beat: usize,
     last_coast: u32,
+    // Highest launch for a multi-beat impact, less the travel spent
+    // on its extra beats. Safety leaves at most six beats before unlock.
+    impact: [[i32; 2]; 7],
     approach: Vec<ApproachRows>,
     setup: Vec<Vec<Need>>,
     hold_setup: Option<usize>,
@@ -194,7 +225,7 @@ impl Approach {
 }
 
 // The geometry is independent of phase, charge and the chosen deadline.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct Controls {
     pub(super) turns: [Option<crate::movement::Rotation>; 3],
     pub(super) sides: [Option<i8>; 2],
@@ -214,19 +245,30 @@ impl Controls {
             clearance: (p.y - map.drop_y(&p)) as u8,
         }
     }
+
+    // All O orientations share the same geometry. Restore the actual
+    // angle for the tap, including both halves of a charging pair.
+    pub(super) fn turn(&self, p: PieceState, delta: u8) -> Option<crate::movement::Rotation> {
+        let mut r = self.turns[usize::from(delta - 1)]?;
+        r.state.rot = (p.rot + delta) % 4;
+        Some(r)
+    }
 }
 
 struct Vertex {
     pose: Pose,
     controls: Controls,
-    // Open poses normally have three incoming turns and two shifts.
-    incoming: smallvec::SmallVec<[(u16, Edge); 5]>,
-    below: std::ops::Range<usize>,
+    incoming: std::ops::Range<u32>,
+    exits: std::ops::Range<u32>,
+    below: std::ops::Range<u32>,
     // One predecessor per Spin at the origin one row above.
     above: [u16; 3],
     target: Target,
     highest_low: i8,
     may_recharge: bool,
+    keeps_excess: bool,
+    min_charge: u8,
+    min_inherited_turns: u8,
 }
 
 impl Vertex {
@@ -241,42 +283,69 @@ impl Vertex {
 pub(super) struct Graph {
     vertices: Vec<Vertex>,
     rays: Vec<usize>,
-    // Three turns, plus both shifts and Hold with or without a slam.
-    outgoing: Vec<smallvec::SmallVec<[(u16, Edge); 9]>>,
+    // Each source emits its taps once, in order.
+    outgoing: Vec<(u16, Edge)>,
+    incoming: Vec<(u16, Edge)>,
     // Before the first lock each Hold flag identifies exactly one piece.
     index: Box<[[u16; PHASE_SLOTS]; 2]>,
     boundary: bool,
     open_start: bool,
+    forced_floors: [OnceCell<(usize, Rc<Floors>)>; 2],
+    paid: OnceCell<Vec<u8>>,
+    lowered: Vec<usize>,
     pub(super) free_rows: [u64; 2],
 }
 
 impl Graph {
-    fn vertex(&mut self, pose: Pose) -> usize {
-        let slot = &mut self.index[pose.2 as usize][phase_index(pose.0, pose.1)];
-        if *slot == u16::MAX {
-            *slot = self.vertices.len() as u16;
+    fn vertex(&mut self, (mut p, spin, held): Pose) -> usize {
+        let index = &mut self.index[held as usize];
+        let key = phase_index(p, spin);
+        if index[key] == u16::MAX {
+            let i = self.vertices.len() as u16;
+            if p.piece == crate::Piece::O {
+                // Match the boundary projection, including stalled shifts.
+                // The live node retains the actual orientation for replay.
+                p.rot = 0;
+                for rot in 0..4 {
+                    index[phase_index(PieceState { rot, ..p }, spin)] = i;
+                }
+            } else {
+                index[key] = i;
+            }
             self.vertices.push(Vertex {
-                pose,
+                pose: (p, spin, held),
                 controls: Controls::default(),
-                incoming: smallvec::SmallVec::new(),
+                incoming: 0..0,
+                exits: 0..0,
                 below: 0..0,
                 above: [u16::MAX; 3],
-                target: (pose.2, output_key(&pose.0, pose.1)),
+                target: (held, output_key(&p, spin)),
                 highest_low: i8::MAX,
-                may_recharge: false,
+                may_recharge: true,
+                keeps_excess: true,
+                min_charge: 0,
+                min_inherited_turns: 0,
             });
         }
-        usize::from(*slot)
+        usize::from(index[key])
     }
 
     fn below(&self, v: &Vertex) -> &[usize] {
-        &self.rays[v.below.clone()]
+        &self.rays[v.below.start as usize..v.below.end as usize]
     }
 
-    fn link(&mut self, from: usize, to: Pose, via: Edge) {
+    fn exits(&self, v: &Vertex) -> &[(u16, Edge)] {
+        &self.outgoing[v.exits.start as usize..v.exits.end as usize]
+    }
+
+    fn incoming(&self, v: &Vertex) -> &[(u16, Edge)] {
+        &self.incoming[v.incoming.start as usize..v.incoming.end as usize]
+    }
+
+    fn link(&mut self, to: Pose, via: Edge) {
         let j = self.vertex(to);
-        self.vertices[j].incoming.push((from as u16, via));
-        self.outgoing[from].push((j as u16, via));
+        self.vertices[j].incoming.end += 1;
+        self.outgoing.push((j as u16, via));
     }
 
     // Every improved label goes through the queue. Record the highest
@@ -286,26 +355,122 @@ impl Graph {
         costs: &mut [Need],
         instant: bool,
         mandatory: bool,
-        forced_kick: &[bool],
+        forced_kick: impl Fn(usize) -> bool,
         queue: &mut VecDeque<usize>,
     ) -> i8 {
         let mut highest = i8::MIN;
         while let Some(to) = queue.pop_front() {
             highest = highest.max(self.vertices[to].pose.0.y);
-            for &(from, edge) in &self.vertices[to].incoming {
+            for &(from, edge) in self.incoming(&self.vertices[to]) {
                 if !instant && matches!(edge, Edge::Slam | Edge::HoldSlam)
                     || mandatory && matches!(edge, Edge::Shift | Edge::Hold)
                 {
                     continue;
                 }
                 let from = usize::from(from);
-                let need = costs[to].before(edge, forced_kick[from]);
+                let need = costs[to].before(edge, forced_kick(from));
                 if costs[from].relax(need) {
                     queue.push_back(from);
                 }
             }
         }
         highest
+    }
+}
+
+// One witness route through the high stack, not a pruning bound.
+// A one-row contact above the record low needs just enough charge
+// to cross the row, but not enough to probe the next one.
+#[derive(Clone, Copy)]
+pub(super) struct Climb {
+    pub(super) beats: usize,
+    pub(super) taps: u16,
+    pub(super) cap: u8,
+}
+
+impl Climb {
+    fn wait(beats: usize, cap: u8) -> Self {
+        Self {
+            beats,
+            taps: 0,
+            cap,
+        }
+    }
+
+    pub(super) fn advances(self, next: Self, turns: u8) -> bool {
+        // Pairs may stop one turn short. At the intended speed also
+        // allow an equally short approach in another orientation.
+        let rank = (self.beats, self.taps);
+        let step = (next.beats, next.taps);
+        step < rank || step == rank && (turns == self.cap || turns <= 30 && turns <= next.cap)
+    }
+
+    // An overcharged approach can still take a detour to set a new
+    // low. That loses speed but keeps immunity to kick phase resets.
+    pub(super) fn fits(self, b: Body) -> bool {
+        b.turns <= self.cap
+    }
+
+    pub(super) fn charge(
+        self,
+        b: Body,
+        gravity: f64,
+        left: usize,
+        tight_launch: bool,
+    ) -> Option<u8> {
+        // Charge before the first kick, then take a detour to reset
+        // local speed without losing lifetime immunity or phase.
+        if b.total < 31
+            && b.turns + (31 - b.total) > self.cap
+            && (tight_launch && b.phase() > 0.100002
+                || left == self.beats && b.phase() < 0.099998
+                || left > self.beats
+                    && b.turns > self.cap
+                    && gravity >= 20.
+                    && b.phase() <= 0.100002)
+        {
+            return Some((31 - b.total).next_multiple_of(2));
+        }
+        let phase = b.phase() + gravity / 10.;
+        let distance = phase + f64::from(b.turns.saturating_sub(30)) * 0.05;
+        let target = if distance >= 1. && left > self.beats {
+            // Use the extra beat to enter the lowest microcell of
+            // a full row. The following climb can keep that residue.
+            let target = 30 + ((distance.ceil() - phase) * 20.).round() as u8;
+            // At a capped launch the crossing itself would overshoot.
+            // Bank phase on this beat and leave two turns for an
+            // upward kick and the return into the original shaft.
+            if self.taps == 0 && target > self.cap && (32..63).contains(&self.cap) {
+                let turns = (self.cap - 2).saturating_sub(b.turns) & !1;
+                return (turns != 0).then_some(turns);
+            }
+            // When the nominal step rounds just short of the next
+            // row, go through the crossing with the next pair.
+            if b.turns < target
+                && target < 63
+                && phase + f64::from(target - 30) * 0.05 < distance.ceil() - 0.0000005
+            {
+                return Some((target + 1 - b.turns).next_multiple_of(2));
+            }
+            if b.turns + 2 > target || target > 63 {
+                let turns = (63 - b.turns).max(31 - b.total).next_multiple_of(2);
+                return (turns != 0).then_some(turns);
+            }
+            target
+        } else if left == self.beats {
+            self.cap
+        } else {
+            // Use the spare beat to build phase without crossing a row.
+            let room = 1. - phase;
+            let turns = 30 + (room * 20.) as u8;
+            if b.pose.y > b.low {
+                turns.min(self.cap)
+            } else {
+                turns
+            }
+        };
+        let turns = target.saturating_sub(b.turns) & !1;
+        (turns != 0).then_some(turns)
     }
 }
 
@@ -340,29 +505,58 @@ impl Level {
     }
 }
 
+// Reset counts decrease with the arrival budget. Keep only the first
+// cut with an uncapped approach and the end of the changing prefix.
+struct Floors {
+    uncapped: Vec<usize>,
+    stable: usize,
+}
+
 struct Mandatory {
     first: usize,
     before: Vec<usize>,
-    charged: Option<Vec<usize>>,
+    spent: Option<Vec<usize>>,
+    force_two: bool,
+}
+
+// Earliest approach to each O pose and the largest fractional
+// height available after t natural beats.
+struct PhaseGrid {
+    first: Vec<usize>,
+    first_lock: usize,
+    upper: [u32; 10],
 }
 
 pub(super) struct Slice<'a> {
+    game: &'a RealtimeGame,
+    peak: f64,
+    finish_gravity: f64,
+    horizon: usize,
     pub(super) graph: &'a Graph,
     levels: Vec<Level>,
     pub(super) hold_only: Vec<bool>,
+    pub(super) need_hold: bool,
     turns: Vec<Vec<Option<u8>>>,
-    floors: Vec<Vec<u8>>,
-    forced_contact: Vec<bool>,
+    before_record: Option<Vec<Option<u8>>>,
+    paid: Option<&'a [u8]>,
+    first_flight: usize,
+    floors: Option<Rc<Floors>>,
+    // First departure that could survive an overshoot on each ray.
+    contact: Floors,
     pressure: Vec<Vec<pressure::Records>>,
     boundary_filter: bool,
+    two_falls: bool,
     goal: Vec<bool>,
     last: last::Gates,
-    natural: Option<Natural>,
+    natural: Option<OnceCell<Natural>>,
     mandatory: Option<Mandatory>,
     segments: [Segment; 10],
+    phase_ceiling: Option<PhaseGrid>,
+    min_phase: Option<[u32; 10]>,
+    settled_after_wait: bool,
     initial: [u32; 2],
-    total: u64,
     excess: u8,
+    excess_floor: i8,
     first_slam: Option<usize>,
     hard: bool,
     buried: bool,
@@ -374,30 +568,53 @@ pub(super) struct Slice<'a> {
 }
 
 impl Graph {
-    pub(super) fn new(g: &RealtimeGame, entries: &VisitSet<Entrance>) -> Self {
+    pub(super) fn new(g: &RealtimeGame, entries: &VisitSet<Entrance>, beats: u64) -> Self {
         let board = g.game.board();
         let mandatory = g.gravity >= 20.;
+        // A slam at the deadline can only contribute via hard drop.
+        // For long windows retain the full graph without walking the clock.
+        let last = beats - u64::from(beats < u64::from(g.safe_lock_steps));
+        let instant = match u16::try_from(last) {
+            Ok(t) => g.clock().first_slam(t, g.handling).is_some(),
+            Err(_) => true,
+        };
         let swap = g.game.branch_start(true);
         let current = g.game.active();
         let initial_hold = g.game.hold_used();
         let map = CollisionMap::new(board, current.piece);
         let replacement = swap.map(|s| CollisionMap::new(board, s.piece));
+        // Plan for one plain pose per column and row through spawn.
+        // Kicks and Spin can still extend either branch.
+        let size = |p: PieceState| {
+            let turns = if p.piece == crate::Piece::O { 1 } else { 4 };
+            (p.y + 4) as usize * board.cols.len() * turns
+        };
+        let poses = size(current) + swap.map_or(0, size);
         let mut graph = Graph {
-            vertices: Vec::new(),
-            rays: Vec::new(),
-            outgoing: Vec::new(),
+            vertices: Vec::with_capacity(poses),
+            rays: Vec::with_capacity(poses),
+            outgoing: Vec::with_capacity(poses * 5),
+            incoming: Vec::new(),
             index: Box::new([[u16::MAX; PHASE_SLOTS]; 2]),
             boundary: !Body::read(g, initial_hold).regular(),
             open_start: false,
+            forced_floors: Default::default(),
+            paid: OnceCell::new(),
+            lowered: Vec::new(),
             free_rows: [u64::MAX; 2],
         };
         graph.vertex((current, g.spin, initial_hold));
-        for entry in entries {
-            graph.vertex((entry.pose, entry.spin, initial_hold));
+        // Ordinary taps and every row on their rays already come from
+        // the root. Only a lowered kick or a blocked compulsory slam
+        // can require a seed outside that closure.
+        if mandatory || kick_row(current, g.falling_y, g.total_rotations) != current.y {
+            for entry in entries {
+                graph.vertex((entry.pose, entry.spin, initial_hold));
+            }
         }
         let mut i = 0;
         while i < graph.vertices.len() {
-            graph.outgoing.push(smallvec::SmallVec::new());
+            let start = graph.outgoing.len() as u32;
             let (p, spin, held) = graph.vertices[i].pose;
             let m = if held && !initial_hold {
                 replacement.as_ref().unwrap()
@@ -419,15 +636,30 @@ impl Graph {
                 g.lowest_y
             };
             let mut side = |q: PieceState, y: i8, used: bool, via: Edge| {
-                if !mandatory {
-                    graph.link(i, (q, Spin::None, used), via);
+                // At a restored height the first whole probe can cross
+                // two rows. With just one free row, a mandatory slam
+                // can leave the shifted piece at its original height.
+                if !mandatory
+                    || graph.boundary
+                        && used == initial_hold
+                        && q.y == y + 1
+                        && entries.contains(&Entrance {
+                            pose: q,
+                            spin: Spin::None,
+                            via: EntryStep::BlockedShift,
+                        })
+                {
+                    graph.link((q, Spin::None, used), via);
+                }
+                if !instant {
+                    return;
                 }
                 let via = if matches!(via, Edge::Hold) {
                     Edge::HoldSlam
                 } else {
                     Edge::Slam
                 };
-                graph.link(i, (PieceState { y, ..q }, Spin::None, used), via);
+                graph.link((PieceState { y, ..q }, Spin::None, used), via);
             };
             if !held && let Some(q) = swap {
                 side(
@@ -444,21 +676,31 @@ impl Graph {
             }
             for r in controls.turns.into_iter().flatten() {
                 graph.link(
-                    i,
                     (r.state, r.spin, held),
                     if r.test > 1 { Edge::Kick } else { Edge::Turn },
                 );
+                if p.piece == crate::Piece::O {
+                    break;
+                }
             }
+            graph.vertices[i].exits = start..graph.outgoing.len() as u32;
             // A fall erases Spin. Every lower pose on this ray has
             // the same support and can share the remaining suffix.
             if graph.vertices[i].below.is_empty() && controls.clearance != 0 {
-                let start = graph.rays.len();
-                let end = start + usize::from(controls.clearance);
+                let start = graph.rays.len() as u32;
+                let end = start + u32::from(controls.clearance);
                 graph.vertices[i].below = start..end;
                 for dy in 1..=p.y - rest.y {
                     let j = graph.vertex((p.offset(0, -dy), Spin::None, held));
                     graph.rays.push(j);
-                    graph.vertices[j].below = graph.rays.len()..end;
+                    let tail = &graph.vertices[j].below;
+                    if !tail.is_empty() {
+                        graph
+                            .rays
+                            .extend_from_within(tail.start as usize..tail.end as usize);
+                        break;
+                    }
+                    graph.vertices[j].below = graph.rays.len() as u32..end;
                 }
             }
             if let Some(&j) = graph.below(&graph.vertices[i]).first() {
@@ -468,16 +710,162 @@ impl Graph {
             i += 1;
         }
 
-        // A zero-distance wait can keep the raw boundary height. If
-        // taps stay on the opening row and both rows below it are free,
-        // every positive first probe rejoins the ordinary graph.
+        // Transpose each source's taps in their original order. Hold
+        // and instant drops can have many predecessors at one landing.
+        let mut offset = 0;
+        for v in &mut graph.vertices {
+            let count = v.incoming.end;
+            v.incoming = offset..offset;
+            offset += count;
+        }
+        graph.incoming = vec![(0, Edge::Shift); graph.outgoing.len()];
+        for i in 0..graph.vertices.len() {
+            let exits = &graph.vertices[i].exits;
+            for &(to, edge) in &graph.outgoing[exits.start as usize..exits.end as usize] {
+                let next = &mut graph.vertices[to as usize].incoming.end;
+                graph.incoming[*next as usize] = (i as u16, edge);
+                *next += 1;
+            }
+        }
+
+        // Just above an integer the only risk is losing the fraction
+        // during a translation. On a free row every tap keeps the height
+        // or regularizes it. Otherwise check representability at each
+        // whole probe, including kicks before the first successful fall.
+        let phase = g.falling_y.fract();
+        let free = graph.free_rows[initial_hold as usize] & (1 << (current.y + 3)) != 0;
+        if graph.boundary
+            && phase > 0.
+            && phase < 0.5
+            && (free
+                || graph.vertices.iter().all(|v| {
+                    let (p, _, held) = v.pose;
+                    let probe = super::height_origin(p.piece) - f64::from(p.y);
+                    held != initial_hold || probe >= 1. && (probe + phase) - probe == phase
+                }))
+        {
+            graph.boundary = false;
+        }
+        // At the upper edge, whole-row translations preserve the ceil
+        // projection. With hard drop open a blocked probe can only lock
+        // an already settled signature or wait in place. Below one row
+        // per beat the finite-drop labels admit such idle beats.
+        let idle = g.safe_lock_steps == 0
+            && g.falling_y.round() == g.falling_y.ceil()
+            && g.gravity < 10.
+            && g.timing.sdf != 41;
+        // Otherwise require that all ordinary taps stay on the opening
+        // row and every positive first probe has room to cross two rows.
         graph.open_start = graph.boundary
-            && kick_row(current, g.falling_y, g.total_rotations) == current.y
-            && graph.free_rows[initial_hold as usize] & (1 << (current.y + 3)) != 0
-            && graph.vertices.iter().all(|v| {
-                v.pose.2 != initial_hold || v.pose.0.y != current.y || v.controls.clearance >= 2
-            });
+            && (idle
+                || free
+                    && graph.vertices.iter().all(|v| {
+                        v.pose.2 != initial_hold
+                            || v.pose.0.y != current.y
+                            || v.controls.clearance >= 2
+                    }));
         graph
+    }
+
+    pub(super) fn high_stack(g: &RealtimeGame) -> bool {
+        let spawn = g.game.active().piece.spawn().y;
+        g.timing.sdf == 41
+            && g.handling.may_20g
+            && g.safe_lock_steps == 0
+            && g.game.hold_used()
+            && g.game.board().cols.iter().any(|col| col >> spawn != 0)
+    }
+
+    // The initial low is an upper bound at every vertex. It already
+    // suffices to exclude a recharge on some climbs. Longer searches
+    // refine both labels with the actual approach to each vertex.
+    pub(super) fn prepare(
+        &mut self,
+        search: &super::Search<'_>,
+        entries: &VisitSet<Entrance>,
+        climb: bool,
+    ) {
+        let g = search.initial;
+        // A kick from an integer can enter a separate component.
+        // Short climbs can price those seeds directly without a
+        // full traversal of all later falls.
+        let p = g.game.active();
+        if self.boundary && kick_row(p, g.falling_y, g.total_rotations) != p.y {
+            for entry in entries {
+                if entry.via == EntryStep::Turn {
+                    self.lowered.push(usize::from(
+                        self.index[g.game.hold_used() as usize]
+                            [phase_index(entry.pose, entry.spin)],
+                    ));
+                }
+            }
+            if climb {
+                self.mark_recharge(g, &mut vec![false; self.len()]);
+            }
+            return;
+        }
+        if !climb {
+            return;
+        }
+        // Compare the physical first step of every raw tap to its
+        // column before reusing geometric clearance.
+        if self.boundary && !search.boundary.is_empty() {
+            let phase = Body::read(g, true).phase();
+            // At the lower edge a rounded translation can leave the
+            // auxiliary probe on the same row. With a compulsory whole
+            // step the destination itself checks the row below.
+            let whole = minimum_probe(g.gravity, g.rotation_resets) >= 1.;
+            let aligned = search.boundary.iter().all(|(&(_, bits, _), (probe, _))| {
+                let y = f64::from_bits(bits);
+                probe.steps.unwrap_or(0) == probe.controls.clearance
+                    && (phase > 0.5 || whole || y.fract() != 0. && (y + 1.).ceil() == y.ceil() + 1.)
+            });
+            self.boundary = !aligned;
+        }
+        if g.total_rotations <= 30 || g.rotation_resets > 30 && g.gravity < 20. {
+            self.mark_recharge(g, &mut vec![false; self.len()]);
+        }
+        // Only paths without a new low can retain a restored surplus.
+        // Count taps and turns independently: the former may spend the
+        // lock budget, the latter may use up all kick phase resets.
+        if g.rotation_resets > g.lock_resets || u64::from(g.rotation_resets) > g.total_rotations {
+            let mut best = vec![(MAX_LOCK_RESETS, 31); self.len()];
+            let mut queue = VecDeque::from([0]);
+            best[0] = (g.lock_resets.min(MAX_LOCK_RESETS), 0);
+            while let Some(i) = queue.pop_front() {
+                let v = &self.vertices[i];
+                let (resets, turns) = best[i];
+                let mut offer = |j: usize, r, t| {
+                    let (old_r, old_t) = &mut best[j];
+                    if r < *old_r || t < *old_t {
+                        *old_r = (*old_r).min(r);
+                        *old_t = (*old_t).min(t);
+                        queue.push_back(j);
+                    }
+                };
+                if let Some(&j) = self.below(v).first()
+                    && self.vertices[j].pose.0.y >= g.lowest_y
+                {
+                    offer(j, resets, turns);
+                }
+                for &(j, edge) in self.exits(v) {
+                    let j = usize::from(j);
+                    if !edge.resets(v, self.vertices[j].pose.0.y) {
+                        let turn = matches!(edge, Edge::Turn | Edge::Kick);
+                        offer(j, resets + 1, turns + u8::from(turn));
+                    }
+                }
+            }
+            for (v, (resets, turns)) in self.vertices.iter_mut().zip(best) {
+                v.keeps_excess = resets < MAX_LOCK_RESETS;
+                v.min_charge = (g.rotation_resets + turns).min(63);
+                v.min_inherited_turns = if g.total_rotations.saturating_add(u64::from(turns)) > 30 {
+                    u8::MAX
+                } else {
+                    v.min_charge
+                };
+            }
+        }
     }
 
     // Overapproximate all future cuts, including future instant shifts.
@@ -487,8 +875,11 @@ impl Graph {
         &mut self,
         g: &RealtimeGame,
         entries: &VisitSet<Entrance>,
-    ) -> HashSet<Target> {
-        let mut possible = HashSet::new();
+    ) -> VisitSet<Target> {
+        // A deferred climb may already have priced these floors while
+        // every vertex still had the initial low as its upper bound.
+        self.forced_floors = Default::default();
+        let mut possible = VisitSet::default();
         let mut seen = vec![smallvec::SmallVec::<[Approach; 2]>::new(); self.vertices.len()];
         let mut descended = vec![false; self.vertices.len()];
         let initial = Approach {
@@ -500,16 +891,34 @@ impl Graph {
         };
         let mut work = VecDeque::new();
         if self.boundary {
-            // Give the original piece only the exits of its physical
-            // prefix. A blocked first probe is not a geometric fall.
+            // A kick through turn 30 can leave an integer height on a
+            // lowered test row outside the ordinary tap closure. Keep
+            // these exits even if the graph was built before the prefix.
+            let p = g.game.active();
             for entry in entries {
+                if entry.via == EntryStep::BlockedShift {
+                    continue;
+                }
                 let i = usize::from(
                     self.index[g.game.hold_used() as usize][phase_index(entry.pose, entry.spin)],
                 );
-                let a = if entry.fresh {
+                let a = if matches!(entry.via, EntryStep::Fall { fresh: true }) {
                     Approach::fresh(entry.pose.y, 0)
                 } else {
+                    // Until the first record, each tap consumed a reset.
+                    // Only the I can move two columns in a single turn.
+                    let turns = if p.piece != crate::Piece::O && entry.pose.rot != p.rot {
+                        1
+                    } else if entry.via == EntryStep::Turn {
+                        2
+                    } else {
+                        0
+                    };
+                    let width = if p.piece == crate::Piece::I { 2 } else { 1 };
+                    let taps = p.x.abs_diff(entry.pose.x).div_ceil(width).max(turns);
                     Approach {
+                        turns: (initial.turns + turns).min(63),
+                        resets: (initial.resets + taps).min(MAX_LOCK_RESETS),
                         phase: 0,
                         ..initial
                     }
@@ -519,7 +928,7 @@ impl Graph {
             }
             // Hold resets the height and history identically from any
             // unheld pose. At natural 20G only HoldSlam is available.
-            for &(j, edge) in &self.outgoing[0] {
+            for &(j, edge) in self.exits(&self.vertices[0]) {
                 if matches!(edge, Edge::Hold | Edge::HoldSlam) {
                     let j = usize::from(j);
                     let a = Approach::fresh(self.vertices[j].pose.0.y, 959_998);
@@ -547,7 +956,11 @@ impl Graph {
             };
             let v = &self.vertices[i];
             let p = v.pose.0;
-            for &(j, edge) in &self.outgoing[i] {
+            for &(j, edge) in self.exits(v) {
+                // These labels start after leaving the raw height.
+                if g.gravity >= 20. && matches!(edge, Edge::Shift) {
+                    continue;
+                }
                 let j = usize::from(j);
                 let q = self.vertices[j].pose.0;
                 let mut moved = Approach {
@@ -570,6 +983,7 @@ impl Graph {
             // A kick below the record can earn a new low in the same row
             // only if gravity can still stop there.
             let travel = minimum_travel(g.gravity, a.turns);
+            let probe = minimum_probe(g.gravity, a.turns);
             let minimum = (travel * f64::from(ROW) - 2.) as u32;
             if p.y < a.low && !v.below.is_empty() && travel < 1. && minimum + a.phase <= ROW {
                 push(i, Approach::fresh(p.y, a.phase));
@@ -584,7 +998,7 @@ impl Graph {
                     continue;
                 }
                 if q.below.is_empty()
-                    && minimum > rows * ROW
+                    && probe > f64::from(rows)
                     && (a.expiring || a.resets >= MAX_LOCK_RESETS && y >= a.low)
                 {
                     // A first record clears pressure, but an expiring
@@ -615,39 +1029,59 @@ impl Graph {
                 }
             }
         }
-        // If any path can erase the local charge without losing total
-        // rotations, later kicks may be immune even at low local charge.
-        let mut queue = VecDeque::new();
+        // A new record can make a kick immune, remove the restored
+        // contact pressure, or discard a boost before natural lock.
+        if self.boundary || g.total_rotations <= 30 || g.safe_lock_steps > 1 {
+            self.mark_recharge(g, &mut descended);
+        }
+        possible
+    }
+
+    // A fresh local charge need not mean a fresh lifetime count.
+    fn mark_recharge(&mut self, g: &RealtimeGame, marked: &mut [bool]) {
+        let upper = g.falling_y.round() == g.falling_y.ceil();
+        marked.fill(false);
+        let mut stack = Vec::with_capacity(self.len());
+        let mut push = |j: usize, stack: &mut Vec<usize>| {
+            if !marked[j] {
+                marked[j] = true;
+                stack.push(j);
+            }
+        };
         for (i, v) in self.vertices.iter().enumerate() {
             // One-row links carry the first new low down the whole ray.
-            // A restored first probe can also enter directly on support.
-            if v.pose.0.y < v.highest_low && (self.boundary || !v.below.is_empty()) {
-                queue.push_back(i);
-            } else if let Some(&j) = self
-                .below(v)
-                .iter()
-                .find(|&&j| self.vertices[j].pose.0.y < v.highest_low)
-            {
-                queue.push_back(j);
+            // A restored first probe can enter directly on support.
+            // At the upper edge it must cross a row to do so, erasing
+            // Spin. Kicking onto support alone never sets a new low.
+            let direct = self.boundary && (!upper || v.pose.1 == Spin::None);
+            let y = v.pose.0.y;
+            if y < v.highest_low && (direct || !v.below.is_empty()) {
+                push(i, &mut stack);
+            } else if let Some(&j) = self.below(v).get(usize::from(y.abs_diff(v.highest_low))) {
+                push(j, &mut stack);
             }
-            for &(j, e) in &self.outgoing[i] {
-                let j = usize::from(j);
-                if matches!(e, Edge::Slam) && self.vertices[j].pose.0.y < v.highest_low {
-                    queue.push_back(j);
+            if v.below.is_empty()
+                && self.incoming(v).iter().any(|&(from, e)| {
+                    matches!(e, Edge::Slam) && y < self.vertices[usize::from(from)].highest_low
+                })
+            {
+                push(i, &mut stack);
+            }
+        }
+        while let Some(i) = stack.pop() {
+            let v = &self.vertices[i];
+            if let Some(&j) = self.below(v).first() {
+                push(j, &mut stack);
+            }
+            for &(j, edge) in self.exits(v) {
+                if !matches!(edge, Edge::Hold | Edge::HoldSlam) {
+                    push(usize::from(j), &mut stack);
                 }
             }
         }
-        while let Some(i) = queue.pop_front() {
-            if self.vertices[i].may_recharge {
-                continue;
-            }
-            self.vertices[i].may_recharge = true;
-            queue.extend(self.below(&self.vertices[i]).first().copied());
-            queue.extend(self.outgoing[i].iter().filter_map(|&(j, e)| {
-                (!matches!(e, Edge::Hold | Edge::HoldSlam)).then_some(usize::from(j))
-            }));
+        for (v, &flag) in self.vertices.iter_mut().zip(marked.iter()) {
+            v.may_recharge = flag;
         }
-        possible
     }
 
     pub(super) fn len(&self) -> usize {
@@ -664,13 +1098,24 @@ impl Graph {
         self.index_of(b)
     }
 
-    fn index_of(&self, b: Body) -> Option<usize> {
+    pub(super) fn index_of(&self, b: Body) -> Option<usize> {
         let i = self.index[b.held as usize][phase_index(b.pose, b.spin)];
         (i != u16::MAX).then_some(usize::from(i))
     }
 
     pub(super) fn controls(&self, b: Body) -> Option<&Controls> {
         self.vertex_of(b).map(|i| &self.vertices[i].controls)
+    }
+
+    pub(super) fn double_probe(&self, b: Body) -> Option<super::Probe> {
+        if b.phase() < Body::DOUBLE_PROBE
+            || kick_row(b.pose, f64::from_bits(b.y), b.total.into()) != b.pose.y
+        {
+            return None;
+        }
+        let controls = self.vertices[self.index_of(b)?].controls;
+        let steps = (controls.clearance >= 2).then(|| controls.clearance - 1);
+        Some(super::Probe { controls, steps })
     }
 
     // The outgoing turns and their return tests were resolved when the
@@ -682,14 +1127,14 @@ impl Graph {
         allow_kick: bool,
     ) -> Option<[crate::movement::Rotation; 2]> {
         for d in [2, 1, 3] {
-            let Some(out) = controls.turns[d - 1] else {
+            let Some(out) = controls.turn(b.pose, d) else {
                 continue;
             };
             if out.state.y != b.pose.y || !allow_kick && out.test != 1 {
                 continue;
             }
             let via = self.index[b.held as usize][phase_index(out.state, out.spin)];
-            if let Some(back) = self.vertices[via as usize].controls.turns[3 - d]
+            if let Some(back) = self.vertices[via as usize].controls.turn(out.state, 4 - d)
                 && back.state == b.pose
             {
                 return Some([out, back]);
@@ -701,16 +1146,11 @@ impl Graph {
     // Minimum lead time before natural 20G. Zero means the route still
     // works with compulsory slams. A plain shift or Hold requires at
     // least one beat of lead time, even when the taps themselves are free.
-    fn productive(
-        &self,
-        g: &RealtimeGame,
-        goals: &HashSet<Target>,
-        charged_low: Option<i8>,
-    ) -> Vec<usize> {
+    fn productive(&self, g: &RealtimeGame, goal: &[bool], spent_low: Option<i8>) -> Vec<usize> {
         let mut cost = vec![usize::MAX; self.len()];
         let mut pending = VecDeque::new();
         for (i, v) in self.vertices.iter().enumerate() {
-            if goals.contains(&v.target) || charged_low.is_some_and(|low| v.pose.0.y < low) {
+            if goal[i] || spent_low.is_some_and(|low| v.pose.0.y < low) {
                 cost[i] = 0;
                 pending.push_back(i);
             }
@@ -720,6 +1160,7 @@ impl Graph {
         } else {
             (g.gravity / 10.).max(0.05) * f64::from(g.handling.sdf)
         };
+        let minimum = minimum_travel(g.gravity, 0);
         while let Some(i) = pending.pop_front() {
             let v = &self.vertices[i];
             let due = cost[i];
@@ -729,50 +1170,48 @@ impl Graph {
                     pending.push_back(from);
                 }
             };
-            for &(from, edge) in &v.incoming {
+            for &(from, edge) in self.incoming(v) {
                 let beats = match edge {
-                    Edge::Shift | Edge::Hold if charged_low.is_some() => continue,
                     Edge::Shift | Edge::Hold => due.max(1),
                     Edge::Slam | Edge::HoldSlam if due > 0 && !g.handling.may_20g => continue,
                     _ => due,
                 };
                 relax(usize::from(from), beats);
             }
-            if due == 0 && charged_low.is_none() {
+            if due == 0 && spent_low.is_none() {
                 for from in v.above() {
                     relax(from, 0);
                 }
                 continue;
             }
+            // Above 20G even the shortest fall spans two rows. With
+            // full pressure and strictly more than two rows of travel,
+            // landing in either row locks unless this is a new record.
             let contact = v.below.is_empty();
-            // At 20G a saturated charge crosses at least three rows.
-            // A shorter contact locks unless it establishes a new low.
-            let skip = match charged_low {
-                Some(low) if v.pose.0.y >= low && !goals.contains(&v.target) => {
-                    if contact {
-                        3
-                    } else {
-                        2
-                    }
-                }
-                _ => 0,
-            };
+            let blocked = contact && spent_low.is_some_and(|low| v.pose.0.y >= low && !goal[i]);
+            let skip = if blocked { 2 } else { usize::from(!contact) };
             let mut row = v;
             for gap in 1usize.. {
-                if gap > skip {
+                if !blocked || gap as f64 + 0.0000001 >= minimum {
                     // Before 20G, a soft drop that overshoots an airborne
                     // exit leaves only natural gravity. Even at full charge
                     // it crosses at most ceil(2 + 1.65) rows per beat.
-                    let lead = if due == 0 {
+                    let lead = if due == 0 && gap > skip {
                         0
-                    } else if contact || soft <= gap as f64 + 1.000003 {
+                    } else if contact && !blocked || soft <= gap as f64 + 1.000003 {
                         due + 1
                     } else {
-                        due + gap.div_ceil(4)
+                        // A restored whole probe can cross one extra row.
+                        due + (gap - usize::from(self.boundary)).div_ceil(4).max(1)
                     };
                     for from in row.above() {
                         relax(from, lead);
                     }
+                }
+                // The first two free predecessors cover both parities.
+                // All higher ones follow by further two-row descents.
+                if due == 0 && gap >= skip + 2 {
+                    break;
                 }
                 let next = row.above[Spin::None as usize];
                 if next == u16::MAX {
@@ -784,6 +1223,16 @@ impl Graph {
         cost
     }
 
+    // Without instant shifts the only way down through these rows is
+    // gravity. An integer launch can use a different kick test row.
+    fn open_above(&self, g: &RealtimeGame, y: i8) -> bool {
+        let root = g.game.active();
+        let blocked = !self.free_rows[g.game.hold_used() as usize];
+        kick_row(root, g.falling_y, g.total_rotations) == root.y
+            && y >= -3
+            && blocked >> (y + 3) == 0
+    }
+
     // Maximal rotation count still compatible with a requested exit.
     // Carry each speed limit back through the turns leading into it.
     fn turn_limits(
@@ -792,17 +1241,58 @@ impl Graph {
         goal: &[bool],
         instant: bool,
         horizon: usize,
+        finish: Option<(Time, f64)>,
+        after_record: Option<&[Option<u8>]>,
     ) -> Vec<Vec<Option<u8>>> {
         // Invert the minimum travel once for each clearance on the board.
-        let mut turns = -1i16;
-        let limit: [i16; 40] = std::array::from_fn(|rows| {
-            while turns < 63
-                && minimum_travel(g.gravity, (turns + 1) as u8) <= rows as f64 + 0.000003
-            {
-                turns += 1;
+        // Excess is tested against the unrounded clearance. Whole
+        // probes cannot cross fewer rows even when the phase rounds up.
+        let limits = |gravity| -> [i16; 40] {
+            let mut turns = -1i16;
+            std::array::from_fn(|rows| {
+                while turns < 63 && minimum_probe(gravity, (turns + 1) as u8) <= rows as f64 {
+                    turns += 1;
+                }
+                turns
+            })
+        };
+        let limit = limits(g.gravity);
+        // Even one ulp of excess can force a capped landing before
+        // the terminal taps. Use the slowest final step in the window.
+        let mut last = limit;
+        if let Some((first, gravity)) = finish {
+            let wait = first.ticks() - 5;
+            let span = (g.now.ticks() + 5 * horizon as u64 - first.ticks()).min(45);
+            let duration = (0..=span)
+                .step_by(5)
+                .map(|dt| {
+                    let sub = (wait + dt) % 50;
+                    (sub + 5) as f64 / 50. - sub as f64 / 50.
+                })
+                .fold(1., f64::min);
+            for (rows, cap) in last.iter_mut().enumerate() {
+                while *cap >= 0
+                    && gravity * duration + 0.5 * duration * f64::from((*cap - 30).max(0))
+                        > rows as f64
+                {
+                    *cap -= 1;
+                }
             }
-            turns
-        });
+        }
+        let root = g.game.active();
+        // If this is the final beat of a frame and the opening taps
+        // cannot leave their row, all other rows start after its raise.
+        let later = if !instant
+            && g.game.hold_used()
+            && g.now.ticks() % 50 == 45
+            && self.open_above(g, root.y)
+        {
+            let mut next = g.gravity;
+            crate::rules::finish_gravity_frame(&mut next, g.now.logic_frame_floor() + 1);
+            limits(next)
+        } else {
+            limit
+        };
         let mut cap = goal
             .iter()
             .map(|&hit| if hit { 63i16 } else { -1 })
@@ -811,11 +1301,21 @@ impl Graph {
         // does not reduce the speed of an already charged flight.
         let excess = g.rotation_resets.saturating_sub(g.lock_resets);
         let unspent = i16::from(MAX_LOCK_RESETS - 1 + excess);
+        // With an expiring timer the first descent below the record
+        // still has to survive its own excess. Only a later tap can
+        // release that timer. Grant any live continuation after the fall.
+        if let Some(after) = after_record {
+            for (i, v) in self.vertices.iter().enumerate() {
+                if v.pose.0.y < g.lowest_y && !v.below.is_empty() && after[i].is_some() {
+                    cap[i] = cap[i].max(limit[1]);
+                }
+            }
+        }
         let mut result = Vec::new();
-        let mut queue = goal
+        let mut queue = cap
             .iter()
             .enumerate()
-            .filter_map(|(i, &hit)| hit.then_some(i))
+            .filter_map(|(i, &speed)| (speed >= 0).then_some(i))
             .collect::<VecDeque<_>>();
         for left in 0..=horizon {
             if left != 0 {
@@ -824,19 +1324,35 @@ impl Graph {
                     if prev[i] == 63 {
                         continue;
                     }
+                    let limit = if v.pose.0.y == root.y { &limit } else { &later };
                     for (k, &j) in self.below(v).iter().enumerate() {
-                        if prev[j] < 0 {
+                        let y = self.vertices[j].pose.0.y;
+                        let record =
+                            after_record.is_some_and(|after| y < g.lowest_y && after[j].is_some());
+                        if prev[j] < 0 && !record {
                             continue;
                         }
                         let rows = k + 1;
-                        let keeps = self.vertices[j].pose.0.y >= v.highest_low && !goal[j];
+                        let keeps = y >= v.highest_low && !goal[j] && !record;
                         let mut bound = if keeps { prev[j] } else { 63 };
                         if rows < v.below.len() {
                             // Even the lowest phase must stop before the next row.
                             bound = bound.min(limit[rows + 1]);
-                        } else if keeps {
+                        } else if keeps || after_record.is_some() && !goal[j] {
                             // Excess travel on support would force a different lock.
-                            bound = bound.min(unspent.max(limit[rows]));
+                            let budget = if after_record.is_some() {
+                                -1
+                            } else if v.keeps_excess {
+                                unspent
+                            } else {
+                                i16::from(MAX_LOCK_RESETS - 1)
+                            };
+                            let stop = if left == 1 {
+                                last[rows].min(limit[rows])
+                            } else {
+                                limit[rows]
+                            };
+                            bound = bound.min(budget.max(stop));
                         }
                         if cap[i] < bound {
                             if cap[i] == prev[i] {
@@ -846,9 +1362,9 @@ impl Graph {
                         }
                     }
                 }
-                // No new descent improved any limit: later layers reuse
-                // this fixed point, regardless of how long a wait is.
-                if queue.is_empty() {
+                // Earlier segments use the whole window, even if the
+                // stricter final-contact layer made no improvement.
+                if queue.is_empty() && (left > 1 || last == limit) {
                     break;
                 }
             }
@@ -859,7 +1375,7 @@ impl Graph {
                     // A fractional fall can set a new low in this row.
                     cap[i] = cap[i].max(limit[1]);
                 }
-                for &(src, edge) in &v.incoming {
+                for &(src, edge) in self.incoming(v) {
                     let src = usize::from(src);
                     if cap[src] == 63 || !instant && matches!(edge, Edge::Slam | Edge::HoldSlam) {
                         continue;
@@ -891,7 +1407,15 @@ impl Graph {
         instant: bool,
         horizon: usize,
         rows: usize,
-    ) -> Vec<Vec<u8>> {
+    ) -> Rc<Floors> {
+        // A fixed point depends on the permitted slams and row range,
+        // not on the remaining targets or their deadlines.
+        let cached = &self.forced_floors[instant as usize];
+        if let Some((range, floors)) = cached.get()
+            && *range == rows
+        {
+            return floors.clone();
+        }
         const CAP: u8 = MAX_LOCK_RESETS;
         let mut current = vec![u8::MAX; self.vertices.len()];
         // Expiring and capped paths both lock on excess. A new low or
@@ -902,42 +1426,53 @@ impl Graph {
             g.lock_resets.min(CAP)
         };
         let mut queue = VecDeque::from([0]);
-        let mut result: Vec<Vec<u8>> = Vec::new();
+        for &i in &self.lowered {
+            current[i] = current[i].min((g.lock_resets + 1).min(CAP));
+            queue.push_back(i);
+        }
+        let mut result = Floors {
+            uncapped: vec![usize::MAX; self.len()],
+            stable: 0,
+        };
+        let mut falls = Vec::<(u16, u8)>::with_capacity(self.len());
         for elapsed in 0..=horizon {
-            if elapsed > 0 {
-                let prev = result.last().unwrap();
-                for (i, v) in self.vertices.iter().enumerate() {
-                    let count = prev[i];
-                    // An unchanged source already offered this entire ray.
-                    if count == u8::MAX || elapsed > 1 && result[elapsed - 2][i] == count {
+            // Only improvements need a new descent. Keep their counts
+            // from the preceding cut so a fall cannot feed another here.
+            for (i, count) in falls.drain(..) {
+                let i = usize::from(i);
+                let v = &self.vertices[i];
+                if v.pose.0.y < v.highest_low && current[i] != 0 {
+                    current[i] = 0;
+                    queue.push_back(i);
+                }
+                for (k, &j) in self.below(v).iter().enumerate() {
+                    if k >= rows && k + 1 != v.below.len() {
                         continue;
                     }
-                    if v.pose.0.y < v.highest_low && !v.below.is_empty() && current[i] != 0 {
-                        current[i] = 0;
-                        queue.push_back(i);
+                    let n = if self.vertices[j].pose.0.y < v.highest_low {
+                        0
+                    } else {
+                        count
+                    };
+                    if n < current[j] {
+                        current[j] = n;
+                        queue.push_back(j);
                     }
-                    for (k, &j) in self.below(v).iter().enumerate() {
-                        if k >= rows && k + 1 != v.below.len() {
-                            continue;
-                        }
-                        let n = if self.vertices[j].pose.0.y < v.highest_low {
-                            0
-                        } else {
-                            count
-                        };
-                        if n < current[j] {
-                            current[j] = n;
-                            queue.push_back(j);
-                        }
-                    }
-                }
-                if queue.is_empty() {
-                    break;
                 }
             }
+            if queue.is_empty() {
+                break;
+            }
+            result.stable = elapsed;
             while let Some(from) = queue.pop_front() {
                 let u = &self.vertices[from];
-                for &(i, e) in &self.outgoing[from] {
+                if current[from] < CAP {
+                    result.uncapped[from] = result.uncapped[from].min(elapsed);
+                }
+                if elapsed < horizon && !u.below.is_empty() {
+                    falls.push((from as u16, current[from]));
+                }
+                for &(i, e) in self.exits(u) {
                     let i = usize::from(i);
                     if current[i] == 0 || !instant && matches!(e, Edge::Slam | Edge::HoldSlam) {
                         continue;
@@ -954,12 +1489,155 @@ impl Graph {
                     }
                 }
             }
-            result.push(current.clone());
+        }
+        let result = Rc::new(result);
+        if result.stable < horizon {
+            let _ = cached.set((rows, result.clone()));
         }
         result
     }
 
-    pub(super) fn slice(&self, g: &RealtimeGame, goals: &HashSet<Target>, end: Time) -> Slice<'_> {
+    // The O cannot kick. Slams, blocked waits and infinite soft drop
+    // translate by whole rows. Round up the maximum natural travel
+    // per beat to cover every intermediate row of an uncut wait.
+    fn o_grid(
+        &self,
+        g: &RealtimeGame,
+        goal: &[bool],
+        phase: u32,
+        peak: f64,
+        segments: &[Segment; 10],
+    ) -> PhaseGrid {
+        let rows = |gravity: f64| ((gravity + 16.5) / 10.).ceil() as usize;
+        let opening = rows(g.gravity);
+        let later = rows(peak);
+        let boundary = 10 - (g.now.ticks() % 50 / 5) as usize;
+        let mut first = vec![usize::MAX; self.len()];
+        let mut work = VecDeque::from([0]);
+        first[0] = 0;
+        while let Some(i) = work.pop_front() {
+            let v = &self.vertices[i];
+            let t = first[i];
+            let column = self.below(v);
+            let taps = self.exits(v).iter().map(|&(j, _)| usize::from(j));
+            for j in taps.chain(column.last().copied()) {
+                if t < first[j] {
+                    first[j] = t;
+                    work.push_front(j);
+                }
+            }
+            // The wait ending the frame still uses the opening rate.
+            // Reaching i earlier never costs more: two beats already
+            // allow four rows, the largest single step below 20G.
+            let reach = if t < boundary { opening } else { later };
+            for &j in column.iter().take(reach) {
+                if t + 1 < first[j] {
+                    first[j] = t + 1;
+                    work.push_back(j);
+                }
+            }
+        }
+        // Rotation boost contributes a multiple of .05. Bound the
+        // residue of all full waits together by the min/peak gravity,
+        // allowing for a rounded step and an integer nudge per beat.
+        let mut upper: [u32; 10] = std::array::from_fn(|t| {
+            if t == 0 {
+                return phase + 3;
+            }
+            let span = &segments[t - 1];
+            let error = 3 * t as u32;
+            let lo = phase + span.min_travel;
+            let hi = phase + span.natural + error;
+            if lo >= error && (lo - error) / TURN_STEP == hi / TURN_STEP {
+                ROW - TURN_STEP + hi % TURN_STEP
+            } else {
+                ROW
+            }
+        });
+        if opening != later {
+            // Waiting for the rise may use fewer phase-changing beats
+            // than the geometric first-arrival time.
+            for i in 1..upper.len() {
+                upper[i] = upper[i].max(upper[i - 1]);
+            }
+        }
+        let first_lock = first
+            .iter()
+            .zip(goal)
+            .filter_map(|(&t, &hit)| hit.then_some(t))
+            .min()
+            .unwrap_or(usize::MAX);
+        PhaseGrid {
+            first,
+            first_lock,
+            upper,
+        }
+    }
+
+    // The infinite soft drop changes only whole rows. An airborne
+    // wait adds natural travel plus a multiple of .05; a kick can
+    // restart that sum at .1. Bound the residue after at most t
+    // moving beats, including those paid in one uncut interval.
+    fn phase_floor(&self, g: &RealtimeGame, peak: f64) -> Option<[u32; 10]> {
+        if self.boundary || !Self::high_stack(g) || peak > 400. {
+            return None;
+        }
+        let y = g.falling_y * f64::from(ROW);
+        let start = (y.round() as i64).rem_euclid(i64::from(ROW)) as u32;
+        // A compulsory whole probe rounds the launch before applying any
+        // fraction. At the upper edge Regular already proves that even
+        // a translated height rounds into the last microcell of the row.
+        let error = y - y.round();
+        if start == 0
+            || error.abs() >= 0.00001
+                && (minimum_probe(g.gravity, 0) < 1.
+                    || error.abs() >= 0.4999 && !(start == ROW - 1 && error > 0.))
+        {
+            return None;
+        }
+        let mut lo = u32::MAX;
+        let mut hi = 0;
+        for beats in 1..=10 {
+            let dt = f64::from(beats) / 10.;
+            let least = (g.gravity * dt * f64::from(ROW) + 0.4999) as u32;
+            let most = (peak * dt * f64::from(ROW) + 0.5001) as u32 + 1;
+            lo = lo.min(least / beats);
+            hi = hi.max(most.div_ceil(beats));
+        }
+        let mut least = if g.total_rotations <= 30 {
+            start.min(ROW / 10)
+        } else {
+            start
+        };
+        Some(std::array::from_fn(|t| {
+            if t != 0 {
+                let residue = |x: u32| {
+                    let a = x + lo * t as u32;
+                    // The last integer nudge moves from residue zero
+                    // to one microcell, never into a new .05 interval.
+                    let b = x + hi * t as u32 - 1;
+                    if a / TURN_STEP == b / TURN_STEP {
+                        a % TURN_STEP
+                    } else {
+                        0
+                    }
+                };
+                least = least.min(residue(start));
+                if g.total_rotations <= 30 {
+                    least = least.min(residue(ROW / 10));
+                }
+            }
+            least
+        }))
+    }
+
+    pub(super) fn slice<'a>(
+        &'a self,
+        g: &'a RealtimeGame,
+        goals: &VisitSet<Target>,
+        earliest: Time,
+        end: Time,
+    ) -> Slice<'a> {
         let horizon = ((end - g.now).ticks() / 5) as usize;
         let hard = horizon >= usize::from(g.safe_lock_steps);
         // Gravity changes after the wait ending a frame. Without hard
@@ -970,42 +1648,72 @@ impl Graph {
             end - crate::Duration::from_subframes(1)
         };
         let mut peak = g.gravity;
+        let mut finish_gravity = g.gravity;
         let mut first_slam = g.is_20g(true).then_some(0);
-        let mut mandatory = None;
+        let mut mandatory_at = None;
         let first = g.now.logic_frame_floor().max(crate::rules::GRAVITY_MARGIN) + 1;
         for frame in first..=last.logic_frame_floor() {
             let before = peak;
             crate::rules::finish_gravity_frame(&mut peak, frame);
+            if frame * 50 < earliest.ticks() {
+                finish_gravity = peak;
+            }
             let here = ((frame * 50 - g.now.ticks()) / 5) as usize;
             if first_slam.is_none() && g.handling.instant(peak, true) {
                 first_slam = Some(here);
             }
             if before < 20. && peak >= 20. {
-                mandatory = Some(Mandatory {
-                    first: here,
-                    before: self.productive(g, goals, None),
-                    charged: g
-                        .game
-                        .hold_used()
-                        .then(|| self.productive(g, goals, Some(g.lowest_y))),
-                });
+                mandatory_at = Some((here, peak));
             }
         }
         let sdf = f64::from(g.handling.sdf);
         let infinite = g.timing.sdf == 41;
         let free = first_slam.is_some();
-        let goal = self
+        // A plain airborne pose and its support project to the same
+        // lock. Only Spin needs a separate target lookup on that ray.
+        let mut goal = self
             .vertices
             .iter()
-            .map(|v| goals.contains(&v.target))
+            .map(|v| (v.below.is_empty() || v.pose.1 != Spin::None) && goals.contains(&v.target))
             .collect::<Vec<_>>();
+        for (i, v) in self.vertices.iter().enumerate() {
+            if v.pose.1 == Spin::None
+                && let Some(&j) = self.below(v).last()
+            {
+                goal[i] = goal[j];
+            }
+        }
+        let mandatory = mandatory_at.map(|(first, gravity)| Mandatory {
+            first,
+            before: self.productive(g, &goal, None),
+            spent: g
+                .game
+                .hold_used()
+                .then(|| self.productive(g, &goal, Some(g.lowest_y))),
+            // Keep equality: a whole landing with no excess does not lock.
+            force_two: gravity > 20.000001,
+        });
+        // On the microcell grid, whole steps and translations keep the
+        // fraction. A natural wait rounds only its final partial step;
+        // boost adds an integer multiple of 50,000 microcells. Reserve
+        // one more for the client's nudge across an exact integer.
+        let min_phase = self.phase_floor(g, peak);
+        let quantized = min_phase.is_some();
         let segments: [Segment; 10] = std::array::from_fn(|i| {
             let span = (i + 1) as f64 / 10.;
             let upper = |d: f64| ((d + 0.000003).min(40.) * f64::from(ROW)).ceil() as u32;
             let minimum = |d: f64| ((d - 0.000003).min(40.) * f64::from(ROW)) as u32;
             let soft = |gravity: f64| (gravity * span).max(0.05) * sdf;
-            let natural = upper(peak * span);
-            let min_travel = minimum(g.gravity.min(400.) * span);
+            let natural = if quantized {
+                (peak * span * f64::from(ROW) + 0.5001) as u32 + 1
+            } else {
+                upper(peak * span)
+            };
+            let min_travel = if quantized {
+                (g.gravity * span * f64::from(ROW) + 0.4999) as u32
+            } else {
+                minimum(g.gravity.min(400.) * span)
+            };
             let base = soft(g.gravity);
             let min_soft = minimum(base);
             let soft = if infinite { natural } else { upper(soft(peak)) };
@@ -1035,27 +1743,63 @@ impl Graph {
             .rotation_resets
             .saturating_sub(g.total_rotations.min(63) as u8)
             .min(33);
+        // Below an open record the first fall has cleared the restored
+        // surplus. Charging beyond 30 now rules out any later .1 reset.
+        let low = g.lowest_y.min(g.game.active().y);
+        let excess_floor = if !free && self.open_above(g, low) {
+            low
+        } else {
+            i8::MIN
+        };
         let one_row = if infinite {
             peak <= 1.
         } else {
             peak.max(0.05) * sdf <= 1.
         };
-        // For a single wait the masks below already check turns, resets
-        // and expiry together. Use the full range for the phase bounds.
-        let single = horizon == 1 && !self.boundary;
+        // The last-wait masks usually suffice for a single wait. On a
+        // high stack also couple the pressure cap to the launch phase.
+        let single = horizon == 1 && !self.boundary && !Self::high_stack(g);
         let turns = if single {
             vec![vec![Some(63); self.vertices.len()]]
         } else {
-            self.turn_limits(g, &goal, free, horizon)
+            self.turn_limits(
+                g,
+                &goal,
+                free,
+                horizon,
+                (hard && !free).then_some((earliest, finish_gravity)),
+                None,
+            )
         };
-        let floors = if single && infinite {
-            vec![vec![0; self.vertices.len()]]
-        } else if infinite {
-            let rows = (segments[0].natural + MAX_BOOST).div_ceil(ROW);
-            self.reset_floor(g, free, horizon, rows as usize)
-        } else {
-            Vec::new()
-        };
+        let before_record = (!hard
+            && !free
+            && !self.boundary
+            && horizon > 1
+            && expiring(g.lock_resets, g.locking)
+            && goals.iter().all(|key| key.0 == g.game.hold_used()))
+        .then(|| {
+            self.turn_limits(
+                g,
+                &goal,
+                false,
+                horizon,
+                None,
+                turns.last().map(Vec::as_slice),
+            )
+            .pop()
+            .unwrap()
+        });
+        let floors = infinite.then(|| {
+            if single {
+                Rc::new(Floors {
+                    uncapped: vec![0; self.len()],
+                    stable: 0,
+                })
+            } else {
+                let rows = (segments[0].natural + MAX_BOOST).div_ceil(ROW);
+                self.reset_floor(g, free, horizon, rows as usize)
+            }
+        });
         // The intermediate row is probed even on a two-row advance,
         // provided a kick cannot shift the raw projection away from the
         // pose. A failed slam can stop early, so include plain shifts too.
@@ -1067,45 +1811,58 @@ impl Graph {
         // lock. Entering this column may itself spend the last resets.
         // During safe lock reserve a beat after any intermediate landing.
         let capped = covered && g.lock_resets >= MAX_LOCK_RESETS;
-        let intermediate =
-            !self.boundary && !hard && horizon > 1 && segments[horizon - 2].min_soft > ROW;
+        let intermediate = horizon > 1
+            && (!self.boundary && !hard || covered && !free && g.safe_lock_steps > 1)
+            && segments[(horizon - 2).min(9)].min_soft > ROW;
         let restored =
             self.boundary && !free && horizon > 1 && g.lock_resets + 1 >= MAX_LOCK_RESETS;
-        let forced_contact = if !infinite && (capped || intermediate || restored) {
-            let floors = (capped || intermediate)
-                .then(|| self.reset_floor(g, free, horizon, 40).pop().unwrap());
+        let mut contact = Floors {
+            uncapped: Vec::new(),
+            stable: 0,
+        };
+        if !infinite && (capped || intermediate || restored) {
+            // For finite soft drop every descent is admitted here.
+            let floors =
+                (capped || intermediate).then(|| self.reset_floor(g, free, usize::MAX, 40));
             let root = g.game.active();
             let imminent = expiring(g.lock_resets, g.locking);
-            self.vertices
+            contact.uncapped = self
+                .vertices
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
                     let j = self.below(v).last().copied().unwrap_or(i);
                     if goal[j] {
-                        return false;
+                        return 0;
                     }
                     let keeps = self.vertices[j].pose.0.y >= v.highest_low;
-                    if keeps && floors.as_ref().is_some_and(|f| f[i] >= MAX_LOCK_RESETS) {
-                        return true;
-                    }
                     // A lowered first kick may bypass the ordinary graph.
                     // Until Hold or a new low, a different column or turn
                     // still costs a reset. An expiring timer survives even
                     // a record set during this last descent.
                     let (p, _, held) = v.pose;
-                    restored
-                        && held == g.game.hold_used()
-                        && !v.may_recharge
+                    let carries = held == g.game.hold_used() && !v.may_recharge;
+                    let forced = restored
+                        && carries
                         && (imminent
                             || keeps
                                 && (g.lock_resets >= MAX_LOCK_RESETS
                                     || p.x != root.x
-                                    || p.rot != root.rot))
+                                    || p.piece != crate::Piece::O && p.rot != root.rot));
+                    if forced {
+                        usize::MAX
+                    } else if keeps && let Some(f) = &floors {
+                        let first = f.uncapped[i];
+                        if first <= horizon {
+                            contact.stable = contact.stable.max(first);
+                        }
+                        first
+                    } else {
+                        0
+                    }
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .collect();
+        }
         let forced_kick = vec![false; self.vertices.len()];
         // In a short safety window, reaching the target's height and
         // actually locking there can require two different cuts. At ten
@@ -1113,205 +1870,63 @@ impl Graph {
         // 128-row bound for rounding in ApproachHeight.
         let natural =
             (g.safe_lock_steps > 1 && !infinite && !free && (peak / 10.).max(0.05) * sdf <= 10.)
-                .then(|| {
-                    let mut pending = VecDeque::new();
-                    let mut approach = vec![
-                        ApproachRows {
-                            highest_target: i8::MIN,
-                            rows: u8::MAX,
-                            tapped: false,
-                            contact: i8::MIN,
-                        };
-                        self.vertices.len()
-                    ];
-                    let speed = segments[0].soft + MAX_BOOST;
-                    for (i, v) in self.vertices.iter().enumerate() {
-                        if goal[i] && v.below.is_empty() {
-                            approach[i].highest_target = v.pose.0.y;
-                            approach[i].rows = 0;
-                            pending.push_back(i);
-                        } else if !hard
-                            && let Some(&bottom) = self.below(v).last()
-                            && goal[bottom]
-                            && v.below.len() as u32 * ROW <= speed
-                        {
-                            approach[i].contact = self.vertices[bottom].pose.0.y;
-                            pending.push_back(i);
-                        }
-                    }
-                    // Propagate the highest reachable target and the fewest
-                    // paid rows to any pose already at or below such a target.
-                    while let Some(i) = pending.pop_front() {
-                        let next = approach[i];
-                        let v = &self.vertices[i];
-                        let mut relax = |from: usize, rows: u8| {
-                            let old = approach[from];
-                            let dest = &mut approach[from];
-                            dest.highest_target = old.highest_target.max(next.highest_target);
-                            dest.rows = if self.vertices[from].pose.0.y <= dest.highest_target {
-                                0
-                            } else {
-                                old.rows.min(next.rows.saturating_add(rows))
-                            };
-                            if rows == 0 {
-                                dest.tapped |= next.tapped || goal[i] && v.below.is_empty();
-                                dest.contact = old.contact.max(next.contact);
-                            }
-                            if *dest != old {
-                                pending.push_back(from);
-                            }
-                        };
-                        for from in v.above() {
-                            relax(from, 1);
-                        }
-                        for &(from, edge) in &v.incoming {
-                            if matches!(edge, Edge::Turn | Edge::Kick | Edge::Shift) {
-                                relax(usize::from(from), 0);
-                            }
-                        }
-                    }
-                    let mut ready = [i8::MIN; 2];
-                    let mut kick = [i8::MIN; 2];
-                    for (v, route) in self.vertices.iter().zip(&approach) {
-                        let (p, _, held) = v.pose;
-                        let branch = usize::from(held);
-                        if route.rows == 0 {
-                            ready[branch] = ready[branch].max(p.y);
-                        }
-                        if v.controls.turns.iter().flatten().any(|r| r.state.y < p.y) {
-                            kick[branch] = kick[branch].max(p.y);
-                        }
-                    }
-                    // A cold timer needs a setup cut before the impact.
-                    // A first new low on that cut leaves zero resets: it
-                    // must either reach support again by a tap or enter
-                    // a column from which the last wait can force contact.
-                    let mut setup = Vec::new();
-                    if !hard {
-                        setup.push(
-                            self.vertices
-                                .iter()
-                                .zip(&approach)
-                                .map(|(v, a)| {
-                                    if a.tapped || v.pose.0.y <= a.contact {
-                                        Need::ANY
-                                    } else {
-                                        Need::NEVER
-                                    }
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        let step = Need {
-                            fresh: speed,
-                            immune: speed,
-                            radius: HALF_STEP,
-                        };
-                        for left in 1..horizon {
-                            // Grant the full per-beat distance even in an
-                            // uncut fall. Only actual rows along this ray
-                            // can lead into the following layer.
-                            let prev = &setup[left - 1];
-                            let mut cost = vec![Need::NEVER; self.len()];
-                            for (i, v) in self.vertices.iter().enumerate() {
-                                let mut need = prev[i].ascent(0, step, false);
-                                for (n, &j) in self
-                                    .below(v)
-                                    .iter()
-                                    .take(speed.div_ceil(ROW) as usize)
-                                    .enumerate()
-                                {
-                                    if need == Need::ANY {
-                                        break;
-                                    }
-                                    need.relax(prev[j].ascent(n as u32 + 1, step, false));
-                                }
-                                if need != Need::NEVER {
-                                    cost[i] = need;
-                                    pending.push_back(i);
-                                }
-                            }
-                            self.close(&mut cost, false, false, &forced_kick, &mut pending);
-                            // An earlier successful fall may have earned
-                            // the record already. A kick alone cannot.
-                            for (i, v) in self.vertices.iter().enumerate() {
-                                if v.pose.0.y <= approach[i].highest_target {
-                                    cost[i] = Need::ANY;
-                                }
-                            }
-                            setup.push(cost);
-                        }
-                    }
-                    // A swap starts cold. Grant a whole row of phase in
-                    // the travel bound, then test the actual .96 spawn
-                    // against every setup length before the final beat.
-                    let hold_setup = g.game.branch_start(true).map(|spawn| {
-                        let i = usize::from(self.index[1][phase_index(spawn, Spin::None)]);
-                        let rows = u32::from(approach[i].rows.saturating_sub(1));
-                        let beats = (rows * ROW).div_ceil(speed + ROW / 10) as usize;
-                        if spawn.y <= approach[i].highest_target {
-                            return beats;
-                        }
-                        let blocked = setup
-                            .iter()
-                            .take_while(|cost| cost[i].fresh > HOLD_PHASE)
-                            .count();
-                        beats.max(blocked)
-                    });
-                    // After a new low, keeping the old timer rules out
-                    // taps and boost. With one beat left the clearance
-                    // must be strictly below the uncharged distance.
-                    // Include a full row of phase for the crossing.
-                    let coast = (peak * (0.1 + f64::EPSILON)).max(0.05) * sdf;
-                    Natural {
-                        start_beat: (g.now.ticks() % 50 / 5) as usize,
-                        last_coast: coast.ceil() as u32 * ROW,
-                        approach,
-                        setup,
-                        hold_setup,
-                        ready,
-                        kick,
-                    }
-                });
+                .then(OnceCell::new);
         // A blocked boundary probe can lock above support. Once those
         // signatures are settled, all remaining exits have a geometric
         // contact. A new Hold branch always starts at a regular height.
+        let need_hold = !g.game.hold_used() && goals.iter().all(|key| key.0);
+        // Without a slam, a blocked upper probe can keep its pose
+        // until hard drop opens. Grant that idle step on one-row rays.
+        // Unsupported targets still need the raw search.
+        let upper = g.falling_y.round() == g.falling_y.ceil();
+        let supported = || {
+            goals.iter().all(|target| {
+                self.vertices
+                    .iter()
+                    .any(|v| v.below.is_empty() && v.target == *target)
+            })
+        };
         let boundary_filter = self.boundary
             && (self.open_start && !free
-                || !g.game.hold_used() && goals.iter().all(|key| key.0)
-                || !hard
-                    && covered
-                    && goals.iter().all(|key| {
-                        self.vertices
-                            .iter()
-                            .any(|v| v.below.is_empty() && v.target == *key)
-                    }));
+                || need_hold
+                || (!hard || !free && upper || Self::high_stack(g) && g.gravity < 20.)
+                    // Whole translations at the upper edge can round
+                    // to an integer but cannot change its ceil. Grant
+                    // the lowered kick separately in allows.
+                    && (covered || upper)
+                    && supported());
         let mut terminal = vec![Need::NEVER; self.vertices.len()];
         let mut hold_only = vec![hard && !self.boundary];
         // Keep the shortened prefix on one branch with regular falls.
         // A fall crossing a row always enters the plain Spin vertex.
         let mut buried = hard && g.game.hold_used() && !self.boundary && !free;
         let mut queue = VecDeque::new();
-        let highest = if hard {
+        let mut highest = i8::MIN;
+        if hard {
+            // The zero-wait turn layer is the same tap closure: every
+            // reachable exit accepts all turns and either phase. Rebuild
+            // it only if skipped or if natural 20G removes plain shifts.
+            let mandatory = horizon == 1 && peak >= 20.;
+            let rebuild = single || mandatory;
             for (i, &hit) in goal.iter().enumerate() {
                 if hit {
-                    terminal[i] = Need::ANY;
                     hold_only[0] &= self.vertices[i].pose.2;
                     buried &= self.vertices[i].above().next().is_none();
-                    queue.push_back(i);
+                }
+                if rebuild {
+                    if hit {
+                        terminal[i] = Need::ANY;
+                        queue.push_back(i);
+                    }
+                } else if turns[0][i].is_some() {
+                    terminal[i] = Need::ANY;
+                    highest = highest.max(self.vertices[i].pose.0.y);
                 }
             }
-            // A one-beat window has a single possible terminal clock.
-            // Crossing into natural 20G removes the unslammed shifts.
-            self.close(
-                &mut terminal,
-                free,
-                horizon == 1 && peak >= 20.,
-                &forced_kick,
-                &mut queue,
-            )
-        } else {
-            i8::MIN
-        };
+            if rebuild {
+                highest = self.close(&mut terminal, free, mandatory, |_| false, &mut queue);
+            }
+        }
         // Before the first positive segment, whole-row slams preserve
         // the fraction to rounding precision. Kicks can restart at .1,
         // and a replacement starts at .96. Later cuts may have any phase.
@@ -1329,13 +1944,99 @@ impl Graph {
                 phase.min(ROW / 10)
             }
         });
+        let phase_ceiling = (g.game.active().piece == crate::Piece::O
+            && peak < 20.
+            && Self::high_stack(g)
+            && Body::read(g, true).regular())
+        .then(|| self.o_grid(g, &goal, phase, peak, &segments));
+        // Without Hold, instant shifts or lowered kick tests, every
+        // descent follows this graph. Only gravity pays for rows;
+        // even a kick across two rows costs zero.
+        let paid = (hard
+            && !free
+            && !infinite
+            && horizon > 1
+            && g.safe_lock_steps > 1
+            && g.lowest_y < g.game.active().y
+            && goals.iter().all(|k| k.0 == g.game.hold_used())
+            && (!self.boundary || upper && g.falling_y.fract() != 0.))
+            .then(|| {
+                self.paid
+                    .get_or_init(|| {
+                        let mut steps = vec![u8::MAX; self.len()];
+                        let mut queue = VecDeque::from([0]);
+                        steps[0] = 0;
+                        while let Some(i) = queue.pop_front() {
+                            let v = &self.vertices[i];
+                            let d = steps[i];
+                            for &(j, edge) in self.exits(v) {
+                                let j = usize::from(j);
+                                if steps[j] > d
+                                    && matches!(edge, Edge::Turn | Edge::Kick | Edge::Shift)
+                                {
+                                    steps[j] = d;
+                                    queue.push_front(j);
+                                }
+                            }
+                            if let Some(&j) = self.below(v).first()
+                                && steps[j] > d + 1
+                            {
+                                steps[j] = d + 1;
+                                queue.push_back(j);
+                            }
+                        }
+                        steps
+                    })
+                    .as_slice()
+            });
+        // After kick immunity, taps preserve the fraction. Track paid
+        // progress on the microcell grid over every legal split. Full
+        // charge guarantees a whole first step in the relaxed flight.
+        let mut first_flight = 0;
+        if let Some(dist) = paid
+            && g.total_rotations > 30
+            && (!self.boundary || supported())
+            && let Some(required) = dist
+                .iter()
+                .zip(&goal)
+                .filter_map(|(&d, &hit)| hit.then_some(u32::from(d) * ROW))
+                .min()
+        {
+            let mut far = [0u32; 11];
+            let end = horizon.min(10);
+            let mut clock = g.clock();
+            let phase = Body::read(g, g.game.hold_used()).phase();
+            // Round toward the upper side of a tie. The nudge belongs
+            // only to integer endpoints, not to every elapsed beat.
+            let nudge = |y: u32| y + u32::from(y.is_multiple_of(ROW));
+            far[0] = nudge((phase * f64::from(ROW) + 0.5001) as u32);
+            for i in 0..end {
+                if far[i] >= required {
+                    break;
+                }
+                let sub = (clock.now.ticks() % 50 / 5) as usize;
+                for dt in 1..=(end - i).min(10 - sub) {
+                    let span = (sub + dt) as f64 / 10. - sub as f64 / 10.;
+                    let distance = g.fall_rates(clock.gravity, span)[1] + 16.5 * span;
+                    let y = far[i] + (distance * f64::from(ROW) + 0.5001) as u32;
+                    far[i + dt] = far[i + dt].max(nudge(y));
+                }
+                clock.advance(1);
+            }
+            first_flight = far[..=end].iter().take_while(|&&y| y < required).count();
+        }
         Slice {
             graph: self,
-            last: self.last_turns(g, peak, &goal, &terminal),
+            game: g,
+            peak,
+            finish_gravity,
+            horizon,
+            last: last::Gates::default(),
             natural,
             mandatory,
             levels: vec![Level::new(terminal, 0, highest)],
             hold_only,
+            need_hold,
             active: turns
                 .last()
                 .unwrap()
@@ -1344,19 +2045,36 @@ impl Graph {
                 .filter_map(|(i, cap)| cap.map(|_| i))
                 .collect(),
             turns,
+            before_record,
+            paid,
+            first_flight,
             floors,
-            forced_contact,
+            contact,
             pressure: if hard {
                 Vec::new()
             } else {
-                self.pressure(g, peak, &goal, first_slam, &segments[..horizon])
+                let mandatory = mandatory_at.map_or(0, |(at, _)| {
+                    let first = ((earliest - g.now).ticks() / 5) as usize;
+                    first.saturating_sub(at)
+                });
+                self.pressure(g, peak, &goal, first_slam, mandatory, &segments[..horizon])
             },
             boundary_filter,
+            two_falls: false,
             goal,
             segments,
+            phase_ceiling,
+            min_phase,
+            // The first whole probe either fixes the microcell or
+            // locks the spent piece. No raw height can survive it.
+            settled_after_wait: self.boundary
+                && peak <= 400.
+                && Self::high_stack(g)
+                && g.lock_resets >= MAX_LOCK_RESETS
+                && minimum_probe(g.gravity, g.rotation_resets) >= 1.,
             initial,
-            total: g.total_rotations,
             excess,
+            excess_floor,
             first_slam,
             hard,
             buried,
@@ -1369,13 +2087,205 @@ impl Graph {
 }
 
 impl Slice<'_> {
+    // Pressure and phase often rule out every approach in a window.
+    // Compute the more expensive setup bounds only for survivors.
+    fn build_natural(&self) -> Natural {
+        let graph = self.graph;
+        let g = self.game;
+        let goal = &self.goal;
+        let speed = self.segments[0].soft + MAX_BOOST;
+        let sdf = f64::from(g.handling.sdf);
+        let mut pending = VecDeque::new();
+        let mut approach = vec![
+            ApproachRows {
+                highest_target: i8::MIN,
+                rows: u8::MAX,
+                tapped: false,
+                contact: i8::MIN,
+            };
+            graph.len()
+        ];
+        let mut impact = [[i32::from(i8::MIN) * ROW as i32; 2]; 7];
+        for (i, v) in graph.vertices.iter().enumerate() {
+            if goal[i] && v.below.is_empty() {
+                approach[i].highest_target = v.pose.0.y;
+                approach[i].rows = 0;
+                pending.push_back(i);
+            } else if !self.hard
+                && let Some(&bottom) = graph.below(v).last()
+                && goal[bottom]
+            {
+                let gap = v.below.len() as u32 * ROW;
+                if gap <= speed {
+                    approach[i].contact = graph.vertices[bottom].pose.0.y;
+                    pending.push_back(i);
+                }
+                // Contact needs a probe past the whole clearance.
+                let dt = gap.div_ceil(speed).max(2);
+                if let Some(layer) = impact.get_mut(dt as usize) {
+                    let bound = &mut layer[v.pose.2 as usize];
+                    let y = i32::from(v.pose.0.y) * ROW as i32;
+                    *bound = (*bound).max(y - ((dt - 1) * speed) as i32);
+                }
+            }
+        }
+        for t in 3..impact.len() {
+            let previous = impact[t - 1];
+            for (height, earlier) in impact[t].iter_mut().zip(previous) {
+                *height = (*height).max(earlier);
+            }
+        }
+        // Propagate the highest reachable target and the fewest
+        // paid rows to any pose already at or below such a target.
+        while let Some(i) = pending.pop_front() {
+            let next = approach[i];
+            let v = &graph.vertices[i];
+            let mut relax = |from: usize, rows: u8| {
+                let old = approach[from];
+                let dest = &mut approach[from];
+                dest.highest_target = old.highest_target.max(next.highest_target);
+                dest.rows = if graph.vertices[from].pose.0.y <= dest.highest_target {
+                    0
+                } else {
+                    old.rows.min(next.rows.saturating_add(rows))
+                };
+                if rows == 0 {
+                    dest.tapped |= next.tapped || goal[i] && v.below.is_empty();
+                    dest.contact = old.contact.max(next.contact);
+                }
+                if *dest != old {
+                    pending.push_back(from);
+                }
+            };
+            for from in v.above() {
+                relax(from, 1);
+            }
+            for &(from, edge) in graph.incoming(v) {
+                if matches!(edge, Edge::Turn | Edge::Kick | Edge::Shift) {
+                    relax(usize::from(from), 0);
+                }
+            }
+        }
+        let mut ready = [i8::MIN; 2];
+        let mut kick = [i8::MIN; 2];
+        for (v, route) in graph.vertices.iter().zip(&approach) {
+            let (p, _, held) = v.pose;
+            let branch = usize::from(held);
+            if route.rows == 0 {
+                ready[branch] = ready[branch].max(p.y);
+            }
+            if v.controls.turns.iter().flatten().any(|r| r.state.y < p.y) {
+                kick[branch] = kick[branch].max(p.y);
+            }
+        }
+        // A cold timer needs a setup cut before the impact.
+        // A first new low on that cut leaves zero resets: it
+        // must either reach support again by a tap or enter
+        // a column from which the last wait can force contact.
+        let mut setup = Vec::new();
+        if !self.hard {
+            setup.push(
+                graph
+                    .vertices
+                    .iter()
+                    .zip(&approach)
+                    .map(|(v, a)| {
+                        if a.tapped || v.pose.0.y <= a.contact {
+                            Need::ANY
+                        } else {
+                            Need::NEVER
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let step = Need {
+                fresh: speed,
+                immune: speed,
+                radius: HALF_STEP,
+            };
+            for left in 1..self.horizon {
+                // Grant the full per-beat distance even in an
+                // uncut fall. Only actual rows along this ray
+                // can lead into the following layer.
+                let prev = &setup[left - 1];
+                let mut cost = vec![Need::NEVER; graph.len()];
+                for (i, v) in graph.vertices.iter().enumerate() {
+                    let mut need = prev[i].ascent(0, step, false);
+                    for (n, &j) in graph
+                        .below(v)
+                        .iter()
+                        .take(speed.div_ceil(ROW) as usize)
+                        .enumerate()
+                    {
+                        if need == Need::ANY {
+                            break;
+                        }
+                        need.relax(prev[j].ascent(n as u32 + 1, step, false));
+                    }
+                    if need != Need::NEVER {
+                        cost[i] = need;
+                        pending.push_back(i);
+                    }
+                }
+                graph.close(&mut cost, false, false, |_| false, &mut pending);
+                // An earlier successful fall may have earned
+                // the record already. A kick alone cannot.
+                for (i, v) in graph.vertices.iter().enumerate() {
+                    if v.pose.0.y <= approach[i].highest_target {
+                        cost[i] = Need::ANY;
+                    }
+                }
+                setup.push(cost);
+            }
+        }
+        // A swap starts cold. Grant a whole row of phase in
+        // the travel bound, then test the actual .96 spawn
+        // against every setup length before the final beat.
+        let hold_setup = g.game.branch_start(true).map(|spawn| {
+            let i = usize::from(graph.index[1][phase_index(spawn, Spin::None)]);
+            let rows = u32::from(approach[i].rows.saturating_sub(1));
+            let beats = (rows * ROW).div_ceil(speed + ROW / 10) as usize;
+            if spawn.y <= approach[i].highest_target {
+                return beats;
+            }
+            let blocked = setup
+                .iter()
+                .take_while(|cost| cost[i].fresh > HOLD_PHASE)
+                .count();
+            beats.max(blocked)
+        });
+        // After a new low, keeping the old timer rules out
+        // taps and boost. With one beat left the clearance
+        // must be strictly below the uncharged distance.
+        // Include a full row of phase for the crossing.
+        let coast = (self.peak * (0.1 + f64::EPSILON)).max(0.05) * sdf;
+        Natural {
+            start_beat: (g.now.ticks() % 50 / 5) as usize,
+            last_coast: coast.ceil() as u32 * ROW,
+            impact,
+            approach,
+            setup,
+            hold_setup,
+            ready,
+            kick,
+        }
+    }
+
     // Levels after the opening, the last reset-floor change and the
     // activation of instant shifts depend only on time remaining.
     fn prefix(&self) -> usize {
         self.floors
-            .len()
-            .saturating_sub(1)
+            .as_ref()
+            .map_or(0, |f| f.stable)
+            .max(self.contact.stable)
+            .max(if self.paid.is_some() { 10 } else { 0 })
             .max(self.first_slam.unwrap_or(0))
+            .max(self.min_phase.as_ref().map_or(0, |p| p.len()))
+            .max(
+                self.phase_ceiling
+                    .as_ref()
+                    .map_or(0, |grid| grid.upper.len()),
+            )
             .max(1)
     }
     pub(super) fn next(
@@ -1384,11 +2294,25 @@ impl Slice<'_> {
         end: usize,
         possible: impl Fn(&Self, usize) -> bool,
     ) -> Option<usize> {
+        let first = self
+            .phase_ceiling
+            .as_ref()
+            .map_or(first, |g| first.max(g.first_lock))
+            .max(self.first_flight);
         let prefix = self.prefix();
+        let full = self.paid.is_some()
+            || self.hard && self.floors.is_some() && self.turns.last().unwrap()[0] == Some(63);
         for cut in first..=end {
             self.levels.truncate(self.shared + 1);
             self.hold_only.truncate(self.shared + 1);
-            if cut < end {
+            // A full-speed approach can pass the optimistic probe before
+            // reset floors stabilise, leaving no reusable suffix. In steady
+            // drift even the end cut may need just one translation.
+            // A settled suffix has a tighter rounding budget than
+            // the raw opening. Always price its first layer at zero.
+            if cut < end && (!full || cut > prefix) && !self.settled_after_wait
+                || self.levels[self.shared].shift != 0
+            {
                 for _ in self.shared..cut {
                     self.extend(prefix);
                 }
@@ -1398,7 +2322,7 @@ impl Slice<'_> {
                 }
             }
             self.through(cut);
-            if possible(self, cut) {
+            if possible(self, cut) && self.capped_entry(cut) {
                 return Some(cut);
             }
         }
@@ -1438,7 +2362,10 @@ impl Slice<'_> {
         let delta = self.segments[0].soft;
         let travel = self.segments[frame - 1].soft;
         let bottom = travel.max(KICK_PHASE);
-        let top = ROW.saturating_sub(travel).min(HOLD_PHASE);
+        let mut top = ROW.saturating_sub(travel);
+        if !self.game.game.hold_used() {
+            top = top.min(HOLD_PHASE);
+        }
         let mut limit = ROW;
         let last = &self.levels[n - 1];
         let history = &self.levels[n - 1 - frame..n - 1];
@@ -1480,10 +2407,18 @@ impl Slice<'_> {
         // Once turn limits stop changing, a one-beat relaxation that
         // may stay in this row preserves every previous bound. That row
         // is already closed under taps; propagate only improvements.
-        let phases = if elapsed == 0 { self.initial } else { [0; 2] };
+        let phases = if let Some(&floor) = self.min_phase.as_ref().and_then(|p| p.get(elapsed)) {
+            [floor; 2]
+        } else if elapsed == 0 {
+            self.initial
+        } else {
+            [0; 2]
+        };
         let activation = self.first_slam.filter(|&first| elapsed >= first);
         let instant = activation.is_some();
+        let paid = self.paid.filter(|_| elapsed < 10);
         let carry = left > 1
+            && paid.is_none()
             && left >= turns.len()
             && (instant || self.first_slam.is_none())
             && self.segments[0].min_travel + phases[0].max(phases[1]) < ROW;
@@ -1516,16 +2451,52 @@ impl Slice<'_> {
         // A level using slams may move earlier only as far as the
         // activation cut, even after its reset floors have stabilised.
         let mut min_elapsed = activation.unwrap_or(0).max(1);
+        if self.paid.is_some() {
+            min_elapsed = min_elapsed.max(elapsed.min(10));
+        }
+        if let Some(grid) = &self.min_phase {
+            min_elapsed = min_elapsed.max(grid.len());
+        }
+        let launch = if elapsed == 0 && self.excess != 0 && Graph::high_stack(self.game) {
+            self.game.game.active().y
+        } else {
+            i8::MAX
+        };
         for &i in &self.active {
             let Some(cap) = caps[i] else { continue };
             let v = &graph.vertices[i];
+            // Until a record, no earlier wait can have had more boost
+            // than this departure. Subtract the base travel first.
+            let debt = if let Some(paid) = paid
+                && !v.may_recharge
+            {
+                let need = (u32::from(paid[i]) * ROW)
+                    .saturating_sub(elapsed as u32 * (self.segments[0].soft + 4));
+                if need
+                    > ROW
+                        + elapsed as u32
+                            * (u32::from(cap.saturating_sub(30)) * TURN_STEP + KICK_PHASE)
+                {
+                    continue;
+                }
+                need
+            } else {
+                0
+            };
             if carry && previous.get(i) == Need::ANY {
                 hold_only &= v.pose.2;
                 continue;
             }
+            // Before a record and below saturation, the increase in
+            // local speed counts exactly the turns since the snapshot.
+            let earned = if cap < 63 && v.pose.2 == self.game.game.hold_used() {
+                cap.saturating_sub(self.game.rotation_resets)
+            } else {
+                cap
+            };
             self.forced_kick[i] = !graph.boundary
                 && !v.may_recharge
-                && self.total.saturating_add(u64::from(cap)) <= 30;
+                && self.game.total_rotations.saturating_add(u64::from(earned)) <= 30;
             // When a frame can cross only one row and both ends
             // remain airborne, one-beat bounds cover the whole
             // interval. Keep every cut into support: the residue of
@@ -1536,14 +2507,22 @@ impl Slice<'_> {
             } else {
                 left.min(10)
             };
+            if self.boundary_filter && self.hard && below.len() <= 1 {
+                cost[i].relax(previous.get(i));
+            }
             let phase = phases[v.pose.2 as usize];
             let max_boost = u32::from(cap.saturating_sub(30)) * TURN_STEP;
+            let excess = if v.pose.0.y < self.excess_floor {
+                0
+            } else {
+                self.excess
+            };
             if !self.hard {
                 // A natural finish gets more range with a longer wait.
                 // Check the longest span once, before looking for exits.
                 let hit = self.goal[below.last().copied().unwrap_or(i)];
                 let reach = self.segments[spans - 1].soft + spans as u32 * max_boost;
-                if hit && (!floors.is_empty() || below.len() as u32 * ROW <= reach) {
+                if hit && (floors.is_some() || below.len() as u32 * ROW <= reach) {
                     cost[i] = Need::ANY;
                     spans = 0;
                 } else {
@@ -1551,14 +2530,35 @@ impl Slice<'_> {
                     spans = spans.min(left - 1);
                 }
             }
+            // Until Hold or a new low, the restored boost applies to
+            // both rates for the whole segment, even on a descent that
+            // clears it. Only use the recharge map when computed.
+            let min_boost = if self.game.safe_lock_steps > 1
+                && self.horizon > 1
+                && !v.may_recharge
+                && v.pose.2 == self.game.game.hold_used()
+            {
+                u32::from(self.game.rotation_resets.saturating_sub(30))
+            } else {
+                0
+            };
             for dt in 1..=spans {
                 let prev = &self.levels[left - dt];
                 let segment = &self.segments[dt - 1];
                 let farthest = segment.soft + dt as u32 * max_boost;
-                let rows = 1 + (farthest / ROW) as usize;
+                // Strip the three-microcell pad in `upper` only for
+                // counting whole probes. From a regular height the first
+                // whole step rounds to a nonzero microcell; a vanishing
+                // residue after N steps cannot cross row N+1.
+                let rows = if graph.boundary {
+                    1 + (farthest / ROW) as usize
+                } else {
+                    let pad = if self.min_phase.is_some() { 0 } else { 3 };
+                    farthest.saturating_sub(pad).div_ceil(ROW).max(1) as usize
+                };
                 // With finite soft drop the whole ray may end above
                 // every exit, even after granting maximum acceleration.
-                if floors.is_empty() && v.pose.0.y.saturating_sub(prev.highest) > rows as i8 {
+                if floors.is_none() && v.pose.0.y.saturating_sub(prev.highest) > rows as i8 {
                     continue;
                 }
                 if prev.get(i) == Need::ANY {
@@ -1569,35 +2569,108 @@ impl Slice<'_> {
                 // A descent that cannot set a new low must carry its
                 // acceleration into this particular exit. A looser cap
                 // on another route from i cannot speed up this one.
-                let min_rows = ((segment.min_travel + phase) / ROW) as usize;
-                let soft_rows = ((segment.min_soft + phase) / ROW) as usize;
                 let unit = dt as u32 * TURN_STEP;
+                let floor = min_boost * unit;
+                let min_rows = ((segment.min_travel + floor + phase) / ROW) as usize;
+                let soft_rows = ((segment.min_soft + floor + phase) / ROW) as usize;
                 let mut admit = |j: usize, rows: usize| {
                     let contact = rows == below.len();
                     let exit = prev.get(j);
                     if exit == Need::NEVER || !contact && rows < min_rows {
                         return;
                     }
-                    let stop = contact && self.forced_contact.get(i) == Some(&true);
-                    let clearance = rows as u32 * ROW;
-                    if stop && segment.min_travel > clearance {
+                    let keep = graph.vertices[j].pose.0.y >= v.highest_low;
+                    // Even the natural rate can overshoot. A spent
+                    // approach then locks on this contact just as an
+                    // infinite soft drop would, unless it sets a record.
+                    if contact
+                        && keep
+                        && !graph.boundary
+                        && !self.goal[j]
+                        && segment.min_travel + floor > rows as u32 * ROW
+                        && floors.as_ref().is_some_and(|f| f.uncapped[i] > elapsed)
+                    {
                         return;
                     }
-                    let base = if (contact
-                        || rows >= soft_rows
-                            && (rows == 0 || rows >= segment.soft_air_rows as usize))
-                        && !(stop && segment.min_soft > clearance)
-                    {
+                    let first = if contact {
+                        self.contact.uncapped.get(i).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let soft = if first > elapsed {
+                        let clearance = rows as u32 * ROW;
+                        if segment.min_travel + floor > clearance {
+                            return;
+                        }
+                        segment.min_soft + floor <= clearance
+                    } else {
+                        min_elapsed = min_elapsed.max(first);
+                        contact
+                            || rows >= soft_rows
+                                && (rows == 0 || rows >= segment.soft_air_rows as usize)
+                    };
+                    let Some(limit) = after[j] else { return };
+                    let charge = if keep { cap.min(limit) } else { cap };
+                    let mut boost = charge.saturating_sub(30);
+                    let mut base = if self.settled_after_wait && elapsed > 0 {
+                        (self.peak * (dt as f64 / 10.) * f64::from(ROW) + 0.5001) as u32 + 1
+                    } else if soft {
                         segment.soft
                     } else {
                         segment.natural
                     };
-                    let Some(limit) = after[j] else { return };
-                    let keep = graph.vertices[j].pose.0.y >= v.highest_low;
-                    let charge = if keep { cap.min(limit) } else { cap };
-                    let boost = charge.saturating_sub(30);
+                    if debt > 0 {
+                        let surplus = self
+                            .game
+                            .rotation_resets
+                            .saturating_sub(self.game.lock_resets);
+                        let ceiling = |n: u8| {
+                            let mut extra = u32::from(n) * TURN_STEP;
+                            if self.game.total_rotations <= 30 {
+                                extra = extra
+                                    .max(u32::from(n.min(self.excess)) * TURN_STEP + KICK_PHASE);
+                            }
+                            ROW + elapsed as u32 * extra
+                        };
+                        let fits = |n: u8, speed: u32| {
+                            let req = exit
+                                .fresh
+                                .saturating_add(rows as u32 * ROW)
+                                .saturating_sub(speed + u32::from(n) * unit);
+                            ceiling(n) >= debt + req
+                        };
+                        if contact && keep && !self.goal[j] {
+                            // A charge that can pay for the approach may
+                            // overshoot this landing. Unless a reset is
+                            // still free, try the slower rate instead.
+                            let clearance = rows as u32 * ROW;
+                            let max = |min| {
+                                let free = (MAX_LOCK_RESETS - 1 + surplus).saturating_sub(30);
+                                boost.min(
+                                    free.max((clearance.saturating_sub(min) / unit).min(33) as u8),
+                                )
+                            };
+                            let fast = max(segment.min_soft);
+                            if !soft || !fits(fast, segment.soft) {
+                                boost = max(segment.min_travel);
+                                base = segment.natural;
+                                if !fits(boost, base) {
+                                    return;
+                                }
+                            }
+                        } else if !fits(boost, base) {
+                            return;
+                        }
+                    }
+                    // If the speed limit rules out every inherited
+                    // boost, charging above 30 also rules out a later
+                    // kick reset. Only the immune lane gets the boost.
                     let step = Need {
-                        fresh: base + u32::from(self.excess.min(boost)) * unit,
+                        fresh: if charge < v.min_inherited_turns {
+                            base
+                        } else {
+                            base + u32::from(excess.min(boost)) * unit
+                        },
                         immune: base + u32::from(boost) * unit,
                         radius: segment.drift,
                     };
@@ -1607,27 +2680,27 @@ impl Slice<'_> {
                 for (k, &j) in below.iter().take(rows).enumerate() {
                     admit(j, k + 1);
                 }
-                if !floors.is_empty()
+                if let Some(floors) = floors
                     && let Some(&j) = below.last()
                 {
                     if graph.vertices[j].pose.0.y < v.highest_low || self.goal[j] {
                         cost[i].relax(prev.get(j));
-                    } else if floors[elapsed.min(floors.len() - 1)][i] < MAX_LOCK_RESETS
-                        && cost[i].relax(prev.get(j))
-                    {
+                    } else if floors.uncapped[i] <= elapsed && cost[i].relax(prev.get(j)) {
                         // Floors only decrease. Earlier cuts can omit a
                         // drop that didn't improve either lane without
                         // changing the closure or the Hold-only flag.
-                        while min_elapsed < elapsed.min(floors.len() - 1)
-                            && floors[min_elapsed][i] >= MAX_LOCK_RESETS
-                        {
-                            min_elapsed += 1;
-                        }
+                        min_elapsed = min_elapsed.max(floors.uncapped[i]);
                     }
                 }
                 if cost[i] == Need::ANY {
                     break;
                 }
+            }
+            // Getting above the initial row requires a kick. If it
+            // left another phase reset available, the fraction is
+            // still .1 on the first departure, even with excess turns.
+            if v.pose.0.y > launch && cost[i].fresh > KICK_PHASE {
+                cost[i].fresh = cost[i].immune;
             }
             // Only departures of waits constrain whether Hold is required
             // at this cut. Their same-time predecessors need not be held.
@@ -1642,30 +2715,450 @@ impl Slice<'_> {
             &mut cost,
             instant,
             false,
-            &self.forced_kick,
+            |i| self.forced_kick[i],
             &mut self.queue,
         );
         if carry {
             highest = highest.max(previous.highest);
         }
+        if let Some(grid) = &self.phase_ceiling {
+            // Earlier cuts have fewer possible residues. Only share a
+            // relaxed suffix beyond the opening grid.
+            min_elapsed = min_elapsed.max(grid.upper.len());
+            if elapsed < grid.upper.len() {
+                let mut upper = grid.upper;
+                for t in (1..=elapsed).rev() {
+                    upper[t - 1] = upper[t - 1].max(upper[t]);
+                }
+                for (need, &first) in cost.iter_mut().zip(&grid.first) {
+                    if first > elapsed || need.fresh > upper[first] {
+                        *need = Need::NEVER;
+                    }
+                }
+            }
+        }
         self.hold_only.push(hold_only);
         self.levels.push(Level::new(cost, min_elapsed, highest));
     }
 
-    pub(super) fn can_charge(&self, turns: u8) -> bool {
+    // Two airborne, one-row entrances with no record in between.
+    // Once kicks preserve phase, both short crossings together must
+    // consume more than a row of the two-row stride.
+    pub(super) fn double_gap(&self, search: &super::Search<'_>, beats: usize) -> bool {
+        let g = self.game;
+        let graph = self.graph;
+        let minimum = minimum_probe(g.gravity, 0);
+        let loss = 2.000004 - minimum;
+        if loss * 2. >= 1. || !graph.lowered.is_empty() || self.shaft_floor().is_none() {
+            return false;
+        }
+        let terminal = |i| self.levels[0].get(i) != Need::NEVER;
+        if terminal(0) {
+            return false;
+        }
+        let mut chamber = vec![false; graph.len()];
+        let mut queue = Vec::new();
+        for (i, v) in graph.vertices.iter().enumerate() {
+            if terminal(i) {
+                continue;
+            }
+            for (k, &j) in graph.below(v).iter().enumerate() {
+                if terminal(j) {
+                    if k != 0 || v.below.len() == 1 {
+                        return false;
+                    }
+                    chamber[i] = true;
+                    queue.push(i);
+                }
+            }
+        }
+        while let Some(i) = queue.pop() {
+            let v = &graph.vertices[i];
+            if v.pose.0.y < g.lowest_y {
+                return false;
+            }
+            for &(j, _) in graph.incoming(v) {
+                let j = usize::from(j);
+                if !terminal(j) && !chamber[j] {
+                    chamber[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        let outside = |i: usize| !terminal(i) && !chamber[i];
+        if !outside(0) {
+            return false;
+        }
+        // Entering the chamber grants all hard drops in its tap
+        // closure at the same cut. A previously settled signature
+        // therefore bounds how early its feeder could have opened.
+        let mut late = Vec::new();
+        if loss * beats as f64 >= 1. {
+            late.resize(graph.len(), false);
+            for (i, v) in graph.vertices.iter().enumerate() {
+                if chamber[i]
+                    && let Some(known) = search.locks.get(&v.target)
+                {
+                    let at = ((known.at - g.now).ticks() / 5) as usize;
+                    if at <= beats && loss * ((beats + 1 - at) as f64) < 1. {
+                        late[i] = true;
+                        queue.push(i);
+                    }
+                }
+            }
+            if queue.is_empty() {
+                return false;
+            }
+            while let Some(i) = queue.pop() {
+                for &(j, _) in graph.incoming(&graph.vertices[i]) {
+                    let j = usize::from(j);
+                    if chamber[j] && !late[j] {
+                        late[j] = true;
+                        queue.push(j);
+                    }
+                }
+            }
+        }
+        let mut kick_fits = false;
+        let mut feeders = vec![false; graph.len()];
+        for (i, v) in graph.vertices.iter().enumerate() {
+            if !outside(i) {
+                continue;
+            }
+            for (k, &j) in graph.below(v).iter().enumerate() {
+                if chamber[j] {
+                    if k != 0 || v.below.len() == 1 || !late.is_empty() && !late[j] {
+                        return false;
+                    }
+                    if g.total_rotations <= 30 {
+                        let row = super::height_origin(v.pose.0.piece) - f64::from(v.pose.0.y);
+                        kick_fits |=
+                            crate::realtime::free_fall_y(row - 1. + 0.1, minimum) <= row + 1.;
+                        feeders[i] = true;
+                        queue.push(i);
+                    }
+                }
+            }
+        }
+        if kick_fits {
+            // Grant every row crossing for free. Only rotations
+            // count against the lifetime allowance before immunity.
+            let mut turns = vec![u8::MAX; graph.len()];
+            for &i in &queue {
+                turns[i] = g.total_rotations as u8;
+            }
+            while let Some(i) = queue.pop() {
+                if i == 0 {
+                    return false;
+                }
+                let n = turns[i];
+                let v = &graph.vertices[i];
+                let mut offer = |j: usize, need| {
+                    if need <= 30 && need < turns[j] {
+                        turns[j] = need;
+                        queue.push(j);
+                    }
+                };
+                for &(j, e) in graph.incoming(v) {
+                    offer(
+                        usize::from(j),
+                        n + u8::from(matches!(e, Edge::Turn | Edge::Kick)),
+                    );
+                }
+                for j in v.above() {
+                    offer(j, n);
+                }
+            }
+            return true;
+        }
+        // Before the first entrance, the final kick into each feeder
+        // must have used up the .1 reset. Check every kick-free source,
+        // including a gravity segment arriving from outside the chamber.
+        while let Some(i) = queue.pop() {
+            if i == 0 {
+                return false;
+            }
+            for &(j, edge) in graph.incoming(&graph.vertices[i]) {
+                let j = usize::from(j);
+                if !matches!(edge, Edge::Kick) && outside(j) && !feeders[j] {
+                    feeders[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        !graph
+            .vertices
+            .iter()
+            .enumerate()
+            .any(|(i, v)| outside(i) && graph.below(v).iter().any(|&j| feeders[j]))
+    }
+
+    pub(super) fn phase_access(&self, last: usize) -> impl Fn(Body, usize) -> bool + '_ {
+        let g = self.game;
+        let graph = self.graph;
+        // With a single airborne row left to enter, every earlier
+        // natural beat drifts backwards modulo .05. A .1 kick restarts
+        // on the grid. Even an integer nudge cannot move past cell one.
+        let drift = ((2. - minimum_probe(g.gravity, 0)) * f64::from(ROW)).ceil() as usize + 1;
+        let narrow = self.peak < 20. && drift < TURN_STEP as usize && self.shaft_floor().is_some();
+        move |b, here| {
+            let Some(i) = graph.vertex_of(b) else {
+                return true;
+            };
+            if narrow && self.levels[0].get(i) == Need::NEVER && b.regular() {
+                let budget = drift.saturating_mul(last - here);
+                if budget < TURN_STEP as usize {
+                    let phase = b.phase() * f64::from(ROW);
+                    let inside = |pad| {
+                        let cell = ((phase + pad) as u32).max(1);
+                        (((cell - 1) % TURN_STEP) as usize) < budget
+                    };
+                    return inside(0.4999) || inside(0.5001);
+                }
+            }
+            true
+        }
+    }
+
+    // Walk up the launch column from each exit, then close under
+    // taps in breadth-first order. Carry the first narrow contact's
+    // speed limit back through the turns on that route.
+    pub(super) fn climb(&self, cut: usize) -> Option<Vec<Climb>> {
+        let graph = self.graph;
+        let opening = self.opening_limit()?;
+        let mut paths = vec![Climb::wait(usize::MAX, 0); graph.len()];
+        let mut queue = Vec::with_capacity(graph.len());
+        for (i, need) in self.levels[0].base.iter().enumerate() {
+            if *need != Need::NEVER {
+                paths[i] = Climb::wait(0, 63);
+                queue.push(i);
+            }
+        }
+        let clock = self.game.clock();
+        // A one-row airborne exit must stop before crossing a second
+        // row. With kick immunity the launch taps retain this phase.
+        let phase = Body::read(self.game, true).phase();
+        let airborne = 29 + ((2. - phase - self.game.gravity / 10.) * 20.).ceil() as u8;
+        let mut start = 0;
+        for beats in 1..=cut {
+            let end = queue.len();
+            if start == end {
+                break;
+            }
+            // The wait that reaches a frame boundary still uses the
+            // preceding gravity. One more legal turn can open a shaft.
+            let dt = (cut - beats) as u64 * 5;
+            let gravity = if dt < clock.stable_ticks() {
+                clock.gravity
+            } else {
+                self.peak
+            };
+            let step = flight(clock.now.ticks() + dt, gravity, 1);
+            // On approach a fresh kick can supply .1. After an
+            // earlier flight, prefer a route that can still make
+            // the crossing when one charge pair is lost.
+            let reach = if beats == cut {
+                let kick = if self.game.total_rotations <= 30 {
+                    0.1
+                } else {
+                    phase.min(0.1)
+                };
+                (step(63) + kick + 0.000002) as usize
+            } else {
+                (step(61) - 0.0000005).ceil() as usize
+            };
+            // On a single-beat launch the original fraction can
+            // cross an extra row before the first whole step settles.
+            let extra = graph.boundary && cut == 1 && phase >= Body::DOUBLE_PROBE;
+            let highest = if extra {
+                reach.max(step(63) as usize + 1)
+            } else {
+                reach
+            };
+            let cap = |rows: usize| {
+                (31..=63)
+                    .rev()
+                    .find(|&n| step(n) <= rows as f64)
+                    .unwrap_or(30)
+            };
+            let first = cap(1);
+            // A short flight may need the intact double probe. With
+            // immunity already earned, every successful slam spends it.
+            let preserve = graph.boundary
+                && cut == 1
+                && self.game.total_rotations > 30
+                && gravity < 10.
+                && step(first) < 1. - 0.0000015001;
+            for k in start..end {
+                let j = queue[k];
+                let v = &graph.vertices[j];
+                let limit = paths[j].cap;
+                let mut offer = |i: usize, cap| {
+                    if paths[i].beats > beats {
+                        paths[i] = Climb::wait(beats, cap);
+                        queue.push(i);
+                    }
+                };
+                let one = if v.below.is_empty() {
+                    first.min(limit)
+                } else if beats == cut && cut == 2 && gravity < 10. && phase < 0.100002 {
+                    // Reach the first gate with a small residue. The taps
+                    // between gates still have to fit the second flight.
+                    let cross = 30 + ((1. - step(30)) * 20.).ceil() as u8;
+                    limit.min(cross + 1)
+                } else if beats == cut && (cut == 1 || self.game.total_rotations > 30)
+                    || self.game.total_rotations <= 30
+                        && (31..63).contains(&self.game.rotation_resets)
+                        && step(63) >= 2.
+                        && gravity < 10.
+                {
+                    airborne.min(limit)
+                } else if self.game.gravity >= 10. {
+                    limit.min(
+                        (31..=63)
+                            .rev()
+                            .find(|&n| step(n) + 0.000001 < 2.)
+                            .unwrap_or(30),
+                    )
+                } else {
+                    limit
+                };
+                for i in v.above() {
+                    offer(i, one);
+                }
+                let mut column = v;
+                for rows in 2..=highest.max(2) {
+                    let up = column.above[Spin::None as usize];
+                    if up == u16::MAX {
+                        break;
+                    }
+                    column = &graph.vertices[usize::from(up)];
+                    let bound = if v.below.is_empty() {
+                        if graph.boundary && beats == cut && highest < rows {
+                            break;
+                        }
+                        limit.min(cap(rows - usize::from(rows > reach && extra)))
+                    } else {
+                        limit.min(
+                            (31..=63)
+                                .rev()
+                                .find(|&n| step(n) + 0.1 < (rows + 1) as f64)
+                                .unwrap_or(30),
+                        )
+                    };
+                    for src in column.above() {
+                        offer(src, bound);
+                    }
+                }
+            }
+            // A long soft drop can continue after contact if the fall
+            // sets a new low, resetting the charge.
+            for (i, v) in graph.vertices.iter().enumerate() {
+                if paths[i].beats > beats
+                    && let Some(&j) = graph.below(v).last()
+                    && paths[j].beats == beats - 1
+                    && graph.vertices[j].pose.0.y < self.game.lowest_y
+                {
+                    paths[i] = Climb::wait(beats, 63);
+                    queue.push(i);
+                }
+            }
+            start = end;
+            let mut cursor = end;
+            while cursor < queue.len() {
+                let j = queue[cursor];
+                cursor += 1;
+                let path = paths[j];
+                for &(i, edge) in graph.incoming(&graph.vertices[j]) {
+                    let i = usize::from(i);
+                    if preserve
+                        && matches!(edge, Edge::Slam)
+                        && graph.vertices[i].pose.0.y > graph.vertices[j].pose.0.y
+                    {
+                        continue;
+                    }
+                    let turn = path.cap < 63 && matches!(edge, Edge::Turn | Edge::Kick);
+                    let cap = path.cap.saturating_sub(u8::from(turn));
+                    // A fresh kick on the way to a two-beat shaft
+                    // can erase the phase used by the shortest route.
+                    // Retain the entrance that tolerates more charge.
+                    if paths[i].beats > beats
+                        || (cut == 1 || cut == 2 && self.game.total_rotations <= 30)
+                            && paths[i].beats == beats
+                            && cap > paths[i].cap
+                    {
+                        paths[i] = Climb {
+                            beats,
+                            cap,
+                            taps: path.taps + 1,
+                        };
+                        queue.push(i);
+                    }
+                }
+            }
+            if paths[0].beats == beats {
+                if opening < 63 {
+                    for (i, p) in paths.iter_mut().enumerate() {
+                        if let Some(limit) = self.limit(i, cut) {
+                            p.cap = p.cap.min(limit);
+                        }
+                    }
+                }
+                // A spare beat can build phase in the air. A double
+                // probe can also drop to a fresh low and climb back.
+                let spare = graph.boundary || phase + minimum_travel(self.game.gravity, 31) < 1.;
+                return (minimum_travel(self.game.gravity, 63) > 2.
+                    || paths[0].cap != 0
+                        && (cut == beats || cut == beats + 1 && (paths[0].cap > 30 || spare)))
+                    .then_some(paths);
+            }
+        }
+        None
+    }
+
+    pub(super) fn limit(&self, i: usize, left: usize) -> Option<u8> {
+        self.turns[left.min(self.turns.len() - 1)][i]
+    }
+
+    pub(super) fn turn_limit(&self, b: Body, left: usize) -> Option<u8> {
+        let i = self.graph.index_of(b)?;
+        let cap = self.limit(i, left);
+        if b.low == self.game.lowest_y
+            && let Some(limits) = &self.before_record
+        {
+            cap.min(limits[i])
+        } else {
+            cap
+        }
+    }
+
+    pub(super) fn opening_limit(&self) -> Option<u8> {
         let last = (self.levels.len() - 1).min(self.turns.len() - 1);
-        self.graph.boundary || self.turns[last][0].is_some_and(|limit| turns <= limit)
+        self.turns[last][0]
     }
 
     // This gate depends on the physical arrival time, not on which
     // deadline the shared suffix is currently testing.
     fn can_finish(&self, i: usize, here: usize, b: Body) -> bool {
         self.mandatory.as_ref().is_none_or(|m| {
-            m.before[i] <= m.first.saturating_sub(here)
-                && (here < m.first
+            let lead = m.first.saturating_sub(here);
+            if m.before[i] > lead {
+                return false;
+            }
+            if b.resets + 1 < MAX_LOCK_RESETS || b.turns <= 30 && !m.force_two {
+                return true;
+            }
+            // With one reset left only a straight descent can avoid
+            // the cap before the first tap. Grant the whole column.
+            m.spent.as_ref().is_none_or(|cost| {
+                cost[i] <= lead
                     || b.resets < MAX_LOCK_RESETS
-                    || b.turns < 63
-                    || m.charged.as_ref().is_none_or(|cost| cost[i] == 0))
+                        && self
+                            .graph
+                            .below(&self.graph.vertices[i])
+                            .iter()
+                            .any(|&j| cost[j] <= lead)
+            })
         })
     }
 
@@ -1673,14 +3166,37 @@ impl Slice<'_> {
     // Allow all future slams and propagate turn limits to a fixed point:
     // surviving in a loop at a speed that misses every exit is irrelevant.
     pub(super) fn productive(&self, g: &RealtimeGame) -> impl Fn(Body, usize) -> bool + '_ {
-        let caps = self
-            .graph
-            .turn_limits(g, &self.goal, true, usize::MAX)
-            .pop()
-            .unwrap();
+        // The last turn layer is final if every charge is allowed, or
+        // updates stopped while all instant shifts were already available.
+        // The one-wait shortcut didn't compute any of these limits.
+        let last = self.turns.last().unwrap();
+        let settled = (self.horizon != 1 || self.graph.boundary)
+            && (self.first_slam.is_some() && self.turns.len() <= self.horizon
+                || last.iter().all(|c| *c == Some(63)));
+        let caps = (!settled).then(|| {
+            self.graph
+                .turn_limits(g, &self.goal, true, usize::MAX, None, None)
+                .pop()
+                .unwrap()
+        });
+        // On an open row with no lowered kick or instant shift every
+        // first wait crosses a regularising whole probe. Lead times
+        // grant its possible extra row; turn limits do not.
+        let open = self.graph.open_start
+            && self.mandatory.is_some()
+            && g.total_rotations > 30
+            && !g.is_20g(true)
+            && g.gravity > 10.000001;
         move |b, here| {
+            if open && here == 0 && !b.regular() {
+                return self
+                    .graph
+                    .index_of(b)
+                    .is_none_or(|i| self.can_finish(i, here, b));
+            }
             self.graph.vertex_of(b).is_none_or(|i| {
-                caps[i].is_some_and(|cap| b.turns <= cap) && self.can_finish(i, here, b)
+                caps.as_ref().unwrap_or(last)[i].is_some_and(|cap| b.turns <= cap)
+                    && self.can_finish(i, here, b)
             })
         }
     }
@@ -1702,6 +3218,11 @@ impl Slice<'_> {
 
     pub(super) fn allows(&self, b: Body, here: usize, cut: usize) -> bool {
         let boundary = self.graph.boundary && !b.regular();
+        // A successful first step leaves a regular height. A stalled
+        // launch would still need a single ray to reach the exit.
+        if boundary && self.two_falls && here == 1 && cut == 2 {
+            return false;
+        }
         if boundary && !self.boundary_filter {
             return true;
         }
@@ -1710,20 +3231,38 @@ impl Slice<'_> {
         };
         let remaining = cut - here;
         if !self.hard && !self.pressure[remaining][i].allows(b, remaining) {
-            return false;
+            // A lowered kick retains the low. Until the first fall,
+            // taps can spend resets but cannot revive a cold timer.
+            return boundary
+                && b.total <= 30
+                && self.graph.lowered.iter().any(|&j| {
+                    let entry = self.pressure[remaining][j];
+                    let full = Body {
+                        resets: MAX_LOCK_RESETS,
+                        ..b
+                    };
+                    !b.timer_cold(remaining)
+                        || entry.allows(b, remaining)
+                        || entry.allows(full, remaining)
+                });
         }
         if boundary {
-            // Use only reachability on the open starting row, not its
-            // raw phase. With only replacement goals left, all original
-            // poses have the same Hold and HoldSlam exits.
-            return !self.hard || self.levels[remaining].get(i) != Need::NEVER;
+            // Grant all lowered kicks until the lifetime limit, even
+            // if reaching them would take extra turns. Ordinary exits
+            // need only be reachable: the raw phase may supply a row.
+            let level = &self.levels[remaining];
+            return !self.hard
+                || level.get(i) != Need::NEVER
+                    && self.limit(i, remaining).is_some_and(|cap| b.turns <= cap)
+                || b.total <= 30
+                    && self
+                        .graph
+                        .lowered
+                        .iter()
+                        .any(|&j| level.get(j).fresh <= KICK_PHASE);
         }
-        if !self.can_finish(i, here, b)
-            || self.turns[remaining.min(self.turns.len() - 1)][i].is_none_or(|cap| b.turns > cap)
+        if !self.can_finish(i, here, b) || self.limit(i, remaining).is_none_or(|cap| b.turns > cap)
         {
-            return false;
-        }
-        if remaining == 1 && !self.last.allows(i, b) {
             return false;
         }
         // A long wait spends only one safety step. If hard drop stays
@@ -1736,8 +3275,17 @@ impl Slice<'_> {
         } else {
             need.fresh
         };
+        if min == IMPOSSIBLE
+            || (1..=2).contains(&remaining) && !self.through_shaft(i, b, remaining)
+            || remaining == 1 && self.last_mask(i, b) & (1 << b.turns) == 0
+        {
+            return false;
+        }
         if remaining < usize::from(b.safe)
-            && let Some(natural) = &self.natural
+            && let Some(natural) = self
+                .natural
+                .as_ref()
+                .map(|table| table.get_or_init(|| self.build_natural()))
             && (b.held || natural.hold_setup.is_none_or(|needed| remaining <= needed))
         {
             let beats = remaining as u32;
@@ -1748,6 +3296,12 @@ impl Slice<'_> {
             // the timer. In either case reserve the last wait for lock.
             let coast = self.segments[0].soft + u32::from(b.turns.saturating_sub(30)) * TURN_STEP;
             let branch = usize::from(b.held);
+            // When local turns are covered by the lifetime count, any
+            // wait that leaves a kick reset available had no boost.
+            // Its unused speed covers the next .1 reset. Only a
+            // restored surplus can earn both on the same segment.
+            let tight = b.total > 30 || b.turns <= b.total;
+            let rate = if tight { charged } else { charged + ROW / 10 };
             // Above every downward kick the first new low needs a
             // fall. The next successful tap clears the old timer.
             // Only the crossing can carry boost below that low, and
@@ -1756,14 +3310,25 @@ impl Slice<'_> {
             if !pressure_only && remaining > 0 && b.pose.y >= b.low && b.low > natural.kick[branch]
             {
                 let first = remaining.min(10 - (natural.start_beat + here) % 10);
-                let longest = first.max(remaining - first);
+                let after = remaining - first;
+                // Crossing in this frame would leave only uncharged
+                // travel in the next. A capped approach crossing later
+                // cannot have spent any delay in this frame.
+                let height = (i32::from(b.pose.y) - i32::from(route.highest_target)) * ROW as i32;
+                let reach = first as u32 * rate + ROW + after as u32 * self.segments[0].soft;
+                let window = if after > 0 && b.resets >= MAX_LOCK_RESETS && height > reach as i32 {
+                    after
+                } else {
+                    remaining
+                };
+                let longest = window.min(first.max(after));
                 let boosted = |dt: usize| self.segments[dt - 1].soft + dt as u32 * MAX_BOOST;
                 // Immediate contact has to overshoot support. Otherwise
                 // grant a row of phase and coast, but exclude airborne
                 // time from the timer (Approach.Embargo.crossing).
                 let mut travel = boosted(longest);
-                for dt in 1..=longest.min(remaining - 1) {
-                    let rest = remaining - dt;
+                for dt in 1..=longest.min(window - 1) {
+                    let rest = window - dt;
                     if b.timer_cold(rest) {
                         break;
                     }
@@ -1789,18 +3354,21 @@ impl Slice<'_> {
                     entry.fresh
                 });
             }
+            // With all resets spent the first blocked probe either
+            // locks or sets a record. In the latter case tapping clears
+            // the timer. If one beat alone cannot expire it, reserve
+            // that beat unless a longer final wait can hit the goal.
+            let delayed = !self.hard
+                && b.resets >= MAX_LOCK_RESETS
+                && f64::from_bits(b.locking) + (0.1 + f64::EPSILON)
+                    <= super::super::LOCK_DELAY_FRAMES;
             let early = b.low > route.highest_target
                 && (pressure_only
+                    || delayed
                     || b.resets + 1 < MAX_LOCK_RESETS
                         && (self.one_row && b.turns <= 30
                             || u32::from(self.graph.vertices[i].controls.clearance) * ROW
                                 > ROW + beats * coast));
-            // When local turns are covered by the lifetime count, any
-            // wait that leaves a kick reset available had no boost.
-            // Its unused speed covers the next .1 reset. Only a
-            // restored surplus can earn both on the same segment.
-            let tight = b.total > 30 || b.turns <= b.total;
-            let rate = if tight { charged } else { charged + ROW / 10 };
             let n = beats.saturating_sub(u32::from(early));
             let travel = n * rate;
             let distance = (u32::from(route.rows) * ROW).saturating_sub(travel);
@@ -1815,7 +3383,18 @@ impl Slice<'_> {
             };
             let direct = debt(natural.ready[branch], travel);
             let kicked = debt(natural.kick[branch], n.saturating_sub(1) * rate);
-            let required = distance.max(direct.min(kicked));
+            let mut required = distance.max(direct.min(kicked));
+            if early && delayed && !pressure_only && remaining > 1 {
+                // A late impact needs an uninterrupted final segment.
+                // A kick before that segment must already be reachable
+                // with two beats left, exactly the budget above.
+                let length = ((natural.start_beat + cut - 1) % 10 + 1).min(remaining);
+                if length >= 2 {
+                    let ceiling = natural.impact[length][branch] + travel as i32;
+                    let straight = (i32::from(b.pose.y) * ROW as i32 - ceiling).max(0) as u32;
+                    required = required.min(straight.min(kicked));
+                }
+            }
             // The opening kick can supply .1 before the first wait.
             if !tight || b.total > 30 || required > KICK_PHASE {
                 min = min.max(required);
@@ -1825,7 +3404,7 @@ impl Slice<'_> {
         let phase = (y - y.floor()) * f64::from(ROW);
         if b.total > 30
             && self.hard
-            && self.floors.is_empty()
+            && self.floors.is_none()
             && self.first_slam.is_none()
             && need.radius < HALF_STEP
         {
@@ -1834,6 +3413,11 @@ impl Slice<'_> {
                 return false;
             }
         }
-        min == 0 || (min != IMPOSSIBLE && phase + 2. >= f64::from(min))
+        let available = if self.min_phase.is_some() || self.settled_after_wait && here > 0 {
+            phase.round()
+        } else {
+            phase + 2.
+        };
+        min == 0 || (min != IMPOSSIBLE && available >= f64::from(min))
     }
 }

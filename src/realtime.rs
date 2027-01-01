@@ -44,6 +44,15 @@ fn kick_row(pose: crate::PieceState, y: f64, total: u64) -> i8 {
     pose.y - i8::from(total <= 30 && y.fract() == 0.)
 }
 
+fn turn_height(from: crate::PieceState, y: f64, total: u64, rotation: Rotation) -> f64 {
+    if rotation.test > 1 && total <= 30 {
+        let row = kick_row(from, y, total);
+        y.floor() + 0.1 + f64::from(row - rotation.state.y)
+    } else {
+        y + f64::from(from.y - rotation.state.y)
+    }
+}
+
 // The client rounds absolute height after each step, including whole
 // rows, then nudges exact integers across the ceil boundary.
 fn fall_step_y(raw_y: f64, step: f64) -> f64 {
@@ -756,6 +765,7 @@ impl RealtimeGame {
         }
     }
 
+    #[inline(always)]
     fn shift_motion(&mut self, active: crate::PieceState, bottom: Option<i8>) {
         self.game.active = active;
         self.spin = Spin::None;
@@ -768,16 +778,20 @@ impl RealtimeGame {
         }
     }
 
+    // Natural and soft-drop distances before the rotation bonus.
+    fn fall_rates(&self, gravity: f64, frames: f64) -> [f64; 2] {
+        let natural = gravity * frames;
+        let soft = if self.timing.sdf == 41 {
+            400.0 * frames
+        } else {
+            natural.max(0.05) * self.timing.sdf as f64
+        };
+        [natural, soft]
+    }
+
     fn process_gravity(&mut self, frames: f64, clearance: Option<u8>) -> bool {
         self.safe_lock_steps = self.safe_lock_steps.saturating_sub(1);
-        let mut distance = self.gravity * frames;
-        if self.soft_drop_held {
-            distance = if self.timing.sdf == 41 {
-                400.0 * frames
-            } else {
-                (distance * self.timing.sdf as f64).max(0.05 * self.timing.sdf as f64)
-            };
-        }
+        let mut distance = self.fall_rates(self.gravity, frames)[self.soft_drop_held as usize];
         let force_lock = self.lock_resets >= MAX_LOCK_RESETS
             && clearance.map_or_else(|| self.is_grounded(), |rows| rows == 0);
         if force_lock {
@@ -878,14 +892,14 @@ impl RealtimeGame {
         true
     }
 
+    #[inline(always)]
     fn turn_motion(&mut self, rotation: Rotation) {
-        let from = self.game.active();
-        self.falling_y = if rotation.test > 1 && self.total_rotations <= 30 {
-            let row = kick_row(from, self.falling_y, self.total_rotations);
-            self.falling_y.floor() + 0.1 + f64::from(row - rotation.state.y)
-        } else {
-            self.falling_y + f64::from(from.y - rotation.state.y)
-        };
+        self.falling_y = turn_height(
+            self.game.active(),
+            self.falling_y,
+            self.total_rotations,
+            rotation,
+        );
         self.game.active = rotation.state;
         self.spin = rotation.spin;
         self.count_turns(1);

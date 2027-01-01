@@ -922,12 +922,18 @@ fn hard_cases(out: &mut impl Write) {
         "climb-clutch-J",
         position(pose, board.cols, infinite()),
     );
-    // Reproduce the 21 input states with missing witnesses in the old
-    // 5,200-board fractional-height sweep. Export the entire menu, not
-    // just the 77 signatures which originally failed.
+    for (n, s) in sweep_cases() {
+        let k = s.game.observable.active.piece;
+        emit(out, &format!("sweep-{n}-{k:?}"), s);
+    }
+}
+
+// Reproduce the 21 inputs with missing witnesses in the original
+// 5,200-board fractional-height sweep.
+fn sweep_cases() -> impl Iterator<Item = (usize, RealtimeSnapshotV2)> {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut cols = [0; 10];
-    for n in 0..5200 {
+    (0..5200).filter_map(move |n| {
         for col in &mut cols {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -945,7 +951,7 @@ fn hard_cases(out: &mut impl Write) {
             406 | 1034 | 2362 | 2410 | 3094 => Piece::I,
             991 | 1098 | 1202 | 1591 | 2571 | 3675 | 4158 => Piece::T,
             2827 | 4007 | 4447 => Piece::O,
-            _ => continue,
+            _ => return None,
         };
         let mut b = cols;
         for (x, y) in k.spawn().cells() {
@@ -956,8 +962,8 @@ fn hard_cases(out: &mut impl Write) {
         s.now = Time::from_frame_subframe(f, (n % 10) as u8);
         s.gravity = 0.02 + f.saturating_sub(7200) as f64 * 0.0035 / 60.;
         s.falling_y = Some(17. + ((seed >> 12) % 999999 + 1) as f64 / 1e6);
-        emit(out, &format!("sweep-{n}-{k:?}"), s);
-    }
+        Some((n, s))
+    })
 }
 
 fn main() {

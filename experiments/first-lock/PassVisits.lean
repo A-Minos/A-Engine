@@ -142,26 +142,44 @@ theorem ChargedAdmitted.admitted (h : ChargedAdmitted held xs) : Admitted xs := 
 private def chargedCode (q : State) :=
   PoseRange.index false q.body.pose * 2 + (q.body.turns.val == 63).toNat
 
+private theorem bit_lt (p : Bool) : p.toNat < 2 := by cases p <;> decide
+
+private theorem bit_inj {u v : Bool} (same : u.toNat = v.toNat) : u = v := by
+  cases u <;> cases v <;> first | rfl | contradiction
+
+private theorem charged_lt (h : Source w s) (a : Live w s stamp q) : chargedCode q < 2736 := by
+  change chargedCode q < PoseRange.placements false * 2
+  exact pair_lt (PoseRange.index_lt false (geometry h a).2) (bit_lt _)
+
+private theorem charged_inj (h : Source w s) (live : ∀ x ∈ xs, Live w s stamp x)
+    {index : Pose → Nat} (seen : AdmittedBy (.charged index) xs) (i j : Fin xs.length)
+    (branch : (xs.get i).held = (xs.get j).held)
+    (eq : chargedCode (xs.get i) = chargedCode (xs.get j)) : i = j := by
+  obtain ⟨ka,fa⟩ := geometry h (live _ (List.get_mem xs i.val i.isLt))
+  obtain ⟨kb,fb⟩ := geometry h (live _ (List.get_mem xs j.val j.isLt))
+  obtain ⟨pos,full⟩ := pair_inj (bit_lt _) (bit_lt _) eq
+  have pose := PoseRange.index_inj false (by rw [ka,kb,branch]) fa fb (by simp) (by simp) pos
+  apply seen.unique
+  simp only [Mode.query,input,pose,branch,bit_inj full]
+
 private theorem charged_count (h : Source w s) (live : ∀ x ∈ xs, Live w s stamp x)
     {index : Pose → Nat} (seen : AdmittedBy (.charged index) xs)
     (fixed : ∀ x ∈ xs, x.held = held) : xs.length ≤ 2736 := by
-  have bit (p : Bool) : p.toNat < 2 := by cases p <;> decide
-  change xs.length ≤ PoseRange.placements false * 2
-  apply length_of_injection xs chargedCode
-  · intro x mem
-    exact pair_lt (PoseRange.index_lt false (geometry h (live x mem)).2) (bit _)
+  apply length_of_injection xs chargedCode (fun x mem => charged_lt h (live x mem))
+  intro i j
+  apply charged_inj h live seen i j
+  rw [fixed _ (List.get_mem xs i.val i.isLt),fixed _ (List.get_mem xs j.val j.isLt)]
+
+-- Unlock shares Charged's bit table but not its single-branch filter.
+-- The root records its own bit, so no extra slot is needed.
+theorem unlock_layer (h : Source w s) (live : ∀ x ∈ xs, Live w s stamp x)
+    {index : Pose → Nat} (seen : AdmittedBy (.charged index) xs) : xs.length ≤ 5472 := by
+  change xs.length ≤ 2736 * 2
+  apply length_of_injection xs (fun x => chargedCode x * 2 + x.held.toNat)
+    (fun x mem => pair_lt (charged_lt h (live x mem)) (bit_lt _))
   intro i j eq
-  have a := List.get_mem xs i.val i.isLt
-  have b := List.get_mem xs j.val j.isLt
-  obtain ⟨ka,fa⟩ := geometry h (live _ a)
-  obtain ⟨kb,fb⟩ := geometry h (live _ b)
-  obtain ⟨pos,full⟩ := pair_inj (bit _) (bit _) eq
-  have pose := PoseRange.index_inj false (by rw [ka,kb,fixed _ a,fixed _ b]) fa fb
-    (by simp) (by simp) pos
-  have inj {u v : Bool} (same : u.toNat = v.toNat) : u = v := by
-    cases u <;> cases v <;> first | rfl | contradiction
-  apply seen.unique
-  simp only [Mode.query,input,pose,fixed _ a,fixed _ b,inj full]
+  obtain ⟨code,branch⟩ := pair_inj (bit_lt _) (bit_lt _) eq
+  exact charged_inj h live seen i j (bit_inj branch) code
 
 theorem charged_fixed (h : Source w s) (live : ∀ x ∈ xs, Live w s stamp x)
     (visits : ChargedAdmitted held xs) (fixed : ∀ x ∈ xs, x.held = held) : xs.length ≤ 2736 := by
@@ -269,7 +287,7 @@ private theorem boundary (h : Source w s) (a : Live w s stamp q) (edge : ¬Regul
   exact ⟨HeightRange.boundary_lt w s l h.valid (fun inside => edge (interior_regular _ inside)),
     by omega⟩
 
-private def projectionWidth (s : State) :=
+def projectionWidth (s : State) :=
   PoseRange.width + PoseRange.width * 3091 * (32 - s.body.total.val)
 
 private noncomputable def projectionCode (s q : State) :=

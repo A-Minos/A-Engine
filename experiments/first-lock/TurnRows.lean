@@ -7,9 +7,9 @@ import Travel
 namespace FirstLock.TurnTravel
 open Scalar Dominance TurnMask
 
--- 35184373 * 2^-46 is below Rust's rounded margin. Its product by
--- one million exceeds one half by more than 2^-27 (one scaled ulp).
-private def edge : Nat := 35184373 * 2^1028
+-- The subtraction used to test the starting fraction can round down
+-- by half an ulp at one. Keep that slack through integer translations.
+private def edge : Nat := margin.units.toNat - 2^1020
 private def Span (y : Scalar) (l u : Int) :=
   (l-1)*scale+lowPad ≤ y.units ∧ y.units ≤ u*scale-edge
 
@@ -42,44 +42,75 @@ theorem regular_active (free : blocked w.board b.pose = false) (h : Regular b) :
   change lowerMargin.units ≤ (round n 1).units ∧ (round n 1).units ≤ (1-margin).units at h
   have upper : n ≤ (scale:Int)-edge := by
     apply Int.not_lt.mp;intro lt
-    have := round_le (by decide : 0 ≤ (scale:Int)-edge) (Int.le_of_lt lt) (by decide : 0 < 1)
-    have : (1-margin).units < (round ((scale:Int)-edge) 1).units := by decide
+    have := round_le (by decide : 0 ≤ (scale:Int)-edge+1) (show (scale:Int)-edge+1 ≤ n by omega)
+      (by decide : 0 < 1)
+    have : (1-margin).units < (round ((scale:Int)-edge+1) 1).units := by decide
     omega
   dsimp only [n] at upper
   rw [integral _ (by omega) (by omega)] at upper
   exact ⟨free,lower,by simp only [scale,Nat.reducePow] at upper ⊢;omega⟩
 
+-- The raw sum and the scaled height can have either sign.
+theorem ordered {x y : Int} {n : Nat} (le : x ≤ y) (nz : 0 < n) :
+    (round x n).units ≤ (round y n).units := by
+  by_cases pos : 0 ≤ x
+  · exact round_le pos le nz
+  by_cases neg : y < 0
+  · have h := round_le (by omega : 0 ≤ -y) (Int.neg_le_neg le) nz
+    rw [round_value,round_value,if_neg (by omega),if_neg (by omega),Int.natAbs_neg,Int.natAbs_neg] at h
+    rw [round_value,round_value,if_pos (by omega),if_pos neg];exact Int.neg_le_neg h
+  · rw [round_value,round_value,if_pos (by omega),if_neg neg];omega
+
+theorem quantize_le {x y : Scalar} (h : x.units ≤ y.units) :
+    (x*1000000 + frac 1 2).floor ≤ (y*1000000 + frac 1 2).floor := by
+  have mul : (x*1000000).units ≤ (y*1000000).units :=
+    ordered (Int.mul_le_mul_of_nonneg_right h (by decide)) (by decide)
+  have plus : (x*1000000 + frac 1 2).units ≤ (y*1000000 + frac 1 2).units :=
+    ordered (Int.add_le_add_right mul _) (by decide)
+  exact Int.ediv_le_ediv (by decide : 0 < (scale:Int)) plus
+
+-- Check both endpoints on each board row and its whole probe. Rounding
+-- is monotone, so these comparisons cover the entire interval.
+private def endpoints (r : Int) : Bool :=
+  let a := (r-1)*scale+lowPad
+  let z := r*scale-edge
+  decide (a ≤ (round a 1).units ∧ (round z 1).units ≤ z ∧
+    (r-1)*1000000 ≤ (round a 1*1000000 + frac 1 2).floor ∧
+    (round z 1*1000000 + frac 1 2).floor < r*1000000)
+
+set_option maxRecDepth 4096 in
+private theorem checked (r : Int) (hr : -3 ≤ r ∧ r ≤ 42) :
+    let a := (r-1)*scale+lowPad
+    let z := r*scale-edge
+    a ≤ (round a 1).units ∧ (round z 1).units ≤ z ∧
+    (r-1)*1000000 ≤ (round a 1*1000000 + frac 1 2).floor ∧
+    (round z 1*1000000 + frac 1 2).floor < r*1000000 := by
+  have check : ∀ i : Fin 46, endpoints ((i.val:Int)-3) = true := by decide
+  have := Int.toNat_of_nonneg (show 0 ≤ r+3 by omega)
+  have ok := check ⟨(r+3).toNat,by omega⟩
+  simpa only [endpoints,decide_eq_true_eq,show ((r+3).toNat:Int)-3 = r by omega] using ok
+
 private theorem sum (x y : Scalar) (l u : Int) (lo : -3 ≤ l) (hi : u ≤ 42)
     (a : (l-1)*scale+lowPad ≤ x.units+y.units) (b : x.units+y.units ≤ u*scale-edge) :
     Span (x+y) l u := by
-  have round := round_lattice 1028 (by decide) (x.units+y.units) 1
-    ((l-1)*70368744177664+8) (u*70368744177664-35184373) (by decide)
-  change (l-1)*scale+lowPad ≤ (Scalar.round (x.units+y.units) 1).units ∧
-    (Scalar.round (x.units+y.units) 1).units ≤ u*scale-edge
-  simp only [lowPad,edge,scale,Nat.reducePow] at a b round ⊢;omega
+  have le : l ≤ u := by simp only [scale,lowPad,Nat.reducePow] at a b;omega
+  exact ⟨Int.le_trans (checked l (by omega)).1 (ordered a (by decide)),
+    Int.le_trans (ordered b (by decide)) (checked u (by omega)).2.1⟩
 
 private theorem scaled_band (x : Scalar) (l u : Int) (lo : -3 ≤ l) (hi : u ≤ 42)
     (h : Span x l u) :
     let m := (x*1000000+frac 1 2).floor
     (l-1)*1000000 ≤ m ∧ m < u*1000000 := by
-  let a := (l-1)*1000000*134217728
-  let z := u*1000000*134217728-1
-  let unit : Nat := 2^1047
-  have mul : a*unit ≤ (x*1000000).units ∧ (x*1000000).units ≤ (z-67108864)*unit := by
-    change a*unit ≤ (round (x.units*(1000000:Scalar).units) scale).units ∧
-      (round (x.units*(1000000:Scalar).units) scale).units ≤ (z-67108864)*unit
-    rw [million]
-    apply round_lattice_sharp 1047 (by decide) _ _ _ _ (by decide) <;>
-      simp only [Span,a,z,scale,edge,Nat.reducePow] at h ⊢ <;> omega
-  have plus : a*unit ≤ (x*1000000+frac 1 2).units ∧ (x*1000000+frac 1 2).units ≤ z*unit := by
-    change a*unit ≤ (round ((x*1000000).units+(frac 1 2).units) 1).units ∧
-      (round ((x*1000000).units+(frac 1 2).units) 1).units ≤ z*unit
-    rw [show (frac 1 2).units = (↑(2^1073:Nat):Int) by decide]
-    apply round_lattice_sharp 1047 (by decide) _ _ _ _ (by decide) <;>
-      simp only [a,z,unit,Nat.reducePow] at mul ⊢ <;> omega
-  change (l-1)*1000000 ≤ (x*1000000+frac 1 2).units/(scale:Int) ∧
-    (x*1000000+frac 1 2).units/(scale:Int) < u*1000000
-  simp only [a,z,unit,scale,Nat.reducePow] at plus ⊢;omega
+  have le : l ≤ u := by simp only [Span,scale,lowPad,Nat.reducePow] at h;omega
+  have exactX : (round x.units 1).units = x.units := by
+    have hz := zero_translation x (by simp only [Span,scale,Nat.reducePow] at h ⊢;omega)
+    change (round (x.units+(int 0).units) 1).units = x.units at hz
+    simpa only [show (int 0).units = 0 by decide,Int.add_zero] using hz
+  have a := ordered h.1 (by decide : 0 < 1)
+  have b := ordered h.2 (by decide : 0 < 1)
+  rw [exactX] at a b
+  exact ⟨Int.le_trans (checked l (by omega)).2.2.1 (quantize_le a),
+    Int.lt_of_le_of_lt (quantize_le b) (checked u (by omega)).2.2.2⟩
 
 private theorem advance (h : Active w b) (d : Scalar) (pos : 0 < d) (small : d ≤ 1) :
     let y := advanceY b.y d

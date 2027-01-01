@@ -388,6 +388,85 @@ fn a_restored_boost_can_still_reset_phase_on_a_wall_kick() {
 }
 
 #[test]
+fn a_later_20g_crossing_does_not_enable_slams_on_the_first_cut() {
+    let mut s = pocket_start(Piece::T);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [8, 6, 4, 0, 0, 2, 0, 0, 16, 0];
+    s.handling.sdf = 7.;
+    s.now = Time::from_frame_subframe(7200, 3);
+    s.gravity = 20. / 7. - 0.00004;
+    s.falling_y = Some(18.);
+    s.safe_lock_steps = 3;
+    s.lowest_y = 0;
+    s.lock_resets = 15;
+    s.rotation_resets = 63;
+    s.total_rotations = 31;
+    let mut game = RealtimeGame::restore(s).unwrap();
+
+    // The right pocket opens before the frame boundary. Reusing the
+    // next frame's gravity would allow a sideways slam on the first tap.
+    let target = PieceState {
+        piece: Piece::T,
+        rot: 3,
+        x: 8,
+        y: 4,
+    };
+    let lock = game
+        .first_locks_until(Time::from_frame_subframe(7201, 1))
+        .into_iter()
+        .find(|l| l.state == target && l.spin == Spin::Mini)
+        .unwrap();
+    assert_eq!(lock.at, Time::from_frame_subframe(7200, 9));
+    let events = lock
+        .inputs
+        .into_iter()
+        .flat_map(|e| game.input(e).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&events[..], [RuntimeEvent::Locked { at, placement, .. }]
+        if *at == lock.at && placement.state == target && placement.spin == Spin::Mini)
+    );
+}
+
+#[test]
+fn hold_before_natural_20g_keeps_the_airborne_entry() {
+    let mut s = pocket_start(Piece::J);
+    s.handling = Handling::default();
+    s.game.observable.hold = Some(Piece::T);
+    s.game.observable.board[7] = 1 << 17;
+    s.game.observable.board[9] = (1 << 17) | (1 << 19);
+    s.now = Time::from_frame_subframe(7200, 9);
+    s.gravity = 19.99996;
+    s.safe_lock_steps = 3;
+    let mut game = RealtimeGame::restore(s).unwrap();
+
+    // Hold can still enter in the air. After the first wait,
+    // crossing 20G forces the last shift down onto the ledge.
+    let end = Time::from_frame_subframe(7201, 1);
+    let target = PieceState {
+        piece: Piece::T,
+        rot: 3,
+        x: 7,
+        y: 17,
+    };
+    let lock = game
+        .first_locks_until(end)
+        .into_iter()
+        .find(|l| l.used_hold && l.state == target && l.spin == Spin::None)
+        .unwrap();
+    assert_eq!(lock.at, end);
+    let events = lock
+        .inputs
+        .into_iter()
+        .flat_map(|e| game.input(e).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&events[..], [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+        if *at == end && placement.state == target && placement.spin == Spin::None)
+    );
+}
+
+#[test]
 fn first_locks_preserve_all_first_cuts_when_das_can_beat_a_natural_lock() {
     // The snapshot falls between two replay cuts. At tick 45 DAS has
     // not fired yet. Waiting until the frame boundary shifts once before
@@ -495,6 +574,41 @@ fn a_shaft_opening_inside_the_window_keeps_its_first_cut() {
 }
 
 #[test]
+fn a_square_needs_six_free_beats_to_enter_the_two_row_gap() {
+    let mut s = pocket_start(Piece::O);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [4097, 399, 889, 2016, 1280, 1542, 3, 67, 513, 1];
+    s.handling.safelock = true;
+    s.safe_lock_steps = 5;
+    s.gravity = 18.;
+    s.lowest_y = -1;
+    s.lock_resets = 13;
+    s.locking = Some(29.9);
+    s.rotation_resets = 51;
+    s.total_rotations = 60;
+
+    // At 2.85 rows per beat the first five flights can spend .75
+    // of phase. The sixth must stop at y=0, one row above support.
+    // A frame ending on the first beat adds 6 microcells to each
+    // of the five remaining steps through these shafts.
+    for (now, height, expected) in [
+        (0, 17.899999, Some(30)),
+        (0, 17.9, None),
+        (365645, 17.899969, Some(30)),
+        (365645, 17.899970, None),
+    ] {
+        s.now = Time::from_ticks(now);
+        s.falling_y = Some(height);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let exit = game
+            .first_locks()
+            .into_iter()
+            .find(|l| l.state.x == 1 && l.state.y == 0);
+        assert_eq!(exit.map(|l| (l.at - s.now).ticks()), expected, "{height}");
+    }
+}
+
+#[test]
 fn a_new_low_clears_pressure_but_can_still_expire_the_timer() {
     // One clear row. SDF 20 spends exactly that row, with no excess
     // to advance the lock timer. A faster drop can use the old timer
@@ -535,6 +649,150 @@ fn a_new_low_clears_pressure_but_can_still_expire_the_timer() {
             if *at == lock.at && placement.state == lock.state && placement.spin == Spin::None)
         );
     }
+}
+
+#[test]
+fn a_half_microcell_tie_can_open_the_right_hand_pocket() {
+    let mut s = pocket_start(Piece::J);
+    s.game.observable.hold_used = true;
+    s.game.observable.active = Piece::J.spawn().offset(3, 13);
+    let board = &mut s.game.observable.board;
+    board[5] = (1 << 31) | (1 << 34);
+    board[6] = 1 << 32;
+    board[8] = (1 << 32) | (1 << 35);
+    board[9] = 1 << 34;
+    s.now = Time::from_ticks(15);
+    s.gravity = 9.999985;
+    s.lowest_y = 0;
+    s.lock_resets = 15;
+    s.rotation_resets = 30;
+    s.total_rotations = 31;
+
+    // The same .3 -> .4 wait ends at 4.999999 or 5.000001. Only
+    // the latter clears (9, 34) for a right shift and a half turn.
+    let end = Time::from_ticks(20);
+    let target = PieceState {
+        piece: Piece::J,
+        x: 7,
+        y: 32,
+        rot: 2,
+    };
+    for (y, expected) in [(4.000000999999999, None), (4.000001000000001, Some(end))] {
+        s.falling_y = Some(y);
+        let game = RealtimeGame::restore(s.clone()).unwrap();
+        let lock = game
+            .first_locks_until(end)
+            .into_iter()
+            .find(|l| l.state == target && l.spin == Spin::Mini);
+        assert_eq!(lock.map(|l| l.at), expected, "height {y}");
+    }
+}
+
+#[test]
+fn a_one_row_airborne_exit_can_require_a_new_low_before_the_climb() {
+    // The only entrance to the upper pocket is a one-row fall at x=7.
+    // At 19.99G the restored boost skips it. A slam at x=0 can clear
+    // the boost at y=-1 without losing kick immunity.
+    let mut s = pocket_start(Piece::L);
+    s.game.observable.hold_used = true;
+    s.game.observable.board = [
+        146_179_885_056,
+        2_290_162_752,
+        412_585_304_416,
+        191_176_665_154,
+        360_911_554_587,
+        9_663_751_169,
+        361_148_473_601,
+        412_333_637_633,
+        21_475_525_189,
+        13_862_449_201,
+    ];
+    s.now = Time::from_ticks(20);
+    s.gravity = 19.99;
+    s.falling_y = Some(17.9999999);
+    s.lock_resets = 2;
+    s.rotation_resets = 45;
+    s.total_rotations = 2;
+    let end = Time::from_ticks(30);
+    let target = PieceState {
+        piece: Piece::L,
+        x: 7,
+        y: 26,
+        rot: 1,
+    };
+    for low in [-1, 0] {
+        s.lowest_y = low;
+        let mut game = RealtimeGame::restore(s.clone()).unwrap();
+        let found = game
+            .first_locks_until(end)
+            .into_iter()
+            .find(|l| l.state == target && l.spin == Spin::None);
+        if low == -1 {
+            assert!(found.is_none());
+            continue;
+        }
+        let lock = found.unwrap();
+        assert_eq!(lock.at, end);
+        let events = lock
+            .inputs
+            .into_iter()
+            .flat_map(|e| game.input(e).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(&events[..],
+            [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+                if *at == end && placement.state == target && placement.spin == Spin::None
+        ));
+    }
+}
+
+#[test]
+fn a_blocked_two_row_probe_preserves_the_delay_across_a_frame() {
+    let mut s = pocket_start(Piece::T);
+    s.game.observable.hold_used = true;
+    s.game.observable.active = PieceState {
+        piece: Piece::T,
+        x: -1,
+        y: 20,
+        rot: 1,
+    };
+    s.game.observable.board = [1 << 18, 0, 0, 4, 1, 0, 5, 0, 0, 0];
+    s.handling.sdf = 10.;
+    s.handling.safelock = true;
+    s.handling.may_20g = false;
+    s.now = Time::from_ticks(45);
+    s.gravity = 8.;
+    s.falling_y = Some(18.);
+    s.safe_lock_steps = 4;
+    s.total_rotations = 31;
+    s.lock_resets = 14;
+    s.locking = Some(29.75);
+
+    // One clear row, but the integer probe reaches two. It spends .1
+    // frame in place; the first tap then caps resets and retains that
+    // delay for the .2-frame descent into the other column.
+    let mut game = RealtimeGame::restore(s).unwrap();
+    let target = PieceState {
+        piece: Piece::T,
+        x: 4,
+        y: 0,
+        rot: 3,
+    };
+    let end = Time::from_ticks(60);
+    let lock = game
+        .first_locks_until(end)
+        .into_iter()
+        .find(|l| l.state == target && l.spin == Spin::None)
+        .unwrap();
+    assert_eq!(lock.at, end);
+    let events = lock
+        .inputs
+        .into_iter()
+        .flat_map(|e| game.input(e).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&events[..], [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+        if *at == end && placement.state == target && placement.spin == Spin::None)
+    );
 }
 
 #[test]

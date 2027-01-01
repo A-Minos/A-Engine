@@ -1,8 +1,8 @@
 import TurnTravel
 
-/- The last_turns worklist, with vertices named by their pose, Spin and
-   Hold flag. Lists preserve the order of incoming arcs, including loops
-   and duplicates. Each pop reads the destination's three words once. -/
+/- The three-word projection of the last-turn worklist. Vertices are
+   named by pose, Spin and Hold flag. Incoming arcs can repeat or loop.
+   ReverseCost.Masks accounts for the additional pressure fields. -/
 namespace FirstLock.TurnQueue
 open TurnMask
 
@@ -140,9 +140,9 @@ private theorem holes_order (u v : Mask) (le : ∀ i, has u i → has v i) (xs :
     · exact ih.2 same.2 _ tail
 
 private def missing (m : Mask) := holes m (Space.values 64)
-private def room (m : Turns) := missing (m .free) + missing (m .spent) + missing (m .expiring)
+def room (m : Turns) := missing (m .free) + missing (m .spent) + missing (m .expiring)
 
-private theorem strict (sub : Sub x y) (ne : y ≠ x) : room y < room x := by
+theorem strict (sub : Sub x y) (ne : y ≠ x) : room y < room x := by
   have atLane (l : Lane) : missing (y l) ≤ missing (x l) ∧
       (missing (y l) = missing (x l) → y l = x l) := by
     have h := holes_order _ _ (sub l) (Space.values 64)
@@ -163,21 +163,23 @@ private def slots (t : TurnMask.Table) (vs : List Target) :=
 
 private def cost (vs : List Target) (a : Work) := a.queue.length + slots a.masks vs
 
+theorem room_empty : room empty = 192 := by
+  have none (xs : List (Fin 64)) : holes 0 xs = xs.length := by
+    induction xs with
+    | nil => rfl
+    | cons i xs ih =>
+      have off : has 0 i = false := BitVec.getLsb_zero
+      simp only [holes,List.foldr_cons,List.length_cons,off,Bool.false_eq_true,if_false] at ih ⊢
+      rw [ih]
+  have len (n : Nat) : (Space.values n).length = n := by
+    induction n with
+    | zero => rfl
+    | succ n ih => rw [Space.values,List.length_cons,List.length_map,ih]
+  simp only [room,missing,empty,none,len]
+
 private theorem initial_cost (g : Network) (seed : TurnMask.Table) :
     cost g.vertices (initial g seed) ≤ 192*g.vertices.length := by
-  have zero : room empty = 192 := by
-    have none (xs : List (Fin 64)) : holes 0 xs = xs.length := by
-      induction xs with
-      | nil => rfl
-      | cons i xs ih =>
-        have off : has 0 i = false := BitVec.getLsb_zero
-        simp only [holes,List.foldr_cons,List.length_cons,off,Bool.false_eq_true,if_false] at ih ⊢
-        rw [ih]
-    have len (n : Nat) : (Space.values n).length = n := by
-      induction n with
-      | zero => rfl
-      | succ n ih => rw [Space.values,List.length_cons,List.length_map,ih]
-    simp only [room,missing,empty,none,len]
+  have zero := room_empty
   simp only [cost,initial]
   induction g.vertices with
   | nil => exact Nat.le_refl _

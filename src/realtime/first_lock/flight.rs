@@ -24,30 +24,36 @@ pub(super) enum Flight {
     Search,
 }
 
+impl OpenBranch<'_> {
+    // Spin is set on support. Plain locks admit the whole hard-drop
+    // ray. The alternate horizontal I/S/Z origin is one row higher.
+    pub(super) fn entry_ceiling(&self, state: PieceState, spin: Spin) -> i8 {
+        let y = if spin == Spin::None {
+            self.map().highest_entry(state)
+        } else {
+            state.y
+        };
+        y + i8::from(state.rot == 0 && matches!(state.piece, Piece::I | Piece::S | Piece::Z))
+    }
+}
+
 impl RealtimeGame {
     pub(super) fn flight_cut(
         &self,
         branch: &OpenBranch,
         top: i8,
         down: DownKicks,
-        mut state: PieceState,
+        state: PieceState,
         spin: Spin,
         deadline: Time,
     ) -> Flight {
         let hold = branch.hold;
-        // A spin is set on support. For a plain lock, include the entire
-        // unobstructed column from which a hard drop gives these cells.
-        if spin == Spin::None {
-            state.y = branch.map().highest_entry(state);
-        }
-        if state.rot == 0 && matches!(state.piece, Piece::I | Piece::S | Piece::Z) {
-            state.y += 1;
-        }
+        let target = branch.entry_ceiling(state, spin);
         // An earlier path must first reach either that column or the
         // origin of a downward kick. Before that all progress is bounded
         // by the air budget, including possible phase resets.
         let from = branch.spawn.y;
-        let rows = from - state.y.max(down.highest());
+        let rows = from - target.max(down.highest());
         if rows <= 0 {
             return Flight::Search;
         }
@@ -98,16 +104,16 @@ impl RealtimeGame {
         // another wait, only kicks can cross the remaining row boundaries.
         // Check for a newly enabled slam below, including this cut.
         if let Some((beat, lowest)) = arrival
-            && lowest > state.y
-            && !down.covers(lowest, state.y)
+            && lowest > target
+            && !down.covers(lowest, target)
         {
             arrival = (beat < budget).then(|| {
                 // Only the witness flies straight. If even a full charge
                 // cannot reach the entrance by the next cut, look for a
                 // kick from above it instead of trying a deeper column.
                 let lowest = self
-                    .air_beats(branch, start, from - state.y, beat + 1)
-                    .map_or(state.y + 1, |(_, low)| low);
+                    .air_beats(branch, start, from - target, beat + 1)
+                    .map_or(target + 1, |(_, low)| low);
                 (beat + 1, lowest)
             });
         }

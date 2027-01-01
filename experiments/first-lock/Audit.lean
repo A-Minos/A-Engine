@@ -15,6 +15,7 @@ import LastWait
 import FirstCut
 import ApproachRate
 import StageCost
+import Aperture
 import AirFloor
 import AirStart
 import OpeningPressure
@@ -95,11 +96,49 @@ import Buried
 #print axioms FirstLock.Overrun.impact_iff
 #print axioms FirstLock.Overrun.imminent_iff
 #print axioms FirstLock.Overrun.window
+#print axioms FirstLock.BoundaryFlight.jump_start
+#print axioms FirstLock.BoundaryFlight.Jump.translate
+#print axioms FirstLock.BoundaryFlight.jump_full
+#print axioms FirstLock.BoundaryFlight.residual_floor
 #print axioms FirstLock.BoundaryFlight.full
 #print axioms FirstLock.BoundaryFlight.fractional
 #print axioms FirstLock.BoundaryFlight.accelerate
 #print axioms FirstLock.BoundaryFlight.budget
 #print axioms FirstLock.BoundaryFlight.first_wait
+#print axioms FirstLock.BoundaryFlight.Stride.whole
+#print axioms FirstLock.BoundaryFlight.Stride.slammed
+#print axioms FirstLock.BoundaryFlight.Stride.rotation
+#print axioms FirstLock.BoundaryFlight.Stride.wait
+#print axioms FirstLock.BoundaryFlight.Stride.soft_bound
+#print axioms FirstLock.BoundaryFlight.Stride.soft
+#print axioms FirstLock.BoundaryFlight.Stride.increasing
+#print axioms FirstLock.BoundaryFlight.Stride.allowance
+#print axioms FirstLock.BoundaryFlight.Stride.shortfall
+#print axioms FirstLock.BoundaryFlight.Stride.fast
+#print axioms FirstLock.BoundaryFlight.Stride.paid
+#print axioms FirstLock.BoundaryFlight.Stride.phase_cells
+#print axioms FirstLock.BoundaryFlight.Stride.restart
+#print axioms FirstLock.BoundaryFlight.Stride.initial
+#print axioms FirstLock.BoundaryFlight.Stride.exact_stride
+#print axioms FirstLock.BoundaryFlight.Stride.six_beats
+#print axioms FirstLock.BoundaryFlight.Stride.approach
+#print axioms FirstLock.BoundaryFlight.Stride.tap
+#print axioms FirstLock.BoundaryFlight.Stride.gravity_step
+#print axioms FirstLock.BoundaryFlight.Stride.path
+#print axioms FirstLock.BoundaryFlight.Stride.slam_course
+#print axioms FirstLock.BoundaryFlight.Stride.Measured.flight
+#print axioms FirstLock.BoundaryFlight.Stride.measured_wait
+#print axioms FirstLock.BoundaryFlight.Stride.rising
+#print axioms FirstLock.BoundaryFlight.Stride.live_wait
+#print axioms FirstLock.BoundaryFlight.Stride.turn_grid
+#print axioms FirstLock.Aperture.Base.lower
+#print axioms FirstLock.Aperture.classify
+#print axioms FirstLock.Aperture.Route.base
+#print axioms FirstLock.Aperture.skip
+#print axioms FirstLock.Aperture.double_gap
+#print axioms FirstLock.Aperture.drift
+#print axioms FirstLock.Aperture.bracket
+#print axioms FirstLock.Aperture.narrow
 #print axioms FirstLock.AirFloor.lower
 #print axioms FirstLock.AirStart.still_of_soft
 #print axioms FirstLock.AirStart.first
@@ -108,6 +147,7 @@ import Buried
 #print axioms FirstLock.AirStart.reachable
 #print axioms FirstLock.AirStart.nonregular
 #print axioms FirstLock.AirStart.covered
+#print axioms FirstLock.OpeningPressure.tap_budget
 #print axioms FirstLock.OpeningPressure.history
 #print axioms FirstLock.OpeningPressure.expiring
 #print axioms FirstLock.OpeningPressure.forced_contact
@@ -250,6 +290,10 @@ import Buried
 #print axioms FirstLock.Micro.batch_rows
 #print axioms FirstLock.Micro.air_jump
 #print axioms FirstLock.Micro.Phase.fall
+#print axioms FirstLock.Micro.Phase.residue_floor
+#print axioms FirstLock.Micro.Phase.carry_bounds
+#print axioms FirstLock.Micro.Phase.last_cell
+#print axioms FirstLock.Micro.shaft_minimum
 #print axioms FirstLock.Micro.Phase.turn
 #print axioms FirstLock.Timed.plunged
 #print axioms FirstLock.Timed.travel_self
@@ -324,6 +368,7 @@ import Buried
 #print axioms FirstLock.VisitCost.AdmittedBy.unique
 #print axioms FirstLock.VisitCost.opening_slot
 #print axioms FirstLock.VisitCost.charged_layer
+#print axioms FirstLock.VisitCost.unlock_layer
 #print axioms FirstLock.VisitCost.opening_layer
 #print axioms FirstLock.VisitCost.sample_layer
 #print axioms FirstLock.VisitCost.terminal_layer
@@ -351,6 +396,8 @@ import Buried
 #print axioms FirstLock.QueryCost.Launch.bound
 #print axioms FirstLock.QueryCost.Step.decreases
 #print axioms FirstLock.QueryCost.Run.amortized
+#print axioms FirstLock.QueryCost.Run.unlocks
+#print axioms FirstLock.QueryCost.Run.trial_bound
 #print axioms FirstLock.QueryCost.Run.rounds
 #print axioms FirstLock.QueryCost.Run.survivals
 #print axioms FirstLock.QueryCost.survival_limit
@@ -359,11 +406,15 @@ import Buried
 #print axioms FirstLock.QueryCost.rescan
 #print axioms FirstLock.QueryCost.tape_bound
 #print axioms FirstLock.QueryCost.peak_frames
+#print axioms FirstLock.QueryCost.budget_mono
 #print axioms FirstLock.QueryCost.Run.bound
 #print axioms FirstLock.QueryCost.Run.extensions
 #print axioms FirstLock.QueryCost.Run.opening_only
 #print axioms FirstLock.QueryCost.late_rollback
 #print axioms FirstLock.QueryCost.off_grid_merge
+#print axioms FirstLock.QueryCost.off_grid_probes
+#print axioms FirstLock.ReverseCost.Masks.pops
+#print axioms FirstLock.ReverseCost.Masks.bill
 #print axioms FirstLock.ReverseCost.Close.close
 #print axioms FirstLock.ReverseCost.extend_bound
 #print axioms FirstLock.ReverseCost.slice_bound
@@ -376,8 +427,12 @@ import Buried
 #print axioms FirstLock.WorstCase.Geometry.generated
 #print axioms FirstLock.WorstCase.Layer.pruned
 #print axioms FirstLock.WorstCase.Charged.bound
+#print axioms FirstLock.WorstCase.unlock_max
+#print axioms FirstLock.WorstCase.Unlock.bound
 #print axioms FirstLock.WorstCase.Sample.bound
 #print axioms FirstLock.WorstCase.Warm.bound
+#print axioms FirstLock.WorstCase.Warm.trials
+#print axioms FirstLock.WorstCase.Stages.paid
 #print axioms FirstLock.WorstCase.masked_exact
 #print axioms FirstLock.WorstCase.forward_stages
 #print axioms FirstLock.WorstCase.forward_bound
@@ -385,6 +440,7 @@ import Buried
 #print axioms FirstLock.WorstCase.absolute
 #print axioms FirstLock.WorstCase.uniform
 #print axioms FirstLock.WorstCase.off_grid
+#print axioms FirstLock.WorstCase.off_grid_dominates
 #print axioms FirstLock.WorstCase.Reverse.peak
 #print axioms FirstLock.WorstCase.Reverse.bound
 #print axioms FirstLock.WorstCase.Reverse.generated

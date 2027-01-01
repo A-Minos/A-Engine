@@ -158,7 +158,9 @@ theorem forced_positive (w : World) (s : State) (d : Fin 10) :
 -- Only the upper end can round into the next row. At the lower end
 -- preserve a nonzero fraction even under integer translations.
 def lowerMargin := frac 1024 (2^52)
-def margin := frac 1 2000000 + frac 64 (2^52)
+-- The first multiple of the board's coarsest spacing strictly above
+-- half a microcell. TurnRows checks all translated endpoints.
+def margin := frac 70368745 (2^47)
 
 def Regular (b : Body) :=
   let phase := b.y - int (b.pose.row-1)

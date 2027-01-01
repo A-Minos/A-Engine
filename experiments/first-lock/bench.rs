@@ -284,6 +284,62 @@ pub(super) fn run() {
         Time::from_frame_subframe(7202, 7),
     );
 
+    // An infinite drop without instant shifts can spend the inherited
+    // timer before hard drop opens.
+    let mut coast = position(Piece::J.spawn(), pocket, Handling::default());
+    coast.now = Time::from_ticks(360115);
+    coast.handling.sdf = 41.;
+    coast.handling.safelock = true;
+    coast.handling.may_20g = false;
+    coast.soft_drop_held = true;
+    coast.safe_lock_steps = 4;
+    coast.gravity = 5.;
+    coast.falling_y = Some(17.125);
+    coast.lowest_y = 7;
+    coast.lock_resets = 31;
+    coast.locking = Some(29.95);
+    tail("restore-infinite", coast, Time::from_ticks(360150));
+
+    // Keep the terrain of the replay suite. Vary the entry phase and
+    // the two rotation counters independently on restored high stacks.
+    for (n, mut s) in sweep_cases() {
+        match n {
+            335 => {
+                let mut half = s.clone();
+                half.now = Time::from_ticks(35);
+                half.gravity = 1.05;
+                half.falling_y = Some(17.589999 + 0.0000005);
+                half.rotation_resets = 14;
+                half.total_rotations = 1;
+                tail("restore-half-cell", half, Time::from_ticks(45));
+
+                s.gravity = 19.99;
+                s.falling_y = Some(17.703002);
+                s.lowest_y = 19;
+                s.rotation_resets = 62;
+                s.total_rotations = 1;
+                s.locking = Some(29.9);
+                let end = s.now + Duration::from_subframes(3);
+                tail("restore-fast-gate", s, end);
+            }
+            346 => {
+                s.rotation_resets = 62;
+                s.lock_resets = 2;
+                let end = s.now + Duration::from_subframes(4);
+                tail("restore-climb", s, end);
+            }
+            4994 => {
+                s.falling_y = Some(17.239999);
+                s.rotation_resets = 29;
+                s.total_rotations = 63;
+                s.lock_resets = 15;
+                let end = s.now + Duration::from_subframes(3);
+                tail("restore-microcell", s, end);
+            }
+            _ => {}
+        }
+    }
+
     // Keep the boards and phases fixed. Compare finite rates in the
     // opening, then at the last cut before gravity increases in frame 7201.
     for (sdf, may_20g, late) in [

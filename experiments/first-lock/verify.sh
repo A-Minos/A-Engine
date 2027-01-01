@@ -34,7 +34,7 @@ proofs() {
                   TimerRange Ramp Impact Lifetime Inherited Altitude ContactHistory VisitCost \
                   MaskedVisit JointRange SpinRange Capacity PassVisits ConeCost ApproachCost \
                   QueryCost ReverseCost WorstCase StageCost SpanSpeed Overrun BoundaryFlight \
-                  AirFloor AirStart OpeningPressure Coast Buried; do
+                  Aperture AirFloor AirStart OpeningPressure Coast Buried; do
         "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" "$src/$module.lean"
     done
     audit Audit

@@ -10,6 +10,7 @@ use crate::{PieceState, Spin, Time};
 use std::collections::hash_map::Entry::Occupied;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+mod air;
 mod direct;
 mod flight;
 mod ingress;
@@ -217,22 +218,47 @@ impl Body {
         }
     }
 
-    // Just above an integer, rounding and the client's nudge stay in
-    // this row. Just below it, the nudge can skip a row. Leave room for
-    // rounding of the integer translations performed by kicks.
-    fn regular(self) -> bool {
+    // The ceil projection puts an exact integer at the end of its row.
+    fn phase(self) -> f64 {
         let row = height_origin(self.pose.piece) - f64::from(self.pose.y);
-        // The lower pad spans both endpoints of Window.translate's
-        // signed coordinate range. Only the upper edge needs half a microcell.
-        let lower = 1024.0 * f64::EPSILON;
-        let upper = 1.0 - (0.0000005 + 64.0 * f64::EPSILON);
-        (lower..=upper).contains(&(f64::from_bits(self.y) - (row - 1.0)))
+        f64::from_bits(self.y) - (row - 1.)
+    }
+
+    // Round the half-microcell tie on the coarsest board lattice
+    // (2^-47). This endpoint always jumps two rows on a whole probe;
+    // the preceding lattice point always jumps one (TurnRows).
+    const DOUBLE_PROBE: f64 = (64. - 0.0000005) - 63.;
+
+    fn regular(self) -> bool {
+        let lower = 1024. * f64::EPSILON;
+        let upper = Self::DOUBLE_PROBE - 32. * f64::EPSILON;
+        (lower..=upper).contains(&self.phase())
     }
 
     // Reserve the rounding margin of Approach.Cool for all remaining
     // waits before hard drop opens, even if every wait touches support.
     fn timer_cold(self, beats: usize) -> bool {
         f64::from_bits(self.locking) + beats as f64 / 10. + 0.000001 < super::LOCK_DELAY_FRAMES
+    }
+
+    // A restored airborne Spin is lost on the first row crossing.
+    // Only a blocked or partial probe can carry it to the next cut.
+    fn carries_spin(self, g: &mut RealtimeGame, now: Time, end: Time) -> bool {
+        cuts(now, end).any(|at| {
+            [false, true].into_iter().any(|soft| {
+                self.load(g, now, soft);
+                g.advance_motion(at, None);
+                g.spin != Spin::None
+            })
+        })
+    }
+
+    // Fastest one-beat charge that stops before the first new low.
+    // A rounding margin leaves the inherited timer available to taps.
+    fn coast_cap(self, base: f64) -> Option<u8> {
+        let gap =
+            height_origin(self.pose.piece) - f64::from(self.low) - f64::from_bits(self.y) - base;
+        (0. < gap && gap <= 1.65).then(|| 30 + ((gap - 0.000004) * 20.) as u8)
     }
 
     // The O has no kick tests and all orientations occupy the same
@@ -256,22 +282,53 @@ impl Body {
         u64::from_le_bytes([a, b, self.low as u8, self.safe, history, resets, 0, 0])
     }
 
+    // Once speed saturates, only the lifetime counter can still change.
+    // On O it never matters: no turn can kick.
+    fn by_total(self) -> bool {
+        self.turns == 63 && self.total < 31 && self.pose.piece != crate::Piece::O
+    }
+
+    fn lane(self) -> u8 {
+        if self.by_total() {
+            self.total
+        } else {
+            self.turns
+        }
+    }
+
+    // Within one batch a turn has the same geometry and phase update.
+    // Split off the first successor that enters another counter regime.
+    fn last_lane(self) -> u8 {
+        if self.total == 31 {
+            63
+        } else if self.turns == 63 {
+            30
+        } else {
+            (self.turns + 30 - self.total).min(62)
+        }
+    }
+
     // Both turn counts rise together. Their difference names the row
     // until one saturates; the other count then selects the lane.
     fn arrival(self, height_mask: u64, resets: u8) -> (Arrival, usize) {
-        let (history, lane) = if self.total == 31 || self.pose.piece == crate::Piece::O {
-            (31, self.turns)
+        let history: i8 = if self.total == 31 || self.pose.piece == crate::Piece::O {
+            31
         } else if self.turns == 63 {
-            (-63, self.total)
+            -63
         } else {
-            (self.total as i8 - self.turns as i8, self.turns)
+            self.total as i8 - self.turns as i8
         };
         let arrival = Arrival {
             y: self.y & height_mask,
             locking: self.locking,
             row: self.row_key(history as u8, resets),
         };
-        (arrival, usize::from(lane))
+        (arrival, usize::from(self.lane()))
+    }
+
+    fn probe_key(self) -> (usize, u64, i8) {
+        let kick_y = super::kick_row(self.pose, f64::from_bits(self.y), self.total.into());
+        (self.slot(), self.y, kick_y)
     }
 
     fn load(self, g: &mut RealtimeGame, now: Time, soft: bool) {
@@ -294,6 +351,8 @@ enum Action {
     Start,
     Tap(InputKey),
     Slam(InputKey),
+    // A zero count reserves a pair. The edge that leaves the batch
+    // supplies its eventual count when we walk the tape backwards.
     Charge([InputKey; 2], u8),
     Wait { soft: bool },
 }
@@ -303,6 +362,29 @@ struct Link {
     parent: usize,
     at: Time,
     action: Action,
+    extra: u8,
+}
+
+impl Link {
+    fn new(parent: usize, at: Time, action: Action) -> Self {
+        Self {
+            parent,
+            at,
+            action,
+            extra: 0,
+        }
+    }
+}
+
+fn set_lanes(mut bits: u64) -> impl Iterator<Item = u8> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let lane = bits.trailing_zeros() as u8;
+        bits &= bits - 1;
+        Some(lane)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -313,16 +395,16 @@ struct Node {
 
 #[derive(Clone, Copy)]
 struct AirStep {
-    launch: (Time, crate::Piece, u64, u8),
+    launch: (Time, crate::Piece, i8, u64, u8),
     row: i8,
     y: u64,
 }
 
-// Keep the last airborne step for each interval and rate. Gravity is
-// fixed by launch time, and turns through 30 all have the same speed.
-#[derive(Default)]
+// Keep one airborne step per rate for an interval. Gravity is fixed
+// by launch time, and turns through 30 all have the same speed.
+#[derive(Clone, Copy, Default)]
 struct FreeFlight {
-    steps: [[Option<AirStep>; 2]; 10],
+    steps: [Option<AirStep>; 2],
 }
 
 impl FreeFlight {
@@ -336,13 +418,11 @@ impl FreeFlight {
         soft: bool,
     ) -> Option<Body> {
         let mut save = None;
-        let launch = (now, b.pose.piece, b.y, b.turns.max(30));
+        let launch = (now, b.pose.piece, b.pose.y, b.y, b.turns.max(30));
         if b.low <= b.pose.y
             && let Some(rows @ 1..) = room
-            && b.regular()
         {
-            let dt = ((at - now).ticks() / 5) as usize;
-            let step = &mut self.steps[dt - 1][soft as usize];
+            let step = &mut self.steps[soft as usize];
             if let Some(hit) = *step
                 && hit.launch == launch
                 && b.pose.y - hit.row < rows as i8
@@ -362,15 +442,17 @@ impl FreeFlight {
                 b.safe = b.safe.saturating_sub(1);
                 return Some(b);
             }
-            save = Some(step);
+            save = Some((step, rows));
         }
         b.load(g, now, soft);
         if g.advance_motion(at, room) {
             return None;
         }
         let next = Body::read(g, b.held);
-        if let Some(step) = save
-            && !g.grounded
+        // A whole probe from a boundary can cross two rows. A smaller
+        // row count than the step budget proves no truncation either way.
+        if let Some((step, rows)) = save
+            && b.pose.y - next.pose.y < rows as i8
         {
             *step = Some(AirStep {
                 launch,
@@ -382,25 +464,52 @@ impl FreeFlight {
     }
 }
 
+// Without a positive wait, a smaller lifetime count can take every
+// remaining fresh kick. A reversible turn separately supplies immunity.
+fn admit_total(seen: &mut u32, total: u8, pairs: bool) -> bool {
+    let bit = 1 << total;
+    if *seen & bit != 0 {
+        return false;
+    }
+    *seen |= if pairs && total < 31 {
+        (1 << 31) - bit
+    } else {
+        bit
+    };
+    true
+}
+
 struct Projection {
     poses: NodeSet,
-    boundary: VisitSet<(usize, u64, u8)>,
+    near: Option<NodeSet>,
+    boundary: Rows<(usize, u64), u32>,
 }
 
 impl Projection {
     fn new() -> Self {
         Self {
             poses: NodeSet::new(),
-            boundary: VisitSet::default(),
+            near: None,
+            boundary: Rows::default(),
         }
     }
 
-    fn insert(&mut self, body: Body) -> bool {
+    fn insert(&mut self, body: Body, pairs: bool) -> bool {
         let b = body.key();
         if b.regular() {
-            self.poses.insert(b.slot())
+            if let Some(near) = &mut self.near
+                && b.phase() < 0.099998
+            {
+                near.insert(b.slot())
+            } else {
+                self.poses.insert(b.slot())
+            }
         } else {
-            self.boundary.insert((b.slot(), b.y, b.total))
+            admit_total(
+                self.boundary.entry((b.slot(), b.y)).or_default(),
+                b.total,
+                pairs,
+            )
         }
     }
 }
@@ -463,25 +572,51 @@ impl Pressure {
 
 // The witness pass samples different charge and height classes before,
 // at and after the first possible hard drop.
-enum SampleCut {
+enum SampleCut<'a> {
     Open,
-    Natural(usize),
+    High {
+        graph: &'a reverse::Graph,
+        low: i8,
+        best: Vec<[(bool, i8); 32]>,
+    },
+    Natural {
+        left: usize,
+        split: u8,
+    },
     Unlock,
     AfterUnlock,
 }
 
 enum Visits<'a> {
     Opening(Vec<(u8, u8)>),
+    Brake {
+        graph: &'a reverse::Graph,
+        paths: &'a [reverse::Climb],
+        left: usize,
+        fall: f64,
+        seen: Vec<[(u8, u8); 20]>,
+    },
+    Climb {
+        graph: &'a reverse::Graph,
+        paths: &'a [reverse::Climb],
+        left: usize,
+        high: f64,
+        seen: Vec<[u64; 5]>,
+    },
     Charged(Vec<u8>),
     Sample {
         seen: Rows<u64, f64>,
-        opening_soft: Option<f64>,
-        cut: SampleCut,
+        opening_cap: Option<u8>,
+        cut: SampleCut<'a>,
     },
     Exact {
         seen: Rows<Arrival, u64>,
         min_resets: Rows<Arrival, [u8; 64]>,
         height_mask: u64,
+        remaining: usize,
+        batch: bool,
+        instant: bool,
+        sample_raw: bool,
         graph: &'a reverse::Graph,
         last_wait: Option<Vec<smallvec::SmallVec<[Pressure; 1]>>>,
     },
@@ -491,7 +626,12 @@ enum Visits<'a> {
 impl Visits<'_> {
     // Check repeated taps before evaluating reverse labels. A failed
     // rank must not claim a slot or replace an earlier approach.
-    fn admit_ranked(&mut self, body: Body, rank: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    fn admit_ranked(
+        &mut self,
+        body: Body,
+        lanes: &mut u64,
+        rank: impl FnOnce() -> Option<usize>,
+    ) -> Option<usize> {
         match self {
             // At the last cut no future gravity reads the counters.
             Self::Terminal(seen) => {
@@ -499,13 +639,13 @@ impl Visits<'_> {
                     return None;
                 }
                 let bucket = rank()?;
-                seen.insert(body).then_some(bucket)
+                seen.insert(body, false).then_some(bucket)
             }
             // Witness passes keep the real body on the node. A miss
             // still goes to the exact pass with all outstanding goals.
             Self::Charged(seen) => {
-                // This pass only launches at full charge. Sample a pose
-                // before and after charging on each side of Hold.
+                // Sample each pose before and after charging, separately
+                // for the original piece and the replacement.
                 let slot = &mut seen[pose_index(body.pose)];
                 let bit = 1 << (2 * u8::from(body.held) + u8::from(body.turns == 63));
                 if *slot & bit != 0 {
@@ -513,6 +653,151 @@ impl Visits<'_> {
                 }
                 let bucket = rank()?;
                 *slot |= bit;
+                Some(bucket)
+            }
+            Self::Climb {
+                graph,
+                paths,
+                left,
+                high,
+                seen,
+            } => {
+                let i = graph.index_of(body)?;
+                // A kick can either lose the launch phase or raise a
+                // short first landing to .1 for the next crossing.
+                let phase = body.phase();
+                let band = if !body.regular() {
+                    3
+                } else if phase > *high {
+                    2
+                } else if f64::from_bits(body.y)
+                    <= height_origin(body.pose.piece) - f64::from(body.pose.y) - 1. + 0.000001
+                {
+                    // Compare at the actual row: a translated first
+                    // microcell can exceed the integer nudge by an ulp.
+                    4
+                } else {
+                    usize::from(phase < 0.099998)
+                };
+                let slot = &mut seen[i][band];
+                let mut next = *slot;
+                // A detour to a new low clears local speed. Keep
+                // both sides of the lifetime kick threshold.
+                let mask = if !paths[i].fits(body) {
+                    // A slower approach may still clear a gate after
+                    // an earlier overrun. Above the guide's cap, these
+                    // lanes are unused by any on-route launch.
+                    if body.total == 31
+                        && body.turns > 30
+                        && (body.resets < super::MAX_LOCK_RESETS || phase < 0.099998)
+                    {
+                        // Fast arrivals use bits 22..25 for spare
+                        // resets. Keep their budget separate from
+                        // the unboosted lane after a new low.
+                        if paths[i].beats == 1 {
+                            let spare = u64::from(super::MAX_LOCK_RESETS - body.resets);
+                            next += spare.saturating_sub((next >> 22) & 15) << 22;
+                        }
+                        u64::MAX << body.turns
+                    } else if body.total == 31 && body.turns <= 30 && paths[i].beats > 1 {
+                        // Above a recharge the shortest tap path can use
+                        // one turn too many. Preserve a slower ascent
+                        // even before it reaches the guide's speed cap.
+                        let spare = 31 - u64::from(body.turns);
+                        next += spare.saturating_sub((next >> 22) & 31) << 22;
+                        0
+                    } else {
+                        1 << u8::from(body.total == 31)
+                    }
+                } else if paths[i].beats == 1 && *left > 1 && (31..63).contains(&body.turns) {
+                    // Sample one partial charge per immunity class
+                    // for a detour to the last gate. Earlier gates
+                    // may need an exact speed that survives both.
+                    1 << (20 + u8::from(body.total == 31))
+                } else if body.turns == 63 && body.total < 31 {
+                    // Full speed can precede immunity on a restored surplus.
+                    1 << 28
+                } else if body.turns >= 29 {
+                    // A pair from 29 reaches the first boosted lane.
+                    1 << body.turns
+                } else if body.total < 31 {
+                    1 << 2
+                } else if *high < 1. && body.turns >= super::MAX_LOCK_RESETS {
+                    // The last approach turns can supply the missing speed.
+                    1 << 3
+                } else {
+                    // Below boost, one spare reset can keep contact live.
+                    ((1 << (super::MAX_LOCK_RESETS + 1)) - (1 << body.resets)) << 4
+                };
+                next |= mask;
+                if *slot == next {
+                    return None;
+                }
+                let bucket = rank()?;
+                *slot = next;
+                Some(bucket)
+            }
+            Self::Brake {
+                graph,
+                paths,
+                left,
+                fall,
+                seen,
+            } => {
+                // A narrow airborne gate needs a low fraction, whereas
+                // a forced landing needs an unspent lock reset. Keep a
+                // representative for each side of the one-row crossing.
+                let phase = body.phase();
+                let boost = body.turns.saturating_sub(30);
+                // A fresh kick can already cross a third row at 29G;
+                // preserve a shorter approach under that threshold.
+                let gate = (*fall + 0.1).floor().max(2.);
+                let band = if !body.regular() {
+                    3
+                } else if (phase - 0.1).abs() < 0.0000005 {
+                    2
+                } else if phase + *fall < gate {
+                    1
+                } else if phase + *fall + 1.65 >= 4. {
+                    4
+                } else {
+                    0
+                };
+                let lane = 4 * band + 2 * usize::from(body.total == 31) + usize::from(boost > 0);
+                let i = graph.index_of(body)?;
+                let best = &mut seen[i][lane];
+                // Before boost, a longer route with fewer turns may
+                // reach a narrow gate without accelerating. A shorter
+                // one may instead keep a spare reset for contact.
+                if boost == 0 {
+                    if best.0 <= body.resets && best.1 <= body.turns {
+                        return None;
+                    }
+                    let bucket = rank()?;
+                    best.0 = best.0.min(body.resets);
+                    best.1 = best.1.min(body.turns);
+                    return Some(bucket);
+                }
+                let cost = if body.turns == 63 && body.total == 31 && paths[i].beats < *left {
+                    // With a spare beat, a full-speed loop through
+                    // a shaft can accumulate the missing fraction.
+                    (((1. - phase) * 20.) as u8, body.resets)
+                } else if phase + *fall < 2. {
+                    // At the launch itself the last speed below
+                    // overrun can reach a second row that a slower
+                    // representative would miss.
+                    let edge = paths[i].taps == 0 && paths[i].cap == body.turns;
+                    (if edge { 0 } else { boost }, body.resets)
+                } else {
+                    let travel = *fall + f64::from(boost) * 0.05;
+                    let landed = super::free_fall_y(f64::from_bits(body.y), travel);
+                    ((landed.fract() * 20.) as u8, body.resets)
+                };
+                if *best <= cost {
+                    return None;
+                }
+                let bucket = rank()?;
+                *best = cost;
                 Some(bucket)
             }
             Self::Opening(best) => {
@@ -528,41 +813,35 @@ impl Visits<'_> {
             }
             Self::Sample {
                 seen,
-                opening_soft,
+                opening_cap,
                 cut,
             } => {
                 let b = body.key();
                 let unlock = matches!(cut, SampleCut::Unlock);
+                let split = match cut {
+                    SampleCut::Natural { split, .. } => *split,
+                    _ => 50,
+                };
                 let speed = match b.turns {
                     0..=30 => 0,
-                    31..=49 => 1,
-                    50..=62 => 2,
+                    t if t < split => 1,
+                    31..=62 => 2,
                     _ => 3,
                 };
-                let flags = if b.safe > 1 && b.regular() {
-                    // At a record low, the last partial charges can put
-                    // the next crossing on opposite sides of a row. A full
-                    // charge there would erase the speed being sampled.
-                    let crossing = opening_soft.is_some_and(|soft| {
-                        let gap =
-                            height_origin(b.pose.piece) - f64::from(b.low) - f64::from_bits(b.y);
-                        soft < gap && gap <= soft + 1.65
-                    });
+                // A pair can stop one turn short of the chosen speed.
+                let crossing =
+                    opening_cap.is_some_and(|limit| (b.turns..=b.turns + 1).contains(&limit));
+                let flags = if b.safe > 1 && (b.regular() || crossing) {
                     // A long flight can spend the old delay after a new
                     // low. When probing such a natural lock, try the speed
                     // bands first. Exact still visits every partial charge.
                     let tune_low = b.low == b.pose.y
                         && (b.resets < super::MAX_LOCK_RESETS
-                            || !matches!(cut, SampleCut::Natural(left) if !b.timer_cold(*left)));
+                            || !matches!(cut, SampleCut::Natural { left, .. } if !b.timer_cold(*left)));
                     // Above the record, a partial charge can carry through
                     // several one-beat waits without forcing a lock.
                     let carry = unlock && b.low < b.pose.y && b.resets < super::MAX_LOCK_RESETS;
-                    if (tune_low || carry) && (50..63).contains(&b.turns)
-                        || crossing
-                            && b.low < b.pose.y
-                            && b.total < 31
-                            && (31..63).contains(&b.turns)
-                    {
+                    if crossing || (tune_low || carry) && (50..63).contains(&b.turns) {
                         b.turns
                     } else {
                         // The .1 phase after a kick can fit through a
@@ -585,6 +864,22 @@ impl Visits<'_> {
                 } else {
                     speed << 2 | (b.total / 31) << 1 | u8::from(f64::from_bits(b.y).fract() > 0.1)
                 };
+                if let SampleCut::High { graph, low, best } = cut {
+                    let i = graph.index_of(b)?;
+                    let lane = 2 * flags + u8::from(b.resets == super::MAX_LOCK_RESETS);
+                    let (old, fresh) = &mut best[i][lane as usize];
+                    let retained = b.low == *low;
+                    if if retained { *old } else { b.low <= *fresh } {
+                        return None;
+                    }
+                    let bucket = rank()?;
+                    if retained {
+                        *old = true;
+                    } else {
+                        *fresh = b.low;
+                    }
+                    return Some(bucket);
+                }
                 // Natural locks may need every fraction of the descent.
                 // At the first hard-drop cut, try each launch class once
                 // before refining the remaining goals with exact heights.
@@ -607,11 +902,43 @@ impl Visits<'_> {
                 seen,
                 min_resets,
                 height_mask,
+                remaining,
+                batch,
+                sample_raw,
                 graph,
                 last_wait,
+                ..
             } => {
                 let mut b = body.key();
+                // No continuation within this pass can expire a cold
+                // timer, even if every remaining wait spends delay.
+                if b.locking != 0 && b.timer_cold(*remaining) {
+                    b.locking = 0;
+                }
+                if *batch && b.resets == super::MAX_LOCK_RESETS {
+                    let (key, lane) = b.arrival(*height_mask, b.resets);
+                    let row = seen.entry(key);
+                    let mask = if *lanes == 0 { 1 << lane } else { *lanes };
+                    let prior = match &row {
+                        Occupied(bits) => *bits.get(),
+                        _ => 0,
+                    };
+                    if mask & !prior == 0 {
+                        return None;
+                    }
+                    let bucket = rank()?;
+                    *row.or_default() |= mask;
+                    *lanes &= !prior;
+                    return Some(bucket);
+                }
                 let regular = b.regular();
+                // During the witness pass try both sides of the three
+                // caps. Exact retains the original counters on a miss.
+                if !regular && *sample_raw {
+                    b.turns = u8::from(b.turns == 63);
+                    b.resets = u8::from(b.resets == super::MAX_LOCK_RESETS);
+                    b.total = u8::from(b.total == 31);
+                }
                 if regular && let Some(i) = graph.vertex_of(b) {
                     if b.safe > 1
                         && let Some(last) = last_wait
@@ -644,6 +971,16 @@ impl Visits<'_> {
                 // If the next wait still leaves hard drop disabled,
                 // resets are in the key. One bit per charge suffices.
                 if b.safe > 1 {
+                    // On a raw last wait retain the exact height and kick
+                    // row. After turn 30 a full charge keeps every tap and
+                    // can only add pressure. A failed whole probe stays
+                    // blocked; a successful partial step alone cannot lock.
+                    if last_wait.is_some() && b.total == 31 {
+                        let (full, _) = b.arrival(*height_mask, super::MAX_LOCK_RESETS);
+                        if seen.get(&full).is_some_and(|bits| *bits >> 63 != 0) {
+                            return None;
+                        }
+                    }
                     let (arrival, lane) = b.arrival(*height_mask, b.resets);
                     let row = seen.entry(arrival);
                     let bit = 1 << lane;
@@ -674,21 +1011,31 @@ impl Visits<'_> {
         }
     }
 
+    #[inline(always)]
     fn insert(
         &mut self,
         body: Body,
         via: Link,
+        mut lanes: u64,
         links: &mut Vec<Link>,
-        queues: &mut [VecDeque<Node>],
+        queues: &mut [VecDeque<(Node, u64)>],
         rank: impl FnOnce() -> Option<usize>,
     ) -> bool {
-        let Some(bucket) = self.admit_ranked(body, rank) else {
+        let Some(bucket) = self.admit_ranked(body, &mut lanes, rank) else {
             return false;
         };
-        queues[bucket].push_back(Node {
+        let node = Node {
             body,
             link: links.len(),
-        });
+        };
+        // Without slams, shorter tap prefixes can often cover every
+        // longer charge in a single visit. A slam can instead reach a
+        // new low immediately, so explore that branch in depth.
+        if lanes != 0 && matches!(self, Self::Exact { instant: false, .. }) {
+            queues[bucket].push_front((node, lanes));
+        } else {
+            queues[bucket].push_back((node, lanes));
+        }
         links.push(via);
         true
     }
@@ -702,6 +1049,8 @@ type Pending = BTreeMap<u16, Vec<Target>>;
 enum Pass<'a> {
     Opening,
     Charged { held: bool },
+    Unlock(&'a reverse::Graph),
+    Climb(&'a reverse::Slice<'a>, &'a [reverse::Climb]),
     Sample(&'a reverse::Slice<'a>),
     Exact(&'a reverse::Slice<'a>, Time),
 }
@@ -713,8 +1062,10 @@ struct Search<'a> {
     deadline: Time,
     links: Vec<Link>,
     frontier: Vec<(Body, Link)>,
-    locks: BTreeMap<Target, FirstLock>,
-    possible: HashSet<Target>,
+    boundary: Rows<(usize, u64, i8), (Probe, u32)>,
+    out: &'a mut FirstLockTable,
+    locks: BTreeMap<Target, FirstLock<std::ops::Range<usize>>>,
+    possible: VisitSet<Target>,
 }
 
 // One cut can end at any remaining subframe up to the frame boundary.
@@ -776,7 +1127,7 @@ impl RealtimeGame {
         if self.game.is_dead() || deadline < self.now {
             return;
         }
-        let locks = if self.now.ticks().is_multiple_of(5) {
+        if self.now.ticks().is_multiple_of(5) {
             let direct = self.direct_locks(deadline, out);
             match &direct {
                 Some(missing) if missing.is_empty() => return,
@@ -790,22 +1141,19 @@ impl RealtimeGame {
                 scratch,
                 swap: self.game.branch_start(true),
                 deadline,
-                links: vec![Link {
-                    parent: 0,
-                    at: self.now,
-                    action: Action::Start,
-                }],
+                links: vec![Link::new(0, self.now, Action::Start)],
                 frontier: Vec::new(),
+                boundary: Rows::default(),
+                out,
                 locks: BTreeMap::new(),
-                possible: HashSet::new(),
+                possible: VisitSet::default(),
             };
-            search.run(direct, out);
-            search.locks
+            search.run(direct);
+            search.out.rows.extend(search.locks.into_values());
         } else {
-            self.off_grid(deadline)
-        };
-        for lock in locks.into_values() {
-            out.push(lock);
+            for lock in self.off_grid(deadline).into_values() {
+                out.push(lock);
+            }
         }
         // Merge the projected witnesses with the later exact-search results.
         out.rows.sort_by_key(|l| l.at);
@@ -818,6 +1166,9 @@ impl RealtimeGame {
     fn off_grid(&self, deadline: Time) -> BTreeMap<Target, FirstLock> {
         let mut best = BTreeMap::<Target, FirstLock>::new();
         let mut suffixes = FirstLockTable::default();
+        let mut earlier = smallvec::SmallVec::<[(Time, Body); 10]>::new();
+        let mut trial = self.clone();
+        trial.last_horizontal = None;
         for at in cuts(self.now, deadline) {
             let mut g = self.clone();
             let cut = InputEvent {
@@ -842,6 +1193,24 @@ impl RealtimeGame {
                         },
                     );
                 }
+                continue;
+            }
+            // An earlier cut can release the horizontal keys and wait
+            // here at the original soft-drop setting. Replay the split:
+            // rounding, repeats and a new low can all change the result.
+            // The extra step only makes hard drop available sooner.
+            let body = Body::read(&g, g.game.hold_used());
+            let covered = earlier.iter().rev().any(|&(start, source)| {
+                source.load(&mut trial, start, self.soft_drop_held);
+                !trial.advance_motion(at, None)
+                    && Body::read(&trial, body.held)
+                        == Body {
+                            safe: body.safe.saturating_sub(1),
+                            ..body
+                        }
+            });
+            earlier.push((at, body));
+            if covered {
                 continue;
             }
             if at.ticks().is_multiple_of(50) {
@@ -880,11 +1249,7 @@ impl RealtimeGame {
     fn direct_locks(&self, deadline: Time, locks: &mut FirstLockTable) -> Option<Pending> {
         let active = self.game.active();
         let spawn = active.piece.spawn();
-        if self.spin != Spin::None
-            || active.y > spawn.y
-            || !Body::read(self, self.game.hold_used()).regular()
-            || self.gravity >= 20.0
-        {
+        if self.spin != Spin::None || active.y > spawn.y || self.gravity >= 20.0 {
             return None;
         }
         let board = self.game.board();
@@ -908,21 +1273,12 @@ impl RealtimeGame {
                 .ticks()
                 .checked_add(u64::from(self.safe_lock_steps) * 5)?,
         );
+        // Even a two-row first probe must succeed in every column.
+        if active.y - top < 2 && !Body::read(self, self.game.hold_used()).regular() {
+            return None;
+        }
         if self.safe_lock_steps != 0 {
-            let mut gravity = self.gravity;
-            if self.now.logic_frame_floor() != at.logic_frame_floor() {
-                crate::rules::finish_gravity_frame(&mut gravity, at.logic_frame_floor());
-            }
-            let sdf = self.handling.sdf as f64;
-            let gap = active.y.min(swap.map_or(active.y, |p| p.y)) - top;
-            if self.timing.sdf == 41
-                || self.handling.instant(gravity, true)
-                || (1.650002 + (gravity / 10.0).max(0.05) * sdf) * f64::from(self.safe_lock_steps)
-                    + 1.0
-                    >= f64::from(gap)
-            {
-                return None;
-            }
+            self.wait_in_air(top, swap, deadline)?;
             // Every positive segment, including a frame end, consumes
             // one step. At most one such segment fits between grid cuts.
             if at > deadline {
@@ -982,6 +1338,8 @@ impl RealtimeGame {
         let board = self.game.board();
         let active = self.game.active();
         let mut missing = Pending::new();
+        let recovery =
+            self.safe_lock_steps != 0 || !Body::read(self, self.game.hold_used()).regular();
         let mut releases;
         let prefix = if let Some(plan) = unshared {
             releases = self.releases();
@@ -1007,7 +1365,7 @@ impl RealtimeGame {
                 self,
                 pose,
                 hold,
-                drops.as_ref().is_some_and(|d| d.vertical_minis),
+                !recovery && drops.as_ref().is_some_and(|d| d.vertical_minis),
             );
             let finish = |out: &mut FirstLockTable, start, at, state, spin| {
                 out.inputs.extend_from_slice(&tap(at, HardDrop));
@@ -1028,10 +1386,13 @@ impl RealtimeGame {
                 }
             }
             let Some(drops) = drops else { continue };
-            let mut extras = drops.extras;
-            if self.safe_lock_steps != 0 {
-                return None;
+            // A same-cut slam reaches regular support even if its first
+            // step skips a row. A timed flight needs the restored phase.
+            if recovery && !branch.instant {
+                self.air_entries(&branch, drops, locks, deadline)?;
+                continue;
             }
+            let mut extras = drops.extras;
             // Without an instant slam, all taps at the initial height stay
             // in open air. An extra landing needs at least one later cut.
             let instant = branch.instant;
@@ -1185,6 +1546,9 @@ impl RealtimeGame {
                         let end = exits.emit(path, &mut locks.inputs, t);
                         finish(locks, i, t, end, spin);
                         continue;
+                    }
+                    if recovery {
+                        return None;
                     }
                     let exhausted = matches!(access, Access::NeedsFall);
                     let later = exhausted
@@ -1443,8 +1807,68 @@ impl<'a> OpenBranch<'a> {
     }
 }
 
-// Every possible first wait starts in the same tap closure. Keep its
-// links and reuse the counter table separately at each arrival time.
+// Taps depend on the kick row. The raw height also determines whether
+// a whole probe succeeds and how many steps then reach support.
+#[derive(Clone, Copy)]
+struct Probe {
+    controls: reverse::Controls,
+    steps: Option<u8>,
+}
+
+impl Probe {
+    fn clear(controls: reverse::Controls) -> Self {
+        Self {
+            steps: Some(controls.clearance),
+            controls,
+        }
+    }
+
+    // A blocked whole probe may still permit a partial step, but a
+    // successful partial step alone cannot lock. A failed one stays put.
+    fn drop_rows(&self) -> u8 {
+        if self.steps.is_some() {
+            self.controls.clearance
+        } else {
+            0
+        }
+    }
+}
+
+// A new low clears the inherited charge, so the same pose can launch
+// a slower flight into a narrow opening.
+struct TapClosure<'g> {
+    graph: Option<&'g reverse::Graph>,
+    seen: Projection,
+    low: i8,
+    released: NodeSet,
+    raw: Vec<(u64, u32)>,
+}
+
+impl TapClosure<'_> {
+    #[inline(always)]
+    fn insert(&mut self, b: Body) -> bool {
+        if b.regular() {
+            if b.low < self.low {
+                return self.released.insert(b.key().slot());
+            }
+            if self.seen.near.is_none() {
+                return self.seen.poses.insert(b.key().slot());
+            }
+        } else if let Some(i) = self.graph.and_then(|g| g.index_of(b))
+            && let Some((y, totals)) = self.raw.get_mut(i)
+        {
+            // Cache one exact boundary height per launch vertex. A kick
+            // can change the rounding lattice; keep other heights separate.
+            if *totals == 0 || *y == b.y {
+                *y = b.y;
+                return admit_total(totals, b.key().total, true);
+            }
+        }
+        self.seen.insert(b, true)
+    }
+}
+
+// Every possible first wait starts in the same tap closure.
 #[derive(Default)]
 struct BoundaryPrefix {
     starts: Vec<(Node, Option<u8>)>,
@@ -1463,16 +1887,33 @@ impl BoundaryPrefix {
     }
 }
 
-// First regular pose of the original piece. A kick can reach the same
-// pose as a fall while retaining the old low and all its pressure.
+// Boundary poses needed in the ordinary graph. A kick can reach the
+// same pose as a fall while retaining the old low and all its pressure.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Entrance {
     pose: PieceState,
     spin: Spin,
-    fresh: bool,
+    via: EntryStep,
 }
 
-impl Search<'_> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EntryStep {
+    Turn,
+    Fall { fresh: bool },
+    BlockedShift,
+}
+
+impl<'a> Search<'a> {
+    fn probe(&self, b: Body, graph: Option<&reverse::Graph>) -> Option<Probe> {
+        if let Some(c) = graph.and_then(|g| g.controls(b)) {
+            return Some(Probe::clear(*c));
+        }
+        if !self.boundary.is_empty() {
+            return self.boundary.get(&b.probe_key()).map(|p| p.0);
+        }
+        graph?.double_probe(b)
+    }
+
     // Project the actual taps up to the first successful fall or phase
     // reset. Whole-step probes can stop one row early, and an integer
     // kick can enter a component outside the ordinary SRS closure.
@@ -1490,12 +1931,15 @@ impl Search<'_> {
             p.admit(start);
             p
         });
-        let mut stack = vec![root];
+        // Reach each launch in the fewest taps, even when another
+        // path to it can spend hundreds of turns on a capped counter.
+        let mut queue = VecDeque::from([root]);
         let board = self.initial.game.board();
         let map = CollisionMap::new(board, start.pose.piece);
-        let mut projected = Rows::default();
         let minimum = reverse::minimum_travel(self.initial.gravity, start.turns);
-        let whole = minimum > 1.000003;
+        let probe = reverse::minimum_probe(self.initial.gravity, start.turns);
+        let whole = probe >= 1.;
+        let step = probe.min(1.);
         // With a compulsory whole probe, every wait still on the
         // boundary spends delay. Each reset below 15 can buy another
         // 30 frames. Allow an extra frame for the strict expiry test.
@@ -1508,7 +1952,7 @@ impl Search<'_> {
                 .clock()
                 .first_slam(budget, self.initial.handling)
                 .is_some();
-        while let Some(node) = stack.pop() {
+        while let Some(node) = queue.pop_front() {
             // Hold always starts regular. The projection needs just this
             // piece, but the real prefix must retain the actual O rotation.
             let b = if prefix.is_some() {
@@ -1517,26 +1961,51 @@ impl Search<'_> {
                 node.body.key()
             };
             let g = &mut self.scratch;
-            let kick_y = super::kick_row(b.pose, f64::from_bits(b.y), b.total.into());
-            let key = (b.slot(), b.y, kick_y);
-            let (moves, totals, steps) = projected.entry(key).or_insert_with(|| {
+            let key @ (_, _, kick_y) = b.probe_key();
+            let (
+                Probe {
+                    controls: moves,
+                    steps,
+                },
+                totals,
+            ) = self.boundary.entry(key).or_insert_with(|| {
                 b.load(g, now, false);
                 let controls = reverse::Controls::new(board, &map, b.pose, kick_y);
                 let room = controls.clearance as i8;
                 let rest = b.pose.offset(0, -room);
                 let falls = g.internal_fall(1.);
                 let end = if falls { rest } else { b.pose };
-                self.possible.insert((b.held, output_key(&end, b.spin)));
+                // The ceil of the rounded step is monotone, including
+                // the nudge. A blocked wait stays raw, not on support.
+                let y = super::fall_step_y(f64::from_bits(b.y), step);
+                let crossing = b.pose.y - (height_origin(b.pose.piece) - y.ceil()) as i8;
+                // Only the untouched snapshot can carry Spin in the
+                // air. A compulsory crossing erases it unless blocked.
+                // While blocked, no tap can add pressure and keep it.
+                let unlock = u16::from(b.safe) <= budget;
+                let first = b.pose.y - g.game.active().y;
+                let keep = if falls {
+                    unlock && (step == 0. || crossing == 0)
+                } else {
+                    unlock
+                        || b.resets >= super::MAX_LOCK_RESETS
+                        || !b.timer_cold(usize::from(budget))
+                };
+                if room == 0
+                    || b.spin == Spin::None
+                    || b.safe == 0
+                    || keep && b.carries_spin(g, now, self.deadline)
+                {
+                    self.possible.insert((b.held, output_key(&end, b.spin)));
+                }
+                if falls && b.spin != Spin::None {
+                    self.possible
+                        .insert((b.held, output_key(&rest, Spin::None)));
+                }
                 // The first successful probe can cross two rows. The
                 // remaining clearance costs one step per row.
-                let first = b.pose.y - g.game.active().y;
                 let steps = room - first + 1;
-                if room > 0 && (falls || !whole) {
-                    let crossing = if whole {
-                        first
-                    } else {
-                        i8::from(f64::from_bits(b.y).fract() == 0.)
-                    };
+                if room > 0 && room >= crossing && (falls || !whole) {
                     let least = (minimum as i8).max(crossing).min(room);
                     // Even the widest SRS kick shifts only two columns.
                     // Excess distance at a capped, old low forces this
@@ -1546,21 +2015,25 @@ impl Search<'_> {
                         && !slam
                         && rest.y >= start.low
                         && start.resets + taps >= super::MAX_LOCK_RESETS
-                        && minimum > f64::from(steps) + 0.000003;
-                    if forced {
-                        self.possible
-                            .insert((b.held, output_key(&rest, Spin::None)));
-                    }
+                        && probe > f64::from(steps);
                     for rows in least..=room - i8::from(forced) {
                         let pose = b.pose.offset(0, -rows);
                         entries.insert(Entrance {
                             pose,
                             spin: if rows == 0 { b.spin } else { Spin::None },
-                            fresh: pose.y < start.low,
+                            via: EntryStep::Fall {
+                                fresh: pose.y < start.low,
+                            },
                         });
                     }
                 }
-                (controls, 0u32, falls.then_some(steps as u8))
+                (
+                    Probe {
+                        controls,
+                        steps: falls.then_some(steps as u8),
+                    },
+                    0,
+                )
             });
             if let Some(prefix) = &mut prefix {
                 prefix.starts.push((node, *steps));
@@ -1568,22 +2041,18 @@ impl Search<'_> {
                     if !prefix.admit(body) {
                         return;
                     }
-                    let via = Link {
-                        parent: node.link,
-                        at: now,
-                        action,
-                    };
+                    let via = Link::new(node.link, now, action);
                     if body.regular() {
                         if body.held == start.held {
                             entries.insert(Entrance {
                                 pose: body.pose,
                                 spin: body.spin,
-                                fresh: false,
+                                via: EntryStep::Turn,
                             });
                         }
                         self.frontier.push((body, via));
                     } else {
-                        stack.push(Node {
+                        queue.push_back(Node {
                             body,
                             link: self.links.len(),
                         });
@@ -1594,11 +2063,9 @@ impl Search<'_> {
             }
             // With no prefix to keep, only the lifetime turn count
             // affects taps before returning to a regular height.
-            let bit = 1 << b.total;
-            if *totals & bit != 0 {
+            if !admit_total(totals, b.total, true) {
                 continue;
             }
-            *totals |= bit;
             for &turn in moves.turns.iter().flatten() {
                 b.load(g, now, false);
                 g.turn_motion(turn);
@@ -1607,10 +2074,16 @@ impl Search<'_> {
                     entries.insert(Entrance {
                         pose: body.pose,
                         spin: body.spin,
-                        fresh: false,
+                        via: EntryStep::Turn,
                     });
                 } else {
-                    stack.push(Node { body, link: 0 });
+                    queue.push_back(Node { body, link: 0 });
+                    if body.total < 31 {
+                        queue.push_back(Node {
+                            body: Body { total: 31, ..body },
+                            link: 0,
+                        });
+                    }
                 }
             }
             // Before 20G the shifted pose and its entire ray are
@@ -1632,12 +2105,21 @@ impl Search<'_> {
                                 ..body.pose
                             },
                             spin: Spin::None,
-                            fresh: bottom < start.low,
+                            via: EntryStep::Fall {
+                                fresh: bottom < start.low,
+                            },
                         });
                         continue;
                     }
+                    if body.pose.y == bottom + 1 {
+                        entries.insert(Entrance {
+                            pose: body.pose,
+                            spin: Spin::None,
+                            via: EntryStep::BlockedShift,
+                        });
+                    }
                 }
-                stack.push(Node { body, link: 0 });
+                queue.push_back(Node { body, link: 0 });
             }
         }
         prefix
@@ -1645,34 +2127,67 @@ impl Search<'_> {
 
     // Settle direct locks only once their cut is due. Earlier cuts may
     // reach the same signature by splitting the wait and tapping again.
-    fn first_wait(&mut self, prefix: &mut BoundaryPrefix, at: Time) {
-        prefix.seen.clear();
+    fn first_wait(&mut self, prefix: &BoundaryPrefix, at: Time) {
+        // All launches span the same interval. Keep one flight per
+        // boost (0..=33) so adjacent columns can reuse the entire ladder.
+        let mut flights = [FreeFlight::default(); 34];
+        let mut locked = NodeSet::new();
+        let live = (self.deadline - at).ticks() >= 5;
+        if live {
+            self.frontier.reserve(prefix.starts.len() * 2);
+        }
         self.scratch.gravity = self.initial.gravity;
-        for i in 0..prefix.starts.len() {
-            let (node, steps) = prefix.starts[i];
+        let board = self.initial.game.board();
+        let top = (64
+            - board
+                .cols
+                .iter()
+                .fold(board.unknown_garbage_rows, |a, b| a | b)
+                .leading_zeros()) as i8;
+        let mut gravity = self.initial.gravity;
+        if at.ticks().is_multiple_of(50) {
+            crate::rules::finish_gravity_frame(&mut gravity, at.logic_frame_floor());
+        }
+        let mut airborne = [[0u64; 4]; 2];
+        for &(node, steps) in &prefix.starts {
+            let b = node.body;
+            let flight = &mut flights[usize::from(b.turns.saturating_sub(30))];
+            // Before the first fall, local turns determine the lifetime
+            // count until either saturates. With all resets spent the
+            // timer is common and a later shift cannot change it.
+            let shared = gravity < 20.
+                && b.pose.y > top + 1
+                && b.y == self.initial.falling_y.to_bits()
+                && b.resets == super::MAX_LOCK_RESETS
+                && b.spin == Spin::None
+                && (b.turns < 63 || b.total == 31);
             for soft in [false, true] {
+                let seen = &mut airborne[soft as usize][b.pose.rot as usize];
+                if shared && *seen & (1 << b.turns) != 0 {
+                    continue;
+                }
+                let via = Link::new(node.link, at, Action::Wait { soft });
                 let g = &mut self.scratch;
-                node.body.load(g, self.initial.now, soft);
-                let via = Link {
-                    parent: node.link,
-                    at,
-                    action: Action::Wait { soft },
-                };
-                // A failed whole probe leaves the partial step unresolved.
-                // A successful one supplies a step budget, not a row count;
-                // only the lock decision and Body are consumed here.
-                if g.advance_motion(at, steps) {
-                    g.slam(None);
+                if let Some(next) = flight.advance(g, b, steps, self.initial.now, at, soft) {
+                    if live {
+                        // This whole flight stays above every column.
+                        // One arrival can shift to all the others.
+                        if shared && next.pose.y > top && next.resets == super::MAX_LOCK_RESETS {
+                            *seen |= 1 << b.turns;
+                        }
+                        self.frontier.push((next, via));
+                    }
+                } else {
+                    // Either we exhausted the step budget or the first
+                    // whole probe was blocked. A slam cannot go farther.
                     let (p, spin) = (g.game.active(), g.spin);
+                    if !locked.insert(phase_index(p, spin)) {
+                        continue;
+                    }
                     let link = self.links.len();
                     self.links.push(via);
-                    self.record(p, spin, node.body.held, link, false);
+                    self.record(p, spin, b.held, link, false);
                     self.links.pop();
-                } else if (self.deadline - at).ticks() >= 5 {
-                    let body = Body::read(g, node.body.held);
-                    if prefix.admit(body) {
-                        self.frontier.push((body, via));
-                    }
                 }
             }
         }
@@ -1702,55 +2217,70 @@ impl Search<'_> {
         );
     }
 
-    fn tape(&self, mut link: usize, hard: bool) -> Vec<InputEvent> {
+    // Walk compact links backwards, then expand each charge directly
+    // into the reusable output buffer in playback order.
+    fn tape(&mut self, mut link: usize, hard: bool) -> std::ops::Range<usize> {
         use InputKey::*;
         use KeyEdge::*;
-        let mut reversed = Vec::new();
-        let mut emit = |at, key, edge| reversed.push(InputEvent { at, key, edge });
-        let at = self.links[link].at;
-        if hard {
-            emit(at, HardDrop, Up);
-            emit(at, HardDrop, Down);
-        }
+        let end = self.links[link].at;
+        let mut path = smallvec::SmallVec::<[Link; 32]>::new();
+        let mut extra = 0;
         loop {
-            let Link { parent, at, action } = self.links[link];
+            let mut step = self.links[link];
+            if step.extra != 0 {
+                extra = step.extra;
+            } else if let Action::Charge(_, n @ 0) = &mut step.action {
+                *n = std::mem::take(&mut extra);
+            }
+            path.push(step);
+            if matches!(step.action, Action::Start) {
+                break;
+            }
+            link = step.parent;
+        }
+        let inputs = &mut self.out.inputs;
+        let start = inputs.len();
+        for &Link {
+            parent, at, action, ..
+        } in path.iter().rev()
+        {
             match action {
-                Action::Start => {
-                    reversed.extend(self.initial.releases().into_iter().rev());
-                    break;
-                }
-                Action::Tap(k) => {
-                    emit(at, k, Up);
-                    emit(at, k, Down);
-                }
+                Action::Start => inputs.extend(self.initial.releases()),
+                Action::Tap(k) => inputs.extend_from_slice(&tap(at, k)),
                 Action::Slam(k) => {
-                    emit(at, SoftDrop, Up);
-                    emit(at, k, Up);
-                    emit(at, k, Down);
-                    emit(at, SoftDrop, Down);
+                    let [down, up] = tap(at, SoftDrop);
+                    inputs.push(down);
+                    inputs.extend_from_slice(&tap(at, k));
+                    inputs.push(up);
                 }
                 Action::Charge(pair, turns) => {
-                    for key in pair.into_iter().rev().cycle().take(usize::from(turns)) {
-                        emit(at, key, Up);
-                        emit(at, key, Down);
-                    }
+                    super::turn_pairs(inputs, at, pair, usize::from(turns / 2));
                 }
                 Action::Wait { soft } => {
-                    emit(at, SoftDrop, Up);
                     if soft {
-                        emit(self.links[parent].at, SoftDrop, Down);
+                        inputs.push(InputEvent {
+                            at: self.links[parent].at,
+                            key: SoftDrop,
+                            edge: Down,
+                        });
                     }
+                    inputs.push(InputEvent {
+                        at,
+                        key: SoftDrop,
+                        edge: Up,
+                    });
                 }
             }
-            link = parent;
         }
-        reversed.reverse();
-        reversed
+        if hard {
+            inputs.extend_from_slice(&tap(end, HardDrop));
+        }
+        start..inputs.len()
     }
 
     // A matching lower bound and a real first-lock witness settle a goal
     // without enumerating the counter combinations that lead to it.
-    fn forecast(&mut self, root: Node, out: &mut FirstLockTable) -> Pending {
+    fn forecast(&mut self, root: Node, climbs: &mut Vec<(OpenBranch<'a>, Envelope)>) -> Pending {
         let g = self.initial;
         let releases = g.releases();
         let mut pending = Pending::new();
@@ -1806,9 +2336,9 @@ impl Search<'_> {
                     }
                     inputs.extend_from_slice(&tap(at, InputKey::HardDrop));
                 };
-                if let Some(openings) = envelope.openings(&releases, &mut out.inputs, finish) {
+                if let Some(openings) = envelope.openings(&releases, &mut self.out.inputs, finish) {
                     for (spin, state, inputs) in openings {
-                        out.rows.push(FirstLock {
+                        self.out.rows.push(FirstLock {
                             at,
                             state,
                             spin,
@@ -1819,7 +2349,7 @@ impl Search<'_> {
                 } else {
                     // Only the future gravity permits a slam. Close both
                     // branches with the real controls at this timestamp.
-                    self.instant(g.now, root);
+                    self.instant(root, None, None);
                     opening = None;
                 }
             }
@@ -1837,6 +2367,8 @@ impl Search<'_> {
             };
             let branch = OpenBranch::new(g, pose, hold, false);
             let mut flights = Flights::new();
+            let out = &mut *self.out;
+            let mut climb = false;
             for (key, beat) in goals {
                 let target = (used, key);
                 if self.locks.contains_key(&target) {
@@ -1872,24 +2404,72 @@ impl Search<'_> {
                     continue;
                 }
                 pending.entry(beat.max(1)).or_default().push(target);
+                climb |= beat >= 3 && g.timing.sdf == 41 && root.body.safe <= 1;
+            }
+            if climb {
+                climbs.push((branch, envelope));
             }
         }
         pending
     }
 
-    fn run(&mut self, direct: Option<Pending>, out: &mut FirstLockTable) {
+    fn run(&mut self, direct: Option<Pending>) {
         let now = self.initial.now;
         let root = Node {
             body: Body::read(self.initial, self.initial.game.hold_used()),
             link: 0,
         };
-        let regular = root.body.regular();
+        let mut regular = root.body.regular();
         let mut first_cuts = cuts(now, self.deadline).peekable();
         let first = first_cuts.peek().copied();
         let mut prefix = None;
         let mut entries = VisitSet::default();
-        let mut pending = if regular {
-            let pending = direct.unwrap_or_else(|| self.forecast(root, out));
+        let mut prepared = None;
+        let mut climbs = Vec::new();
+        let mut sampled = 0;
+        let mut unlock = (root.body.safe > 1).then_some(u64::from(root.body.safe));
+        let mut pending = if let Some((graph, mut pending)) = self.launch(root, &mut entries) {
+            if root.body.pose.piece == crate::Piece::O
+                && root.body.spin == Spin::None
+                && pending
+                    .values()
+                    .flatten()
+                    .any(|key| key.0 == root.body.held)
+            {
+                graph.price_square(self, root, &mut pending);
+            }
+            let Some((&beat, goals)) = pending.first_key_value() else {
+                return;
+            };
+            regular |= root.body.safe > 1
+                && self.boundary.is_empty()
+                && graph.vertex_of(root.body).is_some();
+            // A batch at unlock can settle several exits before building
+            // the exact first-wait frontier or any reverse labels.
+            if unlock == Some(u64::from(beat)) && goals.len() > 1 && self.possible.is_empty() {
+                self.possible.extend(goals);
+                let end = now + crate::Duration::from_subframes(beat.into());
+                self.until(root, end, Pass::Unlock(&graph));
+                unlock = None;
+                self.scratch.gravity = self.initial.gravity;
+                self.links.truncate(1);
+                if self.possible.is_empty() {
+                    pending.remove(&beat);
+                } else {
+                    pending
+                        .get_mut(&beat)
+                        .unwrap()
+                        .retain(|k| self.possible.contains(k));
+                }
+                if pending.is_empty() {
+                    return;
+                }
+                self.possible.clear();
+            }
+            prepared = Some(graph);
+            pending
+        } else if regular {
+            let pending = direct.unwrap_or_else(|| self.forecast(root, &mut climbs));
             let Some((&beat, goals)) = pending.first_key_value() else {
                 return;
             };
@@ -1911,22 +2491,54 @@ impl Search<'_> {
             }
             pending
         } else {
-            self.instant(now, root);
+            Pending::new()
+        };
+        let raw_opening = !regular && self.boundary.is_empty();
+        let deadline = (self.deadline - now).ticks() / 5;
+        let climb = reverse::Graph::high_stack(self.initial)
+            && root.body.pose.piece != crate::Piece::O
+            && self.initial.gravity <= 400.;
+        // The first ten beats are priced with all tap and fall edges.
+        // Only a lowered kick can seed an extra opening component.
+        let fly = raw_opening && climb && deadline <= 10;
+        if raw_opening {
             if first.is_none() {
+                self.instant(root, None, None);
                 return;
             }
-            // Instant shifts need real first-row probes, not the regular
-            // column bottoms cached for the reusable prefix.
-            let reuse = root.body.safe > 1
-                && !self.initial.is_20g(true)
-                && first.is_some_and(|t| (self.deadline - t).ticks() >= 5);
-            prefix = self.boundary_landings(root, reuse, &mut entries);
-            BTreeMap::new()
-        };
+            // A replacement always enters the graph at spawn. Its
+            // earliest Hold may depend on time, but not on the original
+            // piece's projected landings.
+            let current =
+                prepared.is_none() || root.body.held || pending.values().flatten().any(|k| !k.0);
+            // At the upper endpoint the graph gives both the first
+            // double probe and the remaining steps, even after kicks.
+            // At natural 20G a stalled slam is the only edge to a
+            // shifted pose one row above support. Seed those as well.
+            let projected = fly
+                && root.body.phase() >= Body::DOUBLE_PROBE
+                && self.initial.gravity < 20.
+                && super::kick_row(
+                    root.body.pose,
+                    self.initial.falling_y,
+                    self.initial.total_rotations,
+                ) == root.body.pose.y;
+            if current && !projected {
+                // Instant shifts add regular slam arrivals from every tap,
+                // so leave their counters to the filtered search.
+                let reuse = root.body.safe > 1 && !self.initial.is_20g(true);
+                prefix = self.boundary_landings(root, reuse, &mut entries);
+            }
+        }
         let Some(first) = first else { return };
-        // A group of unresolved one-beat exits can share a single sweep
-        // before the reverse graph has to consider every counter regime.
-        if regular && root.body.safe <= 1 && pending.get(&1).is_some_and(|v| v.len() > 1) {
+        // A group of unresolved one-beat exits can share a single sweep.
+        // On high stacks even the first wait can need a charge detour;
+        // let the reverse graph guide that approach too.
+        if regular
+            && root.body.safe <= 1
+            && pending.get(&1).is_some_and(|v| v.len() > 1)
+            && !reverse::Graph::high_stack(self.initial)
+        {
             self.possible.extend(pending.remove(&1).unwrap());
             self.until(root, first, Pass::Opening);
             self.links.truncate(1);
@@ -1934,62 +2546,145 @@ impl Search<'_> {
                 return;
             }
         }
-        let deadline = (self.deadline - now).ticks() / 5;
+        // Without a same-cut regular entrance, every path must wait
+        // from the boundary. No suffix remains after the only cut.
+        if deadline == 1
+            && self.frontier.is_empty()
+            && let Some(launch) = &prefix
+        {
+            self.first_wait(launch, first);
+            return;
+        }
         // With only one wait there is no future approach to rule out.
         // The last-turn masks check the actual counters at departure.
-        let mut graph = reverse::Graph::new(self.initial, &entries);
-        if !regular {
-            self.possible
-                .extend(graph.reachable(self.initial, &entries));
-            self.possible.retain(|k| !self.locks.contains_key(k));
-            if self.possible.is_empty() {
+        let priced = prepared.is_some();
+        let mut graph =
+            prepared.unwrap_or_else(|| reverse::Graph::new(self.initial, &entries, deadline));
+        graph.prepare(self, &entries, climb);
+        // Probe directly when gravity alone can cross the first row
+        // or a boosted beat can build phase before the crossing.
+        let phase = root.body.phase() + self.initial.gravity / 10.;
+        let mut deferred = climb && regular && deadline > 1 && (phase >= 1. || phase + 0.05 < 1.);
+        let filter = |s: &mut Self, graph: &mut reverse::Graph, pending: &mut Pending| {
+            let reachable = graph.reachable(s.initial, &entries);
+            if !regular && !priced {
+                s.possible.extend(reachable);
+                s.possible.retain(|k| !s.locks.contains_key(k));
+            } else {
+                // A first probe can lock above support or before the
+                // first live vertex. Keep these exits with the graph's.
+                pending.retain(|_, keys| {
+                    keys.retain(|k| {
+                        (reachable.contains(k) || s.possible.contains(k))
+                            && s.locks.get(k).is_none_or(|l| l.at > now)
+                    });
+                    !keys.is_empty()
+                });
+                if regular {
+                    s.possible.retain(|k| reachable.contains(k));
+                } else {
+                    s.possible.clear();
+                }
+            }
+        };
+        if fly {
+            // The projection settles stalled boundary locks directly;
+            // only the live graph has a price for a future approach.
+            self.possible.clear();
+        } else if raw_opening {
+            self.instant(root, Some(&graph), None);
+        }
+        if !deferred && !fly && (!regular || deadline > 1) {
+            filter(self, &mut graph, &mut pending);
+        }
+        let square = !priced
+            && root.body.safe <= 1
+            && root.body.pose.piece == crate::Piece::O
+            && root.body.spin == Spin::None
+            && self.initial.gravity < 20.;
+        if square
+            || climb
+                && (!regular
+                    || reverse::minimum_travel(self.initial.gravity, root.body.turns) >= 1.)
+        {
+            // Reprice the exits still open after the one-beat probe too.
+            if (square || !regular) && !self.possible.is_empty() {
+                pending.entry(1).or_default().extend(self.possible.drain());
+            }
+            if square {
+                // The O guide owns the active branch's witnesses;
+                // retain the generic climb for the replacement.
+                climbs.retain(|(branch, _)| branch.hold);
+                self.scratch.gravity = self.initial.gravity;
+                graph.price_square(self, root, &mut pending);
+            } else {
+                let (prices, openings) = graph.frame_prices(self.initial, deadline);
+                if fly {
+                    for (key, price) in prices {
+                        if u64::from(price) <= deadline {
+                            pending.entry(price.max(1)).or_default().push(key);
+                        }
+                    }
+                } else {
+                    for (due, keys) in std::mem::take(&mut pending) {
+                        for key in keys {
+                            let at = due.max(prices[&key]);
+                            if u64::from(at) <= deadline {
+                                pending.entry(at).or_default().push(key);
+                            }
+                        }
+                    }
+                }
+                if fly {
+                    self.instant(root, Some(&graph), Some((&mut pending, &openings)));
+                }
+            }
+            if pending.is_empty() && self.possible.is_empty() {
                 return;
             }
-        } else if deadline > 1 {
-            let reachable = graph.reachable(self.initial, &entries);
-            self.possible.retain(|k| reachable.contains(k));
-            pending.retain(|_, keys| {
-                keys.retain(|k| reachable.contains(k));
-                !keys.is_empty()
-            });
         }
         // Each pass settles only the earliest cut for the current set.
         let at = |beats: u64| Time::from_ticks(now.ticks() + beats * 5);
         let stable = (self.initial.clock().stable_ticks() - 1) / 5;
         let mut beats = 1;
-        let mut sampled = 0;
         while beats <= deadline {
-            if let Some(launch) = &mut prefix
-                && let Some(t) = first_cuts.next_if_eq(&at(beats))
-            {
-                self.first_wait(launch, t);
-                if first_cuts.peek().is_none() {
-                    prefix = None;
-                }
-                if self.frontier.is_empty() {
-                    if prefix.is_none() || self.possible.is_empty() {
-                        return;
-                    }
-                    beats += 1;
-                    continue;
-                }
-            }
-            let mark = self.links.len();
             if self.possible.is_empty() {
                 let Some((&next, _)) = pending.first_key_value() else {
                     return;
                 };
                 beats = u64::from(next);
+                // An earlier first cut can still feed a later exit. No
+                // new lock can be due until the next batch of targets.
+                if let Some(launch) = &prefix {
+                    while let Some(t) = first_cuts.next_if(|&t| t < at(beats)) {
+                        self.first_wait(launch, t);
+                    }
+                    if first_cuts.peek().is_none() {
+                        prefix = None;
+                        if self.frontier.is_empty() {
+                            return;
+                        }
+                    }
+                }
             }
             if let Ok(t) = u16::try_from(beats)
                 && let Some(targets) = pending.remove(&t)
             {
                 self.possible.extend(targets);
+                // A climb can use one more cut. Price the adjacent exits
+                // in the same window rather than rebuilding after one beat.
+                if t >= 3
+                    && !climbs.is_empty()
+                    && let Some(next) = pending.remove(&(t + 1))
+                {
+                    self.possible.extend(next);
+                }
             }
+            let mark = self.links.len();
             // A new target, hard-drop permission or peak gravity can
             // change the reverse labels. Extend the same suffix while
             // the frame clock stays in its constant-gravity opening.
-            let mut window = if prefix.is_some() {
+            let mut window = if prefix.is_some() && beats >= u64::from(root.body.safe) {
                 beats
             } else {
                 deadline.min(if beats <= stable { stable } else { beats * 2 })
@@ -2010,9 +2705,63 @@ impl Search<'_> {
                     window = beats.max((instant - now).ticks() / 5);
                 }
             }
-            let mut slice = graph.slice(self.initial, &self.possible, at(window));
-            let targets = self.possible.len();
+            let mut suffix = None;
             'windows: while beats <= window {
+                // Natural-lock cuts are visited one by one. A first wait
+                // adds arrivals without changing their common suffix;
+                // rebuild it only if a direct lock retired a target.
+                if let Some(launch) = &prefix
+                    && let Some(t) = first_cuts.next_if_eq(&at(beats))
+                {
+                    let targets = self.possible.len();
+                    self.first_wait(launch, t);
+                    if first_cuts.peek().is_none() {
+                        prefix = None;
+                    }
+                    if self.possible.is_empty() {
+                        break;
+                    }
+                    if self.possible.len() != targets {
+                        suffix = None;
+                    }
+                    if self.frontier.is_empty() && prefix.is_none() {
+                        return;
+                    }
+                    // Direct locks at t are settled; every live arrival
+                    // from this wait still needs at least one more cut.
+                    if self.frontier.first().is_none_or(|(_, via)| via.at == t) {
+                        beats += 1;
+                        continue;
+                    }
+                }
+                if priced || square {
+                    // The wave stored a real upper bound for some goals.
+                    // All strictly earlier cuts have now been settled.
+                    let before = self.possible.len();
+                    self.possible
+                        .retain(|k| self.locks.get(k).is_none_or(|l| l.at > at(beats)));
+                    if self.possible.is_empty() {
+                        break;
+                    }
+                    if self.possible.len() < before {
+                        suffix = None;
+                    }
+                }
+                // A hard drop at unlock needs every cut. Try a batch
+                // of charged paths before building the reverse tables.
+                // A single goal benefits from the narrower slice below.
+                if unlock == Some(beats) && self.possible.len() > 1 {
+                    unlock = None;
+                    self.until(root, at(beats), Pass::Unlock(&graph));
+                    self.links.truncate(mark);
+                    if self.possible.is_empty() {
+                        break;
+                    }
+                }
+                let targets = self.possible.len();
+                let slice = suffix.get_or_insert_with(|| {
+                    graph.slice(self.initial, &self.possible, at(beats), at(window))
+                });
                 // Probe each natural-lock cut before sweeping. Otherwise a
                 // cheap witness one beat later can sit behind the entire
                 // counter closure of an earlier cut.
@@ -2033,27 +2782,115 @@ impl Search<'_> {
                         {
                             return s.allows(root.body, 0, cut);
                         }
-                        self.frontier.iter().any(|&(b, via)| {
-                            let here = ((via.at - now).ticks() / 5) as usize;
-                            here < cut && s.allows(b, here, cut)
-                        })
+                        self.frontier
+                            .iter()
+                            .take_while(|(_, via)| via.at < at(cut as u64))
+                            .any(|&(b, via)| {
+                                s.allows(b, ((via.at - now).ticks() / 5) as usize, cut)
+                            })
                     };
                     let Some(cut) = slice.next(beats as usize, check as usize, possible) else {
+                        // If even the relaxed graph rules out this
+                        // window, defer the approach pass across the
+                        // next gravity change or batch of goals as well.
+                        if deferred
+                            && check == window
+                            && (check == deadline || check == stable || !pending.is_empty())
+                        {
+                            beats = check + 1;
+                            break 'windows;
+                        }
                         break;
                     };
                     beats = cut as u64;
+                    // No later window needs a refined approach map.
+                    // The initial low still bounds every live arrival.
+                    if beats == deadline && cut <= 2 {
+                        deferred = false;
+                    }
                     let first = at(beats);
-                    // If the opening budget rules out full speed, keep
-                    // the exact counter instead of sampling speed classes.
-                    // During safety the probe drains the entire cut. On
-                    // revisiting it, refine the misses with exact counters.
-                    if slice.can_charge(63) && (root.body.safe <= 1 || sampled != beats) {
-                        sampled = beats;
-                        self.until(root, first, Pass::Sample(&slice));
+                    // A delayed candidate settles a goal only once the reverse
+                    // bounds or the exact pass have excluded all earlier cuts.
+                    for (branch, envelope) in &climbs {
+                        let g = self.initial;
+                        let out = &mut *self.out;
+                        let used = branch.hold || g.game.hold_used();
+                        let releases = g.releases();
+                        self.possible.retain(|&(held, key)| {
+                            let start = out.inputs.len();
+                            if held == used
+                                && let Some(charges) =
+                                    envelope.climb(key, beats, &releases, &mut out.inputs)
+                            {
+                                let mut flights = Flights::new();
+                                return !out.verify(g, start, key, branch, &mut flights, &charges);
+                            }
+                            true
+                        });
+                    }
+                    if self.possible.len() != targets {
+                        break 'windows;
+                    }
+                    // Once kicks preserve the raw phase, every opening
+                    // either keeps the double probe or spends it on a slam.
+                    // Check both before expanding the charging detours.
+                    let first_probe =
+                        climb && root.body.total == 31 && root.body.phase() >= Body::DOUBLE_PROBE;
+                    if climb && cut >= 2 && slice.double_gap(self, cut)
+                        || first_probe && !slice.launch_possible(cut)
+                    {
+                        beats += 1;
+                        break 'windows;
+                    }
+                    // Follow the approach before expanding all counters.
+                    // A miss in the relaxed graph needs the ordinary
+                    // reachability pass before the remaining searches.
+                    if climb
+                        && sampled != beats
+                        && let Some(paths) = slice.climb(cut)
+                    {
+                        self.until(root, first, Pass::Climb(slice, &paths));
                         self.links.truncate(mark);
                         if self.possible.len() != targets {
                             break 'windows;
                         }
+                        // The guide already tried a longer approach.
+                        // Keep a second probe for a split two-beat fall.
+                        if cut > 2 {
+                            sampled = beats;
+                        }
+                    } else if deferred {
+                        break;
+                    }
+                    if climb && !first_probe && !slice.launch_possible(cut) {
+                        beats += 1;
+                        break 'windows;
+                    }
+                    // An airborne exit after unlock may need the highest
+                    // speed that still lets the final approach survive.
+                    // Refine a missed safety probe with exact counters.
+                    let slow_approach = root.body.safe > 1 && beats >= u64::from(root.body.safe);
+                    // A one-beat climb has already tried its approach.
+                    // The exact pass can use the last-turn masks directly.
+                    if (!regular
+                        || slice
+                            .opening_limit()
+                            .is_some_and(|n| n == 63 || slow_approach && n > 30))
+                        && (root.body.safe <= 1 && !climb
+                            || sampled != beats && (beats > 1 || regular && !climb))
+                    {
+                        sampled = beats;
+                        self.until(root, first, Pass::Sample(slice));
+                        self.links.truncate(mark);
+                        if self.possible.len() != targets {
+                            if climb {
+                                sampled = 0;
+                            }
+                            break 'windows;
+                        }
+                    }
+                    if deferred {
+                        break;
                     }
                     let end = if sweep && beats < check {
                         slice.through(check as usize);
@@ -2061,7 +2898,7 @@ impl Search<'_> {
                     } else {
                         first
                     };
-                    let hit = self.until(root, end, Pass::Exact(&slice, first));
+                    let hit = self.until(root, end, Pass::Exact(slice, first));
                     self.links.truncate(mark);
                     if self.possible.len() != targets {
                         // A fixed natural-lock pass drains the whole cut.
@@ -2078,7 +2915,17 @@ impl Search<'_> {
                     }
                     beats += 1;
                 }
-                if pending.is_empty() && !self.survives(root.body, at(check), &slice) {
+                if deferred {
+                    deferred = false;
+                    filter(self, &mut graph, &mut pending);
+                    break;
+                }
+                // Safety has at most six natural cuts and a shared
+                // suffix. Check survival once on leaving that window.
+                if (check == window || window >= u64::from(root.body.safe))
+                    && pending.is_empty()
+                    && !self.survives(root.body, at(check), slice)
+                {
                     return;
                 }
                 beats = check + 1;
@@ -2105,15 +2952,16 @@ impl Search<'_> {
             if now >= end {
                 return true;
             }
+            let probe = self.probe(b, Some(slice.graph));
             let g = &mut self.scratch;
             g.gravity = gravity;
-            let controls = slice.graph.controls(b);
-            immediate(g, now, b, self.swap, controls, |next, _| {
+            let moves = probe.as_ref().map(|p| &p.controls);
+            immediate(g, now, b, self.swap, moves, |next, _| {
                 if !seen.contains(&(now, next.key())) {
                     stack.push((now, gravity, next));
                 }
             });
-            let room = controls.map(|c| c.clearance);
+            let room = probe.and_then(|p| p.steps);
             for t in cuts(now, self.deadline) {
                 let mut next_g = gravity;
                 if t.ticks().is_multiple_of(50) {
@@ -2123,7 +2971,9 @@ impl Search<'_> {
                     b.load(g, now, soft);
                     if g.advance_motion(t, room) {
                         if t > end {
-                            g.slam(None);
+                            if probe.is_none() {
+                                g.slam(None);
+                            }
                             if self
                                 .possible
                                 .contains(&(b.held, output_key(&g.game.active(), g.spin)))
@@ -2149,23 +2999,67 @@ impl Search<'_> {
             _ => end,
         };
         let sweep = earliest < end;
-        let charge = matches!(pass, Pass::Charged { .. } | Pass::Sample(_));
+        let graph = match pass {
+            Pass::Climb(s, _) | Pass::Sample(s) | Pass::Exact(s, _) => Some(s.graph),
+            Pass::Unlock(graph) => Some(graph),
+            Pass::Opening | Pass::Charged { .. } => None,
+        };
+        let charge = matches!(
+            pass,
+            Pass::Charged { .. } | Pass::Unlock(_) | Pass::Climb(..) | Pass::Sample(_)
+        );
+        let tune_square = matches!(pass, Pass::Sample(_))
+            && root.body.pose.piece == crate::Piece::O
+            && reverse::Graph::high_stack(self.initial);
         let mut target_count = self.possible.len();
         let mut pending_work = 0;
         let maps = [const { std::cell::OnceCell::new() }; 2];
         let start = self.initial.now;
         let last = ((end - start).ticks() / 5) as usize;
+        // An overcharged launch may spend a spare beat finding a
+        // new low. Earn kick immunity before that detour as well.
+        let tight_launch = matches!(pass, Pass::Climb(_, paths)
+            if paths[0].beats == last
+                || self.initial.gravity < 10. && root.body.total < 31 && root.body.turns > 30)
+            && root.body.phase() > 0.100002;
         let safe = usize::from(root.body.safe);
-        let unlock_probe = matches!(pass, Pass::Sample(_)) && safe > 1 && safe == last;
+        let unlock_probe = charge && safe > 1 && safe == last;
         let mut held_only = unlock_probe && self.possible.iter().all(|&(held, _)| held);
+        let swap = self
+            .swap
+            .filter(|_| !unlock_probe || self.possible.iter().any(|&(held, _)| held));
         let charge_at_launch = safe <= last && (sweep || root.body.turns > 30);
+        // No tap can recreate an airborne Spin or a non-T Full Spin.
+        let inherited = root.body.spin != Spin::None
+            && self.possible.len() == 1
+            && self
+                .possible
+                .contains(&(root.body.held, output_key(&root.body.pose, root.body.spin)))
+            && (root.body.spin == Spin::Full && root.body.pose.piece != crate::Piece::T
+                || !self.initial.is_grounded());
+        let access = match pass {
+            Pass::Exact(s, _) if last >= 2 && reverse::Graph::high_stack(self.initial) => Some((
+                s.phase_access(last),
+                (last <= 10).then(|| s.timed_approach(last)),
+            )),
+            _ => None,
+        };
         // In a multi-cut sweep the agenda is ordered by the earliest
         // possible finish. The visit key still uses the actual clock.
         let rank = |b: Body, here, bound| match pass {
-            Pass::Opening => Some(here),
+            _ if access.as_ref().is_some_and(|(allowed, timed)| {
+                !allowed(b, here) || timed.as_ref().is_some_and(|test| !test(b, here))
+            }) =>
+            {
+                None
+            }
+            _ if inherited && (b.pose != root.body.pose || b.spin != root.body.spin) => None,
+            Pass::Opening | Pass::Unlock(_) => Some(here),
             Pass::Charged { held } => (b.held == held).then_some(here),
             Pass::Exact(s, _) if sweep => s.earliest(b, here, bound),
-            Pass::Sample(s) | Pass::Exact(s, _) => s.allows(b, here, last).then_some(here),
+            Pass::Climb(s, _) | Pass::Sample(s) | Pass::Exact(s, _) => {
+                s.allows(b, here, last).then_some(here)
+            }
         };
         // Before the first successful fall, taps translate by whole rows
         // or restart at a known phase. In a constant, microcell-aligned
@@ -2185,6 +3079,37 @@ impl Search<'_> {
                 height_mask <<= 24;
             }
         }
+        let natural_sample = matches!(pass, Pass::Sample(_))
+            && last < safe
+            && self.initial.timing.sdf != 41
+            && !self.initial.is_20g(true);
+        // Below .1, and at an integer, a later kick can still
+        // advance the phase even after reaching maximum speed.
+        let keep_kick = natural_sample && self.initial.falling_y.fract() < 0.1;
+        let sdf = f64::from(self.initial.handling.sdf);
+        let soft_step = |g: f64| (g / 10.).max(0.05) * sdf;
+        // Spend the first wait just above a new low so a second,
+        // fully charged wait can still use the original lock timer.
+        let opening_cap = if natural_sample
+            && root.body.resets + 1 >= super::MAX_LOCK_RESETS
+            && !root.body.timer_cold(last)
+        {
+            root.body.coast_cap(soft_step(self.initial.gravity))
+        } else if let Pass::Sample(slice) = pass
+            && safe > 1
+            && last > safe
+            && f64::from(root.body.low)
+                + (soft_step(self.initial.gravity) + 1.65) * f64::from(root.body.safe)
+                < f64::from(root.body.pose.y)
+            && !self.initial.is_20g(true)
+        {
+            // A partial charge above the record can enter a different
+            // row at unlock, then take the full burst on the way in.
+            let half = 30 + (63 - 30) / 2 + root.body.turns % 2;
+            Some(slice.opening_limit().map_or(half, |cap| cap.min(half)))
+        } else {
+            None
+        };
         let mut layers = Vec::with_capacity(last + 1);
         let mut queues = Vec::with_capacity(last + 1);
         let mut gravity = self.initial.gravity;
@@ -2198,35 +3123,76 @@ impl Search<'_> {
             } else {
                 match pass {
                     Pass::Opening => Visits::Opening(vec![(u8::MAX, u8::MAX); PHASE_SLOTS * 2]),
-                    Pass::Charged { .. } => Visits::Charged(vec![0; POSE_SLOTS]),
+                    Pass::Climb(s, paths) if gravity >= 10. => Visits::Brake {
+                        graph: s.graph,
+                        paths,
+                        left: last - i,
+                        fall: gravity / 10.,
+                        seen: vec![[(u8::MAX, u8::MAX); 20]; s.graph.len()],
+                    },
+                    Pass::Climb(s, paths) => Visits::Climb {
+                        graph: s.graph,
+                        paths,
+                        left: last - i,
+                        // A charge surplus can hit 63 before kick immunity.
+                        // Keep a phase that reaches row two at full speed.
+                        high: if i > 0 && root.body.turns > root.body.total + 32 {
+                            (2. - reverse::flight(t.ticks(), gravity, 1)(63)).max(0.100002)
+                        } else if tight_launch {
+                            0.100002
+                        } else {
+                            1.
+                        },
+                        seen: vec![[0; 5]; s.graph.len()],
+                    },
+                    Pass::Charged { .. } | Pass::Unlock(_) => Visits::Charged(vec![0; POSE_SLOTS]),
+                    // With one wait before hard drop the cheapest raw
+                    // probe needs only one ordinary and one full launch.
+                    Pass::Sample(_) if last == 1 && safe == 1 && !root.body.regular() => {
+                        Visits::Charged(vec![0; POSE_SLOTS])
+                    }
                     // If the last wait can only lock naturally, the
                     // same pressure dominance works in both passes.
-                    Pass::Sample(_) if i + 1 < last || safe <= last => Visits::Sample {
+                    Pass::Sample(s) if i + 1 < last || safe <= last => Visits::Sample {
                         seen: Rows::default(),
-                        cut: if safe <= 1 {
+                        cut: if reverse::Graph::high_stack(self.initial) {
+                            SampleCut::High {
+                                graph: s.graph,
+                                low: root.body.low,
+                                best: vec![[(false, i8::MIN); 32]; s.graph.len()],
+                            }
+                        } else if safe <= 1 {
                             SampleCut::Open
                         } else if unlock_probe {
                             SampleCut::Unlock
                         } else if safe > last {
-                            SampleCut::Natural(last - i)
+                            // Split the boosted rates at the next whole
+                            // probe. A faster arrival can miss an aperture.
+                            let base = if self.initial.timing.sdf == 41 {
+                                40.
+                            } else {
+                                soft_step(gravity)
+                            };
+                            let split = 30 + ((1. - base.fract()) * 20.).round() as u8;
+                            SampleCut::Natural {
+                                left: last - i,
+                                split,
+                            }
                         } else {
                             SampleCut::AfterUnlock
                         },
-                        // If the first cut is compulsory, tune the launch
-                        // before a new low costs us the old lock timer.
-                        opening_soft: (i == 0
-                            && start.ticks() % 50 == 45
-                            && self.initial.timing.sdf != 41
-                            && root.body.resets + 1 >= super::MAX_LOCK_RESETS
-                            && f64::from_bits(root.body.locking) > super::LOCK_DELAY_FRAMES - 1.)
-                            .then(|| {
-                                (gravity / 10.).max(0.05) * f64::from(self.initial.handling.sdf)
-                            }),
+                        opening_cap: if i == 0 { opening_cap } else { None },
                     },
                     Pass::Exact(s, _) | Pass::Sample(s) => Visits::Exact {
                         seen: Rows::default(),
                         min_resets: Rows::default(),
                         height_mask,
+                        remaining: last - i,
+                        batch: !sweep
+                            && matches!(pass, Pass::Exact(..))
+                            && (i + 1 < last || safe <= last),
+                        instant: self.initial.handling.instant(gravity, true),
+                        sample_raw: matches!(pass, Pass::Sample(_)),
                         graph: s.graph,
                         last_wait: (i + 1 == last && root.body.safe > 1)
                             .then(|| vec![smallvec::SmallVec::new(); s.graph.len()]),
@@ -2241,33 +3207,89 @@ impl Search<'_> {
         } else {
             0
         };
-        if matches!(pass, Pass::Exact(..)) && !self.frontier.is_empty() {
-            // Only materialize the final link after the reverse gate
-            // and this pass's visit index have accepted the arrival.
-            for &(body, via) in &self.frontier {
-                let here = ((via.at - start).ticks() / 5) as usize;
-                // Prefix arrivals are chronological and still have at
-                // least one safety step, so they need another wait.
-                if here >= last {
+        // With kick resets spent, the boundary frontier already has
+        // every partial charge on the first beat. Sample those phases
+        // before merging launch speeds. Otherwise try the .1 kick first.
+        let sample_launch =
+            matches!(pass, Pass::Sample(..)) && unlock_probe && root.body.total > 30;
+        let mut arrivals = 0..0;
+        // Hold erases the original pose and counters. One-beat idle
+        // waits give the least safety left at every swap time. At
+        // unlock, swapping and hard dropping can share the last cut.
+        let mut idle = !sweep && matches!(pass, Pass::Sample(s) | Pass::Exact(s, _) if s.need_hold);
+        if idle {
+            let mark = self.links.len();
+            let last_swap = last - usize::from(last < safe);
+            let mut node = root;
+            let g = &mut self.scratch;
+            node.body.load(g, start, false);
+            for i in 1..=last_swap {
+                g.gravity = layers[i - 1].1;
+                let at = layers[i].0;
+                if g.advance_motion(at, None) {
+                    // A different approach could survive until Hold.
+                    self.links.truncate(mark);
+                    for q in &mut queues[1..i] {
+                        q.clear();
+                    }
+                    idle = false;
                     break;
                 }
-                if let Some(bucket) = rank(body, here, cursor)
-                    && layers[here]
-                        .2
-                        .insert(body, via, &mut self.links, &mut queues, || Some(bucket))
-                    && !sweep
-                {
-                    cursor = cursor.max(here);
-                }
+                self.links
+                    .push(Link::new(node.link, at, Action::Wait { soft: false }));
+                node = Node {
+                    body: Body::read(g, false),
+                    link: self.links.len() - 1,
+                };
+                queues[i].push_back((node, 0));
             }
+            if idle {
+                cursor = last_swap;
+            }
+        }
+        if idle {
+            queues[0].push_back((root, 0));
+        } else if !self.frontier.is_empty() && (matches!(pass, Pass::Exact(..)) || sample_launch) {
+            // A prefix always retains at least one safety step.
+            arrivals.end = self.frontier.partition_point(|(_, via)| {
+                via.at < end && (!sample_launch || (via.at - start).ticks() <= 5)
+            });
         } else {
-            queues[cursor].push_back(root);
-            let _ = layers[0].2.admit_ranked(root.body, || Some(cursor));
+            queues[cursor].push_back((root, 0));
+            let _ = layers[0].2.admit_ranked(root.body, &mut 0, || Some(cursor));
         }
         let mut forced = None;
-        let mut flight = FreeFlight::default();
+        let gate = std::cell::OnceCell::new();
+        let depth = last.min(3);
+        let approach = crate::movegen::timed::Clock {
+            now: layers[last - depth].0,
+            gravity: layers[last - depth].1,
+        };
+        let preflight = self.links.len() + graph.map_or(0, reverse::Graph::len);
+        let mut flights = [FreeFlight::default(); 10];
         let mut refined: Option<reverse::Slice<'_>> = None;
         while cursor <= last {
+            // A fixed cut may process one seed at a time. Let the short
+            // launch reserve its other charges before enqueuing them.
+            if !arrivals.is_empty()
+                && (sweep || sample_launch || cursor == 0 && queues[0].is_empty())
+            {
+                for i in arrivals.by_ref() {
+                    let (body, via) = self.frontier[i];
+                    let here = ((via.at - start).ticks() / 5) as usize;
+                    if let Some(bucket) = rank(body, here, cursor)
+                        && layers[here]
+                            .2
+                            .insert(body, via, 0, &mut self.links, &mut queues, || Some(bucket))
+                        && !sweep
+                    {
+                        cursor = cursor.max(here);
+                        if !sample_launch {
+                            break;
+                        }
+                    }
+                }
+            }
             // A single uncut wait can span several earlier input times.
             // Commit it only once every cheaper bucket is exhausted.
             if let Some((at, p, spin, held, link)) = forced
@@ -2278,12 +3300,15 @@ impl Search<'_> {
             }
             // Witness passes prefer short tap sequences, even when they
             // use the exact pressure table for the last wait.
-            let node = if matches!(pass, Pass::Opening | Pass::Sample(_)) {
+            let node = if matches!(
+                pass,
+                Pass::Opening | Pass::Climb(..) | Pass::Sample(_) | Pass::Unlock(_)
+            ) {
                 queues[cursor].pop_front()
             } else {
                 queues[cursor].pop_back()
             };
-            let Some(node) = node else {
+            let Some((mut node, mut lanes)) = node else {
                 if sweep {
                     cursor += 1;
                     // Within the same finish bound try the shortest suffix
@@ -2291,7 +3316,7 @@ impl Search<'_> {
                     if charge_at_launch && let Some(bucket) = queues.get_mut(cursor) {
                         bucket
                             .make_contiguous()
-                            .sort_unstable_by_key(|n| self.links[n.link].at);
+                            .sort_unstable_by_key(|(n, _)| self.links[n.link].at);
                     }
                 } else if cursor > 0 {
                     cursor -= 1;
@@ -2321,20 +3346,37 @@ impl Search<'_> {
             let (now, gravity, visits, swaps) = &mut layers[here];
             let now = *now;
             self.scratch.gravity = *gravity;
-            let local;
-            let controls = match pass {
-                Pass::Sample(s) | Pass::Exact(s, _) => s.graph.controls(node.body),
-                Pass::Opening | Pass::Charged { .. } => {
-                    let board = self.initial.game.board();
-                    let pose = node.body.pose;
-                    let map = maps[node.body.held as usize]
-                        .get_or_init(|| CollisionMap::new(board, pose.piece));
-                    local = reverse::Controls::new(board, map, pose, pose.y);
-                    Some(&local)
-                }
+            let probe = if graph.is_some() {
+                self.probe(node.body, graph)
+            } else {
+                let board = self.initial.game.board();
+                let pose = node.body.pose;
+                let map = maps[node.body.held as usize]
+                    .get_or_init(|| CollisionMap::new(board, pose.piece));
+                Some(Probe::clear(reverse::Controls::new(
+                    board, map, pose, pose.y,
+                )))
             };
-            let room = controls.map(|c| c.clearance);
+            let room = probe.as_ref().map(Probe::drop_rows);
             let last_wait = here + 1 == last && node.body.safe > 1;
+            if (2..=depth).contains(&(last - here))
+                && !sweep
+                && self.links.len() > preflight
+                && let Pass::Exact(s, _) = pass
+            {
+                let allowed =
+                    gate.get_or_init(|| s.approach_masks(approach, depth))(node.body, last - here);
+                if lanes == 0 || node.body.by_total() {
+                    if allowed & (1 << node.body.turns) == 0 {
+                        continue;
+                    }
+                } else {
+                    lanes &= allowed;
+                    if lanes == 0 {
+                        continue;
+                    }
+                }
+            }
             if now >= earliest && node.body.safe == 0 {
                 self.drop(now, node, room);
                 if self.possible.is_empty() || sweep && self.possible.len() != target_count {
@@ -2343,23 +3385,23 @@ impl Search<'_> {
             } else if self.possible.len() != target_count {
                 match pass {
                     Pass::Exact(s, _) if !last_wait => {
-                        // Once hard drop opens, let the next window rebuild
-                        // its suffix just once, after the terminal taps drain.
-                        if last >= safe {
-                            return end;
-                        }
-                        // The old labels still cover the remaining goals.
-                        // Batch hits until we've popped one earlier-layer
-                        // node per goal; last-wait nodes have their own gate.
+                        // Batch terminal hits while the old labels
+                        // still pay. Only rebuild in the short safety
+                        // window; a later cut returns to the scheduler.
                         pending_work += 1;
                         if pending_work >= self.possible.len() {
-                            let mut remaining = s.graph.slice(self.initial, &self.possible, end);
+                            if last >= safe {
+                                return end;
+                            }
+                            let mut remaining =
+                                s.graph.slice(self.initial, &self.possible, end, end);
                             remaining.through(last);
                             refined = Some(remaining);
                             target_count = self.possible.len();
                             pending_work = 0;
                         }
                     }
+                    Pass::Climb(..) => return end,
                     Pass::Sample(_) if root.body.safe <= 1 && self.possible.len() == 1 => {
                         return end;
                     }
@@ -2381,39 +3423,238 @@ impl Search<'_> {
             // same timestamp cannot change the replacement.
             let must_hold = !node.body.held
                 && match pass {
-                    Pass::Opening => false,
+                    Pass::Opening | Pass::Climb(..) | Pass::Unlock(_) => false,
                     Pass::Charged { held } => held,
-                    Pass::Sample(s) | Pass::Exact(s, _) => s.hold_only[last - here],
+                    Pass::Sample(s) | Pass::Exact(s, _) => idle || s.hold_only[last - here],
                 };
+            let steps = probe.and_then(|p| p.steps);
+            let moves = probe.as_ref().map(|p| &p.controls);
+            // After the last reset a reversible pair that preserves Spin
+            // can add two turns without changing the height or delay.
+            // Until kick immunity, both turns must be in place.
+            let b = node.body;
+            if lanes == 0
+                && !must_hold
+                && b.resets == super::MAX_LOCK_RESETS
+                && let Visits::Exact {
+                    batch: true,
+                    seen,
+                    graph,
+                    height_mask,
+                    remaining,
+                    ..
+                } = visits
+                && (b.lane() + 2 <= b.last_lane() || b.total == 31 && b.turns == 62)
+                && let Some(c) = moves
+                && graph.index_of(b).is_some()
+                && let Some([out, back]) = graph.round_trip(b, c, b.total == 31)
+                && back.spin == b.spin
+            {
+                let mut key = b.key();
+                if b.locking != 0 && b.timer_cold(*remaining) {
+                    key.locking = 0;
+                }
+                let (key, first) = key.arrival(*height_mask, b.resets);
+                let slot = seen.entry(key).or_default();
+                let pairs = 0x5555_5555_5555_5555u64 << first;
+                // Saturation at 63 makes the final lane reachable from
+                // either parity. Before that, keep just whole pairs.
+                let reachable = if b.total == 31 {
+                    pairs | (1 << 63)
+                } else {
+                    pairs & (u64::MAX >> (63 - b.last_lane()))
+                };
+                let new = reachable & !*slot;
+                if new != 0 {
+                    *slot |= new;
+                    lanes = new | (1 << first);
+                    let pair = [
+                        rotation_key(b.pose.rot, out.state.rot),
+                        rotation_key(out.state.rot, b.pose.rot),
+                    ];
+                    self.links
+                        .push(Link::new(node.link, now, Action::Charge(pair, 0)));
+                    node.link = self.links.len() - 1;
+                }
+            }
+            if lanes != 0
+                && !b.by_total()
+                && let Pass::Exact(s, _) = pass
+                && let Some(i) = s.graph.vertex_of(b)
+            {
+                let filter = refined.as_ref().unwrap_or(s);
+                let Some(cap) = filter.limit(i, last - here) else {
+                    continue;
+                };
+                lanes &= u64::MAX >> (63 - cap);
+                if here + 1 == last {
+                    lanes &= filter.last_mask(i, b);
+                }
+                if lanes == 0 {
+                    continue;
+                }
+            }
+            // A tight climb follows the shortest tap chain to the
+            // next fall. Leave detours open when it needs a new low.
+            let guide = |b| match pass {
+                Pass::Climb(s, paths) if here < last => Some(paths[s.graph.index_of(b)?]),
+                _ => None,
+            };
+            let climb = guide(node.body);
+            let tight = climb.filter(|p| p.beats == last - here);
+            let direct = tight.filter(|path| {
+                // A lowered kick can leave the guide immediately. A
+                // blocked slam can force a detour before charging.
+                let detour = if b.total <= 30 {
+                    f64::from_bits(b.y).fract() == 0.
+                } else {
+                    b.turns <= 30 && (!b.regular() || *gravity < 10. && b.phase() < 0.0000015)
+                };
+                path.fits(b) && !detour
+            });
             let mut push = |body: Body, action| {
+                if let Some(path) = direct
+                    && !matches!(action, Action::Charge(..))
+                    && guide(body).is_none_or(|next| !path.advances(next, body.turns))
+                {
+                    return;
+                }
                 if must_hold && !body.held {
                     return;
                 }
-                visits.insert(
-                    body,
-                    Link {
-                        at: now,
-                        parent: node.link,
-                        action,
-                    },
-                    &mut self.links,
-                    &mut queues,
-                    || rank(body, here, cursor),
-                );
+                // A same-cut slam to a record low drops the boost but
+                // keeps the number of turns available for kick resets.
+                let via = Link::new(node.link, now, action);
+                let mut emit = |next, extra| {
+                    visits.insert(
+                        next,
+                        Link { extra, ..via },
+                        0,
+                        &mut self.links,
+                        &mut queues,
+                        || rank(next, here, cursor),
+                    );
+                };
+                if lanes != 0 && b.total < 31 && body.resets == 0 && body.held == b.held {
+                    for lane in set_lanes(lanes) {
+                        let extra = lane - b.lane();
+                        emit(
+                            Body {
+                                total: body.total + extra,
+                                ..body
+                            },
+                            extra,
+                        );
+                    }
+                    return;
+                }
+                let mut speeds = if lanes == 0 || body.resets != super::MAX_LOCK_RESETS {
+                    0
+                } else if b.total < 31 && body.total != b.total {
+                    // The turn hitting the next cap is still a tap
+                    // in the old phase. Split off its successor.
+                    let end = b.last_lane();
+                    if lanes & (1 << end) != 0 {
+                        let extra = end - b.lane();
+                        emit(
+                            Body {
+                                total: body.total + extra,
+                                turns: (body.turns + extra).min(63),
+                                ..body
+                            },
+                            extra,
+                        );
+                    }
+                    let rest = (lanes & ((1 << end) - 1)) << 1;
+                    if rest == 0 {
+                        return;
+                    }
+                    rest
+                } else if body.turns != b.turns {
+                    (lanes << 1) | (lanes & (1 << 63))
+                } else {
+                    lanes
+                };
+                let mut test = body;
+                if speeds != 0
+                    && !b.by_total()
+                    && here + 1 == last
+                    && let Pass::Exact(s, _) = pass
+                    && let Some(i) = s.graph.vertex_of(body)
+                {
+                    speeds &= s.last_mask(i, body);
+                    if speeds == 0 {
+                        return;
+                    }
+                    test.turns = speeds.trailing_zeros() as u8;
+                    if body.total < 31 {
+                        test.total += test.turns - body.turns;
+                    }
+                }
+                if visits.insert(body, via, speeds, &mut self.links, &mut queues, || {
+                    rank(test, here, cursor)
+                }) && direct.is_some()
+                    && !matches!(action, Action::Charge(..))
+                {
+                    // Follow the tap chain to the opening before trying
+                    // every charging site along it.
+                    queues[here].rotate_right(1);
+                }
             };
             // Try full speed early in a sweep or an already accelerated
             // flight. On the last natural-lock cut this arrival can also
             // subsume many shorter turn sequences.
             let burst = matches!(pass, Pass::Exact(..))
-                && (last_wait || charge_at_launch && here == 0)
-                && node.body.regular();
-            let cycle = if (charge || burst) && !must_hold && here < last && node.body.turns < 63 {
+                && (last_wait || charge_at_launch && here == 0 && node.body.regular());
+            // Soft drop may skip an airborne exit before natural lock.
+            // Also try a half charge and the natural rate in that shaft.
+            let shaft = natural_sample
+                && here + 2 == last
+                && room.is_some_and(|r| r >= 3 && f64::from(r) <= soft_step(*gravity));
+            let turns = if !(charge || burst) || lanes != 0 || must_hold || here == last {
+                None
+            } else if let Some(path) = climb {
+                path.charge(b, *gravity, last - here, tight_launch || here > 0)
+            } else if b.turns == 63 {
+                None
+            } else {
+                let partial = if let Pass::Sample(s) = pass
+                    && safe > 1
+                    && let Some(cap @ 31..=62) = s.turn_limit(b, last - here)
+                {
+                    Some(cap)
+                } else if tune_square && b.turns <= 30 && *gravity < 20. {
+                    // O can add single turns up to the next boundary.
+                    let phase = f64::from_bits(b.y).fract() + *gravity / 10.;
+                    Some(30 + (((phase + 1.65).floor() - phase) * 20.) as u8)
+                } else if here == 0 {
+                    opening_cap
+                } else {
+                    shaft.then_some(30 + (63 - 30) / 2)
+                };
+                Some(
+                    if let Some(speed) = partial
+                        && b.turns + 2 <= speed
+                    {
+                        (speed - b.turns) & !1
+                    } else {
+                        (63 - b.turns)
+                            .max(if keep_kick { 0 } else { 31 - b.total })
+                            .max(super::MAX_LOCK_RESETS - b.resets)
+                            .next_multiple_of(2)
+                    },
+                )
+            };
+            let cycle = turns.and_then(|turns| {
                 let g = &mut self.scratch;
-                let b = node.body;
                 b.load(g, now, false);
-                let pair = match (controls, &pass) {
-                    (Some(c), Pass::Sample(s) | Pass::Exact(s, _)) => {
-                        s.graph.round_trip(b, c, charge).map(|[out, back]| {
+                // At an integer height the kick row can change within
+                // the pair. Only the in-place test is then repeatable.
+                let kick =
+                    charge && super::kick_row(b.pose, g.falling_y, g.total_rotations) == b.pose.y;
+                let pair = match (moves, graph) {
+                    (Some(c), Some(graph)) if graph.index_of(b).is_some() => {
+                        graph.round_trip(b, c, kick).map(|[out, back]| {
                             g.turn_motion(out);
                             g.turn_motion(back);
                             [
@@ -2422,37 +3663,21 @@ impl Search<'_> {
                             ]
                         })
                     }
-                    _ => {
-                        // An integer kick changes its own test row. Only
-                        // the in-place pair is repeatable on both phases.
-                        let kick = charge
-                            && super::kick_row(b.pose, g.falling_y, g.total_rotations) == b.pose.y;
-                        crate::movegen::timed::charge_pair(
-                            |p| g.game.board().collides_active(p),
-                            b.pose,
-                            kick,
-                        )
-                        .map(|(rot, pair)| {
-                            g.rotate_to(rot, None);
-                            g.rotate_to(b.pose.rot, None);
-                            pair
-                        })
-                    }
-                };
-                pair.map(|keys| {
-                    // The first pair fixed phase, Spin and the delay.
-                    // A restored piece may be partway to any of the
-                    // three caps. Stop as soon as all three are full.
-                    let turns = (63 - b.turns)
-                        .max(31 - b.total)
-                        .max(super::MAX_LOCK_RESETS - b.resets)
-                        .next_multiple_of(2);
-                    g.count_turns(turns - 2);
-                    (Body::read(g, b.held), Action::Charge(keys, turns))
-                })
-            } else {
-                None
-            };
+                    _ => crate::movegen::timed::charge_pair(
+                        |p| g.game.board().collides_active(p),
+                        b.pose,
+                        kick,
+                    )
+                    .map(|(rot, pair)| {
+                        g.rotate_to(rot, None);
+                        g.rotate_to(b.pose.rot, None);
+                        pair
+                    }),
+                }?;
+                // The first pair fixes phase, Spin and delay.
+                g.count_turns(turns - 2);
+                Some((Body::read(g, b.held), Action::Charge(pair, turns)))
+            });
             // The full-speed probe can do its taps after charging here.
             // The exact pass still explores all intermediate counts.
             if cycle.is_none() || !matches!(pass, Pass::Charged { .. }) {
@@ -2461,11 +3686,11 @@ impl Search<'_> {
                 // offered by the first unheld node, at no later rank.
                 let swap = if !node.body.held && *swaps & (1 << node.body.safe) == 0 {
                     *swaps |= 1 << node.body.safe;
-                    self.swap
+                    swap
                 } else {
                     None
                 };
-                immediate(&mut self.scratch, now, node.body, swap, controls, &mut push);
+                immediate(&mut self.scratch, now, node.body, swap, moves, &mut push);
             }
             if must_hold || here == last {
                 continue;
@@ -2473,9 +3698,12 @@ impl Search<'_> {
             if let Some((charged, action)) = cycle {
                 push(charged, action);
             }
+            if tight.is_some_and(|p| p.taps != 0) {
+                continue;
+            }
             // On support the next wait would force this very lock.
             // With hard drop available it was already possible now.
-            if room == Some(0) && node.body.safe == 0 && node.body.resets == super::MAX_LOCK_RESETS
+            if steps == Some(0) && node.body.safe == 0 && node.body.resets == super::MAX_LOCK_RESETS
             {
                 continue;
             }
@@ -2492,13 +3720,17 @@ impl Search<'_> {
                 && room.is_some_and(|r| r > 0)
                 && (node.body.turns <= 30
                     || f64::from_bits(node.body.locking) <= super::LOCK_DELAY_FRAMES - 1.);
-            let (until, drops): (_, &[bool]) = if matches!(pass, Pass::Charged { .. })
+            let (until, drops): (_, &[bool]) = if climb.is_some() {
+                // Try the airborne phase before falling to support.
+                (now + crate::Duration::from_subframes(1), &[false, true])
+            } else if matches!(pass, Pass::Charged { .. })
                 || unlock_probe
                 || matches!(pass, Pass::Sample(_)) && root.body.safe > 1 && fresh
             {
                 // An instant shift or an infinite soft drop can close
                 // the shaft. Also sample an airborne approach there.
                 let choices: &[bool] = if self.initial.timing.sdf == 41
+                    || shaft
                     || self.scratch.is_20g(true)
                     || usize::from(root.body.safe) == last
                 {
@@ -2528,53 +3760,95 @@ impl Search<'_> {
                         break;
                     }
                 }
+                let flight = &mut flights[next - here - 1];
+                // On a lifetime row all lanes already fly at full speed.
+                let speeds = if lanes == 0 || b.by_total() {
+                    1 << b.turns
+                } else {
+                    lanes
+                };
                 for &soft in drops {
-                    let via = Link {
-                        parent: node.link,
-                        at: t,
-                        action: Action::Wait { soft },
-                    };
-                    let g = &mut self.scratch;
-                    let Some(child) = flight.advance(g, node.body, room, now, t, soft) else {
-                        // In a known clear column natural locking reaches
-                        // the same support as a hard drop. A row crossing
-                        // can still erase Spin, producing a distinct exit.
-                        if room.is_some() {
-                            if node.body.safe == 0 && g.spin == node.body.spin {
-                                continue;
-                            }
-                        } else {
-                            g.slam(None);
-                        }
-                        let p = g.game.active();
-                        let s = g.spin;
-                        let key = (node.body.held, output_key(&p, s));
-                        if self.possible.contains(&key) {
-                            self.links.push(via);
-                            let link = self.links.len() - 1;
-                            if sweep {
-                                if forced.is_none_or(|(at, ..)| t < at) {
-                                    forced = Some((t, p, s, node.body.held, link));
+                    for turns in set_lanes(speeds) {
+                        let extra = (turns - b.turns).next_multiple_of(2);
+                        let via = Link {
+                            extra,
+                            parent: node.link,
+                            at: t,
+                            action: Action::Wait { soft },
+                        };
+                        let g = &mut self.scratch;
+                        let total = (b.total + extra).min(31);
+                        let Some(child) =
+                            flight.advance(g, Body { turns, total, ..b }, steps, now, t, soft)
+                        else {
+                            // In a known clear column natural locking reaches
+                            // the same support as a hard drop. A row crossing
+                            // can still erase Spin, producing a distinct exit.
+                            if room.is_some() {
+                                if node.body.safe == 0 && g.spin == node.body.spin {
+                                    break;
                                 }
                             } else {
-                                self.record(p, s, node.body.held, link, false);
-                                if self.possible.is_empty() {
-                                    return t;
+                                g.slam(None);
+                            }
+                            let p = g.game.active();
+                            let s = g.spin;
+                            let key = (node.body.held, output_key(&p, s));
+                            if self.possible.contains(&key) {
+                                self.links.push(via);
+                                let link = self.links.len() - 1;
+                                if sweep {
+                                    if forced.is_none_or(|(at, ..)| t < at) {
+                                        forced = Some((t, p, s, node.body.held, link));
+                                    }
+                                } else {
+                                    self.record(p, s, node.body.held, link, false);
+                                    if self.possible.is_empty() {
+                                        return t;
+                                    }
                                 }
                             }
+                            // Every faster charge meets the same blocked
+                            // probe, after the same successful whole steps.
+                            break;
+                        };
+                        // Unlike same-time taps, many waits leave the search
+                        // cone. Reject them before probing the next table.
+                        if !natural_only && let Some(bucket) = rank(child, next, cursor) {
+                            let totals = if b.by_total() { lanes } else { 0 };
+                            let visits = &mut layers[next].2;
+                            if totals != 0
+                                && (child.resets == 0
+                                    || !matches!(visits, Visits::Exact { batch: true, .. }))
+                            {
+                                for total in set_lanes(totals) {
+                                    let via = Link {
+                                        extra: total - b.total,
+                                        ..via
+                                    };
+                                    if visits.insert(
+                                        Body { total, ..child },
+                                        via,
+                                        0,
+                                        &mut self.links,
+                                        &mut queues,
+                                        || Some(bucket),
+                                    ) {
+                                        cursor = next;
+                                    }
+                                }
+                            } else if visits.insert(
+                                child,
+                                via,
+                                totals,
+                                &mut self.links,
+                                &mut queues,
+                                || Some(bucket),
+                            ) && !sweep
+                            {
+                                cursor = next;
+                            }
                         }
-                        continue;
-                    };
-                    // Unlike same-time taps, many waits leave the search
-                    // cone. Reject them before probing the next table.
-                    if !natural_only
-                        && let Some(bucket) = rank(child, next, cursor)
-                        && layers[next]
-                            .2
-                            .insert(child, via, &mut self.links, &mut queues, || Some(bucket))
-                        && !sweep
-                    {
-                        cursor = next;
                     }
                 }
             }
@@ -2594,46 +3868,250 @@ impl Search<'_> {
         self.record(pose, node.body.spin, node.body.held, node.link, true);
     }
 
-    // For a hard drop at the current cut, counters are unobservable. Only
-    // this terminal projection merges different physical approaches.
-    fn instant(&mut self, now: Time, root: Node) {
+    fn instant(
+        &mut self,
+        root: Node,
+        graph: Option<&reverse::Graph>,
+        launches: Option<(&mut Pending, &[u8])>,
+    ) {
         if root.body.safe != 0 {
             return;
         }
-        let mut seen = Projection::new();
-        seen.insert(root.body);
-        let mut queue = vec![root];
         let mark = self.links.len();
+        let now = self.links[root.link].at;
+        let size = launches.as_ref().map_or(0, |(_, rows)| rows.len());
+        let mut closure = TapClosure {
+            graph,
+            seen: Projection::new(),
+            low: if launches.is_some() {
+                root.body.low
+            } else {
+                i8::MIN
+            },
+            released: NodeSet::new(),
+            raw: vec![(0, 0); size],
+        };
+        // With the lock budget spent, the last charge short of a full
+        // row may need the .1 kick rather than a rounded whole drop.
+        if launches.is_some()
+            && root.body.total < 31
+            && root.body.resets == super::MAX_LOCK_RESETS
+            && reverse::minimum_probe(self.initial.gravity, root.body.turns) < 1.
+        {
+            closure.seen.near = Some(NodeSet::new());
+        }
+        closure.insert(root.body);
+        self.links.reserve(size);
+        let mut starts = Vec::with_capacity(size);
+        starts.push(root);
+        self.close_drops(now, &mut closure, &mut starts, false);
+        if let (Some(graph), Some((pending, rows))) = (graph, launches) {
+            // Keep the real tap links for the next flight. Only a lock
+            // on its first priced beat can settle a future target here.
+            let mut clock = self.initial.clock();
+            let last = pending.keys().next_back().copied().unwrap_or(0);
+            let mut arrivals = Vec::new();
+            for beat in 1..=last {
+                if let Some(keys) = pending.get(&beat) {
+                    self.possible
+                        .extend(keys.iter().copied().filter(|k| !self.locks.contains_key(k)));
+                }
+                if beat == last && self.possible.is_empty() {
+                    break;
+                }
+                let now = clock.now;
+                let step = reverse::flight(now.ticks(), clock.gravity, 1);
+                clock.advance(1);
+                let end = clock.now;
+                let mut flight = FreeFlight::default();
+                arrivals.clear();
+                for &Node { body: b, link } in &starts {
+                    let mut row = rows[graph.index_of(b).unwrap()];
+                    // A new low can reopen a one-row exit that was too
+                    // narrow on this vertex's first priced approach.
+                    if row == 0 && beat > 1 && b.low < root.body.low && b.turns < root.body.turns {
+                        row = 1;
+                    }
+                    // Try nonintegral departures first. At the ceiling,
+                    // an integral kick test can select a different row
+                    // in the client. Exact still considers every launch.
+                    if row == 0 || f64::from_bits(b.y).fract() == 0. {
+                        continue;
+                    }
+                    let probe = self.probe(b, Some(graph));
+                    let steps = probe.and_then(|p| p.steps);
+                    let mut reached = false;
+                    for soft in [false, true] {
+                        if let Some(body) =
+                            flight.advance(&mut self.scratch, b, steps, now, end, soft)
+                            && closure.insert(body)
+                        {
+                            reached |= b.pose.y - body.pose.y == row as i8;
+                            arrivals.push(Node {
+                                body,
+                                link: self.links.len(),
+                            });
+                            self.links.push(Link::new(link, end, Action::Wait { soft }));
+                        }
+                    }
+                    // An uncharged flight can reach a new pose but miss
+                    // the opening. Try the fastest pair that stops there.
+                    if reached || b.turns == 63 {
+                        continue;
+                    }
+                    // Nonintegral departures use the graph's kick row,
+                    // even if the first whole probe would cross two rows.
+                    let Some(c) = probe.as_ref().map(|p| &p.controls) else {
+                        continue;
+                    };
+                    let Some([out, back]) = graph.round_trip(b, c, b.total == 31) else {
+                        continue;
+                    };
+                    let speed = (31..=63)
+                        .rev()
+                        .find(|&t| {
+                            if c.clearance == row {
+                                step(t) <= f64::from(row)
+                            } else {
+                                step(t) + b.phase() < f64::from(row + 1)
+                            }
+                        })
+                        .unwrap_or(30);
+                    let turns = if speed == 63 {
+                        (63 - b.turns).next_multiple_of(2)
+                    } else {
+                        speed.saturating_sub(b.turns) & !1
+                    };
+                    if turns == 0 {
+                        continue;
+                    }
+                    let g = &mut self.scratch;
+                    b.load(g, now, false);
+                    g.turn_motion(out);
+                    g.turn_motion(back);
+                    g.count_turns(turns - 2);
+                    if let Some(body) =
+                        flight.advance(g, Body::read(g, b.held), steps, now, end, false)
+                        && closure.insert(body)
+                    {
+                        let pair = [
+                            rotation_key(b.pose.rot, out.state.rot),
+                            rotation_key(out.state.rot, b.pose.rot),
+                        ];
+                        self.links
+                            .push(Link::new(link, now, Action::Charge(pair, turns)));
+                        arrivals.push(Node {
+                            body,
+                            link: self.links.len(),
+                        });
+                        self.links.push(Link::new(
+                            self.links.len() - 1,
+                            end,
+                            Action::Wait { soft: false },
+                        ));
+                    }
+                }
+                if arrivals.is_empty() {
+                    self.possible.clear();
+                    break;
+                }
+                self.scratch.gravity = clock.gravity;
+                self.close_drops(end, &mut closure, &mut arrivals, beat == last);
+                self.possible.clear();
+                std::mem::swap(&mut starts, &mut arrivals);
+            }
+            self.scratch.gravity = self.initial.gravity;
+            pending.retain(|_, keys| {
+                keys.retain(|k| !self.locks.contains_key(k));
+                !keys.is_empty()
+            });
+        }
+        self.links.truncate(mark);
+    }
+
+    // Counters can be merged for a hard drop at this cut. Each
+    // representative retains a real path for the next launch attempt.
+    fn close_drops(
+        &mut self,
+        now: Time,
+        closure: &mut TapClosure<'_>,
+        queue: &mut Vec<Node>,
+        last: bool,
+    ) {
+        let mut dropped = NodeSet::new();
+        // Hold replaces this piece and its counters. Try both rates
+        // once, from the first unheld prefix at this cut.
+        let mut swap = self.swap;
+        let opening = now == self.initial.now;
         let mut i = 0;
         while i < queue.len() {
             let node = queue[i];
             i += 1;
-            self.drop(now, node, None);
+            let b = node.body;
+            let probe = self.probe(b, closure.graph);
+            let room = probe.as_ref().map(Probe::drop_rows);
             immediate(
                 &mut self.scratch,
                 now,
-                node.body,
-                self.swap,
-                None,
+                b,
+                if b.held { None } else { swap.take() },
+                probe.as_ref().map(|p| &p.controls),
                 |body, action| {
-                    if seen.insert(body) {
-                        queue.push(Node {
-                            body,
-                            link: self.links.len(),
-                        });
-                        self.links.push(Link {
-                            parent: node.link,
-                            at: now,
-                            action,
-                        });
+                    let link = self.links.len();
+                    let via = Link::new(node.link, now, action);
+                    if closure.insert(body) {
+                        queue.push(Node { body, link });
+                        self.links.push(via);
+                    }
+                    // A turn still on the raw height before immunity
+                    // must have passed its in-place test. The inverse
+                    // and the same turn restore both pose and Spin.
+                    if body.total > b.total && body.total < 31 && !body.regular() {
+                        let extra = (31 - body.total).next_multiple_of(2);
+                        let charged = Body {
+                            turns: (body.turns + extra).min(63),
+                            resets: (body.resets + extra).min(super::MAX_LOCK_RESETS),
+                            total: 31,
+                            ..body
+                        };
+                        if closure.insert(charged) {
+                            if link == self.links.len() {
+                                self.links.push(via);
+                            }
+                            let pair = [
+                                rotation_key(body.pose.rot, b.pose.rot),
+                                rotation_key(b.pose.rot, body.pose.rot),
+                            ];
+                            queue.push(Node {
+                                body: charged,
+                                link: self.links.len(),
+                            });
+                            self.links
+                                .push(Link::new(link, now, Action::Charge(pair, extra)));
+                        }
                     }
                 },
             );
+            if !opening && self.possible.is_empty() {
+                continue;
+            }
+            // Several heights on one ray can share this exact hard drop.
+            if let Some(rows) = room {
+                let pose = b.pose.offset(0, -(rows as i8));
+                if dropped.insert(Body { pose, ..b }.slot()) {
+                    self.record(pose, b.spin, b.held, node.link, true);
+                }
+            } else {
+                self.drop(now, node, None);
+            }
+            if last && self.possible.is_empty() {
+                break;
+            }
         }
-        self.links.truncate(mark);
     }
 }
 
+#[inline(always)]
 fn immediate(
     g: &mut RealtimeGame,
     now: Time,
@@ -2643,12 +4121,33 @@ fn immediate(
     mut emit: impl FnMut(Body, Action),
 ) {
     use InputKey::*;
+    // All successful taps spend the same reset before any slam. Reuse
+    // the capped state for ordinary shifts and precomputed rotations.
+    let resets = (b.resets + 1).min(super::MAX_LOCK_RESETS);
+    let tapped = Body {
+        resets,
+        locking: if resets < super::MAX_LOCK_RESETS {
+            0
+        } else {
+            b.locking
+        },
+        ..b
+    };
     for (delta, key) in [(1, RotateCw), (3, RotateCcw), (2, Rotate180)] {
         if let Some(c) = controls {
-            if let Some(rotation) = c.turns[usize::from(delta - 1)] {
-                b.load(g, now, false);
-                g.turn_motion(rotation);
-                emit(Body::read(g, b.held), Action::Tap(key));
+            if let Some(rotation) = c.turn(b.pose, delta) {
+                let y = super::turn_height(b.pose, f64::from_bits(b.y), b.total.into(), rotation);
+                emit(
+                    Body {
+                        pose: rotation.state,
+                        spin: rotation.spin,
+                        y: y.to_bits(),
+                        turns: (b.turns + 1).min(63),
+                        total: (b.total + 1).min(31),
+                        ..tapped
+                    },
+                    Action::Tap(key),
+                );
             }
         } else {
             b.load(g, now, false);
@@ -2661,7 +4160,6 @@ fn immediate(
         }
     }
     for soft in [false, true] {
-        b.load(g, now, soft);
         if soft && (!g.is_20g(true) || g.gravity >= 20.) {
             break;
         }
@@ -2669,16 +4167,34 @@ fn immediate(
         for (side, dx, key) in [(0, -1, MoveLeft), (1, 1, MoveRight)] {
             let (moved, bottom) = if let Some(c) = controls {
                 let Some(y) = c.sides[side] else { continue };
-                (b.pose.offset(dx, 0), Some(y))
+                // A shift onto support already produced this exact body
+                // with soft drop released, including its reset and Spin.
+                if soft && y == b.pose.y {
+                    continue;
+                }
+                // A boundary slam needs the physical first probe, even
+                // when this shift itself was already compiled.
+                (b.pose.offset(dx, 0), b.regular().then_some(y))
             } else {
                 let Some(q) = crate::movement::shift(g.game.board(), b.pose, dx) else {
                     continue;
                 };
                 (q, None)
             };
-            b.load(g, now, soft);
-            g.shift_motion(moved, bottom);
-            emit(Body::read(g, b.held), action(key));
+            if g.is_20g(soft) {
+                b.load(g, now, soft);
+                g.shift_motion(moved, bottom);
+                emit(Body::read(g, b.held), action(key));
+            } else {
+                emit(
+                    Body {
+                        pose: moved,
+                        spin: Spin::None,
+                        ..tapped
+                    },
+                    action(key),
+                );
+            }
         }
         if !b.held
             && let Some(pose) = swap

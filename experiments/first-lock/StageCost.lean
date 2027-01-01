@@ -115,6 +115,42 @@ theorem Charged.bound (q : Grid g s deadline) (a : Charged g s) : a.pass.cost �
   rw [Nat.eq_zero_of_le_zero empty,Nat.zero_add]
   exact Nat.add_le_add (Nat.le_trans body (Nat.mul_le_mul_right _ (by omega))) (end_cost q a.pass a.terminal)
 
+-- A single extra trial at the first hard-drop beat, before the Slice
+-- and independently of its two attempts. Both Hold branches can enter
+-- each interior Charged table. The endpoint uses Terminal, not Charged.
+structure Unlock (g : World) (s : State) where
+  pass : Pass g s (s.safe.val+1)
+  charged : ∀ r ∈ pass.rows, Capacity.age s r.stamp < s.safe.val →
+    ∃ index, AdmittedBy (.charged index) r.nodes
+  terminal : ∀ r ∈ pass.rows, Capacity.age s r.stamp = s.safe.val → TerminalAdmitted r.nodes
+
+def unlockLimit (s : State) := s.safe.val*5472 + (projectionWidth s + 1)
+
+theorem unlock_max (s : State) : unlockLimit s ≤ 811916209 := by
+  unfold unlockLimit projectionWidth PoseRange.width;omega
+
+-- Nine immediate edges per node. Only interior nodes can offer one
+-- charge and a one-beat wait at each of the two rates.
+def Unlock.actions (a : Unlock g s) :=
+  9*a.pass.cost + 3*sum (part 0 s.safe.val) a.pass.rows
+
+theorem Unlock.bound (q : Grid g s deadline) (a : Unlock g s) :
+    a.pass.cost ≤ unlockLimit s ∧
+    a.actions ≤ 12*(s.safe.val*5472) + 9*(projectionWidth s + 1) := by
+  unfold actions
+  rw [split_cost a.pass 0 (Nat.zero_le _)]
+  have empty := portion q a.pass 0 0 0 (by intro _ _ _ bad;omega)
+  rw [Nat.mul_zero] at empty
+  rw [Nat.eq_zero_of_le_zero empty,Nat.zero_add]
+  have body := portion q a.pass 0 s.safe.val 5472 (by
+    intro r mem _ hi
+    obtain ⟨_,seen⟩ := a.charged r mem hi
+    exact unlock_layer q.source r.live seen)
+  have last := portion q a.pass s.safe.val (s.safe.val+1) (projectionWidth s + 1) (fun r mem lo hi =>
+    terminal_root q.source r.live (a.terminal r mem (by omega)))
+  rw [Nat.add_sub_cancel_left,show min 1 (Lifetime.liveLimit+1) = 1 by decide,Nat.one_mul] at last
+  unfold unlockLimit;omega
+
 -- This applies to the interior of a masked Exact pass. Leave the final
 -- projection out of the mask hypothesis: its keys have another shape.
 theorem masked_exact (q : Grid g s deadline) (p : Pass g s (n+1))
@@ -139,6 +175,7 @@ structure Warm (g : World) (s : State) where
   initial : List (Layer g s)
   two : initial.length ≤ 2
   charged : Option (Charged g s)
+  eligible : charged.isSome → s.safe.val ≤ 1
   opening : Option {r : Layer g s // OpeningAdmitted r.nodes}
   terminal : Option {r : Layer g s // TerminalAdmitted r.nodes}
 
@@ -150,19 +187,38 @@ def Warm.cost (a : Warm g s) :=
 
 private def extras (B : Nat) := 2*B + chargedLimit + 402192 + terminalWidth
 
-theorem Warm.bound (q : Grid g s deadline) (a : Warm g s) : a.cost ≤ extras (Capacity.atRoot g s) := by
+-- Charge all Unlock rows, even on a miss. Run.unlocks makes this bill
+-- fit the old single-trial allowance without raising any global bound.
+theorem Warm.trials (q : Grid g s deadline) (a : Warm g s) :
+    a.cost + q.counts.unlocks * unlockLimit s ≤ extras (Capacity.atRoot g s) := by
+  have guard : q.counts.unlocks ≤ 1 ∧ (0 < q.counts.unlocks → 1 < s.safe.val) :=
+    ⟨q.run.unlocks.1,fun used => (q.run.unlocks.2 used).1⟩
+  unfold cost
+  rw [show ∀ x y z t u : Nat, x+y+z+t+u = x+(y+u)+z+t from by intros;omega]
   refine Nat.add_le_add (Nat.add_le_add (Nat.add_le_add ?_ ?_) ?_) ?_
   · exact Nat.le_trans (sum_bound a.initial _ _ (fun r _ =>
       Capacity.layer q.source q.aligned _ r.live r.accepted)) (Nat.mul_le_mul_right _ a.two)
-  · cases a.charged with
-    | none => exact Nat.zero_le _
-    | some c => exact c.bound q
+  · cases e : a.charged with
+    | none =>
+      change 0 + q.counts.unlocks * unlockLimit s ≤ chargedLimit
+      rw [Nat.zero_add]
+      apply Nat.le_trans (Nat.mul_le_mul_right _ guard.1)
+      rw [Nat.one_mul]
+      exact Nat.le_trans (unlock_max s) (by decide)
+    | some c =>
+      have := a.eligible (by rw [e];rfl)
+      have zero : q.counts.unlocks = 0 := by omega
+      rw [zero,Nat.zero_mul,Nat.add_zero]
+      exact c.bound q
   · cases a.opening with
     | none => exact Nat.zero_le _
     | some r => exact opening_layer q.source r.val.live r.property
   · cases a.terminal with
     | none => exact Nat.zero_le _
     | some r => exact terminal_layer q.source r.val.live r.property
+
+theorem Warm.bound (q : Grid g s deadline) (a : Warm g s) : a.cost ≤ extras (Capacity.atRoot g s) :=
+  Nat.le_trans (Nat.le_add_right ..) (a.trials q)
 
 -- Check j first tries the tight cut, then optionally sweeps the rest.
 -- Each attempt can have one Sample and one Exact. A survival search is
@@ -183,7 +239,8 @@ def Attempts.cost (a : Attempts g s n) :=
 -- and pending activations have no forward pass. Each probe consumes
 -- precisely the receipt constructed by QueryCost.expense.
 inductive Stages (g : World) (s : State) : Counts → Nat → Prop where
-  | idle (m : Counts) (quiet : m.checks = 0) : Stages g s m 0
+  | idle (m : Counts) (quiet : m.checks = 0) (unused : m.unlocks = 0) : Stages g s m 0
+  | unlock (n : Nat) (a : Unlock g s) : Stages g s {settled:=n,unlocks:=1} a.pass.cost
   | probe (c : Cursor) (win : QueryCost.Window) {j : Nat} (o : Outcome c.beat j)
       (shared : Sharing o.scanned) (a : Attempts g s j)
       (miss : a.survival.isSome → c.pending = 0 ∧ o.paid = 0) :
@@ -201,12 +258,16 @@ def work (split : Bool) (checks late survives B witness : Nat) :=
   checks * (2 * sampleLimit witness + 2 * (early*B)) +
     late * (2 * ((H-early)*B)) + survives * (H*B)
 
-private theorem Stages.paid (q : Grid g s deadline) {m : Counts} {k : Nat}
+theorem Stages.paid (q : Grid g s deadline) {m : Counts} {k : Nat}
     (t : Stages g s m k) (split : Bool) :
-    k ≤ work split m.checks m.late m.survivals (Capacity.atRoot g s) (Capacity.atWindow g s 60) := by
+    k ≤ m.unlocks * unlockLimit s +
+      work split m.checks m.late m.survivals (Capacity.atRoot g s) (Capacity.atWindow g s 60) := by
   let B := Capacity.atRoot g s
   induction t with
   | idle => exact Nat.zero_le _
+  | unlock n a =>
+    simp only [Nat.one_mul]
+    exact Nat.le_trans (a.bound q).1 (Nat.le_add_right ..)
   | append x y a b =>
     simp only [work,Counts.plus,Nat.add_mul] at a b ⊢;omega
   | @probe c win j o shared a miss =>
@@ -231,7 +292,7 @@ private theorem Stages.paid (q : Grid g s deadline) {m : Counts} {k : Nat}
       | some p =>
         rw [if_pos (miss (by rw [e];rfl)),Nat.one_mul]
         exact Nat.le_trans (pass_bound q p.2) (Nat.mul_le_mul_right _ (Nat.min_le_right ..))
-    simp only [work,expense,Nat.one_mul]
+    simp only [work,expense,Nat.one_mul,Nat.zero_mul,Nat.zero_add]
     unfold Attempts.cost
     exact Nat.add_le_add (by dsimp only [extra,B] at exacts;omega) survival
 
@@ -258,8 +319,9 @@ theorem forward_stages (q : Grid g s deadline) (warm : Warm g s) {visited : Nat}
   have rates : q.counts.checks ≤ rounds (horizon deadline) q.goals.length := q.byGoals.rounds
   have surv : q.counts.survivals ≤ 39 :=
     Nat.le_trans q.byGoals.survivals (survival_limit deadline)
-  apply Nat.add_le_add (warm.bound q)
-  apply Nat.le_trans (trace.paid q split)
+  apply Nat.le_trans (Nat.add_le_add_left (trace.paid q split) _)
+  rw [← Nat.add_assoc]
+  apply Nat.add_le_add (warm.trials q)
   cases split
   · simp only [work,earlyRows,Bool.false_eq_true,if_false,Nat.sub_self,Nat.zero_mul,Nat.mul_zero]
     exact Nat.add_le_add (Nat.add_le_add_right (Nat.mul_le_mul_right _ rates) _)

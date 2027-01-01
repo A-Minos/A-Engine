@@ -45,6 +45,13 @@ type Keys = Vec<(u16, Command)>;
 mod alternatives;
 use alternatives::Alternatives;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trial {
+    Search,
+    Greedy,
+    Climb,
+}
+
 #[derive(Default)]
 pub(super) struct Routes {
     failed: Vec<bool>,
@@ -165,7 +172,7 @@ impl MenuSearch {
     // The standalone planner has to recover each requested path itself.
     // The first-lock search can instead resolve misses jointly.
     pub(super) fn route(&self, input: &Input, goal: &Landing, routes: &mut Routes) -> Option<Keys> {
-        self.candidate(input, goal, &mut routes.failed, false)
+        self.candidate(input, goal, &mut routes.failed, Trial::Search)
             .or_else(|| {
                 routes
                     .alternatives
@@ -179,7 +186,7 @@ impl MenuSearch {
         input: &Input,
         goal: &Landing,
         failed: &mut Vec<bool>,
-        greedy: bool,
+        trial: Trial,
     ) -> Option<Keys> {
         if goal.beat == 0 {
             let mut keys = Vec::with_capacity(10);
@@ -196,13 +203,14 @@ impl MenuSearch {
         }
         let board = &input.board;
         let map = &self.map;
+        let deadline = goal.beat + u16::from(trial == Trial::Climb);
         // Taps after the final descent cost no time or phase. If this
         // particular prefix cannot reach the cut, changing those taps
         // cannot repair it. Other entries into the same pose remain live.
         let trace = |mut i: usize, last: Option<PieceState>, failed: &mut Vec<bool>| {
             let mut entry = i;
             let mut steps = Vec::with_capacity(12);
-            let mut remaining = goal.beat;
+            let mut remaining = deadline;
             let mut air_exit = None;
             // On an uncharged finite flight the first segment already
             // tries the opening pairs. Priming separately can change a
@@ -225,16 +233,16 @@ impl MenuSearch {
                 }
                 match node.parent {
                     Parent::Spawn | Parent::HoldSlam => {
-                        let mut keys = compile(input, map, goal, node, &steps, false, greedy);
+                        let mut keys = compile(input, map, deadline, node, &steps, false, trial);
                         if keys.is_none() && prime {
-                            keys = compile(input, map, goal, node, &steps, true, greedy);
+                            keys = compile(input, map, deadline, node, &steps, true, trial);
                         }
                         if keys.is_none()
                             && let Some(k) = air_exit
                         {
-                            keys = slide_in(input, map, goal, node, &mut steps, k, greedy);
+                            keys = slide_in(input, map, deadline, node, &mut steps, k, trial);
                         }
-                        if keys.is_none() {
+                        if keys.is_none() && trial != Trial::Climb {
                             failed.resize(self.nodes.len(), false);
                             failed[entry] = true;
                         }
@@ -260,6 +268,12 @@ impl MenuSearch {
                 let beat = if node.beat == 0 { 0 } else { remaining };
                 if self.nodes[i].beat < node.beat {
                     remaining -= 1;
+                    // A climb may need a better phase *before* its two
+                    // elevated contacts. Put a spare beat on the preceding
+                    // flight, leaving both final intervals short.
+                    if trial == Trial::Climb && node.beat + 2 == goal.beat {
+                        remaining -= 1;
+                    }
                     // Straight flights choose their own intermediate cuts.
                     if steps.last().is_some_and(|s| s.beat > beat) {
                         continue;
@@ -305,7 +319,7 @@ impl MenuSearch {
             }
         };
         let first = trace(goal.node, None, failed);
-        if greedy || first.is_some() {
+        if trial != Trial::Search || first.is_some() {
             return first;
         }
         // Later arrivals on the same layer can carry more phase than the
@@ -455,6 +469,7 @@ struct Route<'a> {
     map: &'a CollisionMap,
     sdf: u8,
     deadline: u16,
+    climb: bool,
     keys: Keys,
     failed: Option<std::collections::HashSet<Cut>>,
 }
@@ -649,6 +664,12 @@ impl Route<'_> {
                     if !self.resume(flight, t + dt, after, next, y) {
                         self.keys.truncate(insert);
                         if self.failed.is_none() {
+                            // Above the record low, the climb's rotations
+                            // add to this charge. Try a lighter approach to
+                            // avoid locking before the final taps.
+                            if self.climb && t + dt + 1 == self.deadline && y > next.low {
+                                continue;
+                            }
                             return false;
                         }
                         // Keep alternative phases for setting up the last
@@ -862,11 +883,11 @@ impl Route<'_> {
 fn slide_in(
     input: &Input,
     map: &CollisionMap,
-    goal: &Landing,
+    deadline: u16,
     root: Node,
     steps: &mut Vec<Step>,
     k: usize,
-    greedy: bool,
+    trial: Trial,
 ) -> Option<Keys> {
     let exit = steps[k];
     if !map.collides(&exit.pose.offset(0, -1)) {
@@ -890,7 +911,7 @@ fn slide_in(
                 min_phase: 0.,
             },
         );
-        if let Some(keys) = compile(input, map, goal, root, steps, false, greedy) {
+        if let Some(keys) = compile(input, map, deadline, root, steps, false, trial) {
             return Some(keys);
         }
         steps.drain(k + 1..k + 3);
@@ -901,18 +922,19 @@ fn slide_in(
 fn compile(
     input: &Input,
     map: &CollisionMap,
-    goal: &Landing,
+    deadline: u16,
     root: Node,
     steps: &[Step],
     prime: bool,
-    greedy: bool,
+    trial: Trial,
 ) -> Option<Keys> {
     let mut route = Route {
         map,
         sdf: input.sdf,
-        deadline: goal.beat,
-        keys: Vec::with_capacity(steps.len() + 3 * usize::from(goal.beat) + 2),
-        failed: (!greedy).then(Default::default),
+        deadline,
+        climb: trial == Trial::Climb,
+        keys: Vec::with_capacity(steps.len() + 3 * usize::from(deadline) + 2),
+        failed: (trial == Trial::Search).then(Default::default),
     };
     let mut fall = input.fall.branch(input.hold, input.spawn);
     if input.hold {
@@ -928,6 +950,6 @@ fn compile(
     if !route.follow(steps, root.pose, 0, input.clock, fall, prime) {
         return None;
     }
-    route.keys.push((goal.beat, Tap(HardDrop)));
+    route.keys.push((deadline, Tap(HardDrop)));
     Some(route.keys)
 }

@@ -306,6 +306,12 @@ impl<'a> Exits<'a> {
         }
     }
 
+    // After find has exhausted the same-cut predecessors, even an
+    // entrance on a buried ray must reach one of these origins.
+    pub fn below(&self, low: i8) -> bool {
+        self.steps.iter().all(|step| step.from.y < low)
+    }
+
     pub fn at(&self, p: PieceState) -> Option<Path> {
         let index = self
             .steps

@@ -11,10 +11,11 @@ use super::{
 pub(super) struct Records {
     fresh: i8,
     full: i8,
-    // When the timer can expire, distinguish whether the next tap
-    // clears it or reaches the reset cap and preserves it.
+    // When the timer can expire, distinguish an ordinary tap, the
+    // last tap preserving the timer and an already capped arrival.
     expires: i8,
     retained: i8,
+    capped: i8,
     // Even the shortest contact expires this timer. Any overshoot
     // before the final wait must therefore be avoidable.
     imminent: i8,
@@ -26,6 +27,7 @@ impl Records {
         full: i8::MIN,
         expires: i8::MIN,
         retained: i8::MIN,
+        capped: i8::MIN,
         imminent: i8::MIN,
     };
     const ANY: Self = Self {
@@ -33,6 +35,7 @@ impl Records {
         full: i8::MAX,
         expires: i8::MAX,
         retained: i8::MAX,
+        capped: i8::MAX,
         imminent: i8::MAX,
     };
 
@@ -47,10 +50,14 @@ impl Records {
             self.expires
         } else if super::expiring(b.resets, f64::from_bits(b.locking)) && b.regular() {
             self.imminent
+        } else if b.resets >= MAX_LOCK_RESETS {
+            self.capped
         } else {
             self.retained
         };
-        b.low <= limit
+        // A restored low can be any i8. MIN in a label means no
+        // approach; finite bounds come only from actual board rows.
+        limit != i8::MIN && b.low <= limit
     }
 
     fn merge(&mut self, other: Self) -> bool {
@@ -59,34 +66,48 @@ impl Records {
         self.full = self.full.max(other.full);
         self.expires = self.expires.max(other.expires);
         self.retained = self.retained.max(other.retained);
+        self.capped = self.capped.max(other.capped);
         self.imminent = self.imminent.max(other.imminent);
         *self != before
     }
 
-    // A fall preserves the timer. If a fresh arrival at y can finish,
-    // setting a record is harmless. Otherwise the record must precede it.
-    fn before_fall(self, y: i8, coast: bool, forced: bool) -> Self {
-        let mut result = if self.fresh >= y {
+    // A forced overshoot locks a capped piece unless this fall sets
+    // a record. After a record the next tap clears the timer, so the
+    // only extra exit over a cold approach is coasting to this goal.
+    fn before_fall(self, y: i8, highest_low: i8, coast: bool, forced: bool) -> Self {
+        if y >= highest_low {
+            return if forced {
+                Self {
+                    full: i8::MIN,
+                    capped: i8::MIN,
+                    imminent: i8::MIN,
+                    ..self
+                }
+            } else {
+                self
+            };
+        }
+        let mut before = if self.fresh >= y {
             Self::ANY
-        } else if self.expires >= y {
+        } else if self.expires >= y && coast {
             Self {
                 fresh: self.fresh,
                 full: self.full.min(y),
-                imminent: if coast { i8::MAX } else { self.imminent.min(y) },
                 ..Self::ANY
             }
         } else {
             Self {
                 full: self.full.min(y),
                 retained: self.retained.min(y),
+                capped: self.capped.min(y),
                 imminent: self.imminent.min(y),
                 ..self
             }
         };
         if forced {
-            result.imminent = i8::MIN;
+            before.imminent = i8::MIN;
         }
-        result
+        before
     }
 
     // Allow a tap to build full pressure immediately. A shift slamming to
@@ -108,11 +129,16 @@ impl Records {
             i8::MAX
         };
         let full = self.full.min(bound);
+        let capped = self.capped.min(bound);
+        // An uncapped tap may survive a later overshoot that would
+        // lock a capped arrival on the wrong support.
+        let fresh = self.fresh.min(bound).max(full);
         Self {
-            fresh: full,
+            fresh,
             full,
-            expires: full,
-            retained: self.retained.min(bound),
+            expires: fresh,
+            retained: capped,
+            capped,
             imminent: self.imminent.min(bound),
         }
     }
@@ -125,6 +151,7 @@ impl Graph {
         peak: f64,
         goal: &[bool],
         first_slam: Option<usize>,
+        mandatory: usize,
         segments: &[Segment],
     ) -> Vec<Vec<Records>> {
         let infinite = g.timing.sdf == 41;
@@ -136,6 +163,16 @@ impl Graph {
             // At an earlier deadline this tap can only be earlier too.
             let instant = first_slam.is_some_and(|t| t + left <= segments.len());
             let mut layer = layers[left - 1].clone();
+            // Crossing back below 20G reopens ordinary shifts and
+            // Hold even for a column with an unchanged pressure bound.
+            if mandatory != 0 && left == mandatory + 1 {
+                queue.extend(
+                    layer
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, r)| (*r != Records::NONE).then_some(i)),
+                );
+            }
             // Equality with the clearance leaves no blocked probe. Keep
             // the exact endpoint subtraction from advance_motion: the
             // same number of beats can round to either side of equality.
@@ -173,25 +210,46 @@ impl Graph {
                         ..Records::ANY
                     });
                 }
+                // Until Hold or a new record, the opening charge can
+                // only rise. It contributes to both drop rates.
+                let charged = if !v.may_recharge && v.pose.2 == g.game.hold_used() {
+                    u32::from(g.rotation_resets.saturating_sub(30)) * super::TURN_STEP
+                } else {
+                    0
+                };
                 for dt in 1..left {
                     if limit == Records::ANY || ray.is_empty() {
                         break;
                     }
                     let prev = &layers[left - dt];
                     let seg = &segments[dt - 1];
-                    // A new low erases boost. The first successful tap
-                    // then clears the timer, so inheriting it for the
-                    // final beat requires reaching support uncharged.
+                    // A first record erases boost. With just one wait
+                    // left even the last row must be paid for uncharged.
                     let coast = |rows: usize| {
-                        infinite || left - dt > 1 || rows as u32 * ROW <= segments[0].soft
+                        goal[bottom]
+                            && (infinite || left - dt > 1 || rows as u32 * ROW <= segments[0].soft)
                     };
-                    if minimum == 0 && seg.min_travel < ROW {
-                        limit.merge(prev[i].before_fall(v.pose.0.y, coast(ray.len()), false));
+                    let minimum_travel = seg.min_travel + dt as u32 * charged;
+                    let minimum_soft = seg.min_soft + dt as u32 * charged;
+                    if minimum == 0 && minimum_travel < ROW {
+                        limit.merge(prev[i].before_fall(
+                            v.pose.0.y,
+                            v.highest_low,
+                            coast(ray.len()),
+                            false,
+                        ));
                     }
                     // In the air the incoming fraction can supply one row,
                     // but a full-speed overshoot can stop only on support.
                     let boost = dt as u32 * MAX_BOOST;
-                    for (k, &j) in ray.iter().enumerate() {
+                    // A long column may have many exits below the reach
+                    // of either rate. An infinite drop can always hit bottom.
+                    let reach = if infinite {
+                        ray.len()
+                    } else {
+                        1 + ((seg.natural.max(seg.soft) + boost) / ROW) as usize
+                    };
+                    for (k, &j) in ray.iter().take(reach).enumerate() {
                         if prev[j] == Records::NONE {
                             continue;
                         }
@@ -201,19 +259,18 @@ impl Graph {
                         if rows < ray.len() {
                             let soft = !infinite
                                 && rows as u32 >= seg.soft_air_rows
-                                && d <= ROW + seg.soft + boost;
-                            if rows < minimum || d + ROW < seg.min_travel || !(natural || soft) {
+                                && d + ROW >= minimum_soft;
+                            if rows < minimum || d + ROW < minimum_travel || !(natural || soft) {
                                 continue;
                             }
-                        } else if !infinite && d > ROW + seg.soft + boost {
-                            continue;
                         }
                         // At support, test whether either rate can land
                         // here without also probing the next row.
                         let forced = rows == ray.len()
-                            && !(natural && seg.min_travel <= d || !infinite && seg.min_soft <= d);
+                            && !(natural && minimum_travel <= d || !infinite && minimum_soft <= d);
                         limit.merge(prev[j].before_fall(
                             self.vertices[j].pose.0.y,
+                            v.highest_low,
                             coast(ray.len() - rows),
                             forced,
                         ));
@@ -229,10 +286,19 @@ impl Graph {
             }
             while let Some(i) = queue.pop_front() {
                 let v = &self.vertices[i];
-                for &(from, edge) in &v.incoming {
+                for &(from, edge) in self.incoming(v) {
                     let from = usize::from(from);
+                    // If even the earliest finish has crossed 20G,
+                    // ordinary shifts can't leave Hold suspended.
+                    // A raw whole probe can still stop a row early.
                     if layer[from] == Records::ANY
                         || !instant && matches!(edge, Edge::Slam | Edge::HoldSlam)
+                        || left <= mandatory && matches!(edge, Edge::Hold)
+                        || left <= mandatory
+                            && matches!(edge, Edge::Shift)
+                            && !(self.boundary
+                                && v.pose.2 == g.game.hold_used()
+                                && v.below.len() == 1)
                     {
                         continue;
                     }

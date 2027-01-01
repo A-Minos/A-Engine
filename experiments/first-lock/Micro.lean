@@ -290,6 +290,83 @@ theorem Phase.fall {b c : Body} {i a z : Int} {d : Scalar} (h : Phase b i wide)
     · omega
     · rw [if_neg eq,lower]
 
+-- phase_floor includes one cell for each possible integer nudge.
+-- Compare the final unnudged interval [lo, hi) in .05 bands. Boost
+-- and whole-row translations contribute only multiples of a band.
+theorem Phase.residue_floor {b c : Body} {i a z : Int} {d : Scalar} (h : Phase b i wide)
+    (w : World) (height : -3 ≤ signed b.pose.y) (l : 0 < d) (u : d ≤ 1)
+    (dist : Step d a z 1000000 wide) (fall : fallStep w b d = some c)
+    (lo hi shift : Int) (lower : lo+shift*50000 ≤ i+a) (upper : i+z < hi+shift*50000)
+    (band : lo/50000 = (hi-1)/50000) :
+    ∃ j, Phase c j false ∧ lo%50000 ≤ j := by
+  obtain ⟨k,small,large,_,phase,_⟩ := h.fall w height l u dist fall
+  refine ⟨_,phase,?_⟩
+  have pos := phase.lo
+  unfold next at pos ⊢
+  split at pos <;> split <;> omega
+
+-- Whole probes preserve the microcell. At the final fractional
+-- probe, subtract the actual crossing for a per-pose lower bound
+-- and the compulsory crossing for a bound shared across poses.
+theorem Phase.carry_bounds {b c : Body} {i a z : Int} {d : Scalar} (h : Phase b i wide)
+    (w : World) (height : -3 ≤ signed b.pose.y) (l : 0 < d) (u : d ≤ 1)
+    (dist : Step d a z 1000000 wide) (fall : fallStep w b d = some c)
+    (lo hi : Int) (lower : lo ≤ i) (upper : i ≤ hi) :
+    let paid := (lo+a)/1000000
+    let rows := c.pose.row-b.pose.row
+    ∃ j, Phase c j false ∧ paid ≤ rows ∧ rows ≤ (hi+z)/1000000 ∧
+      max 1 (lo+a-rows*1000000) ≤ j ∧ j ≤ min 1000000 (hi+max 0 (z-paid*1000000)) := by
+  obtain ⟨k,small,large,whereTo,phase,_⟩ := h.fall w height l u dist fall
+  dsimp only
+  refine ⟨_,phase,?_⟩
+  have := h.lo
+  have := h.hi
+  have := dist.1
+  have := dist.2.1
+  rw [whereTo]
+  unfold next
+  split
+  · omega
+  · rw [(row_below b.pose height).1]
+    omega
+
+-- A whole probe leaves at least one millionth. Even the smallest
+-- such phase crosses the next row on a 999999-millionth remainder.
+theorem Phase.last_cell {b c : Body} {i a z : Int} {d : Scalar} (h : Phase b i false)
+    (w : World) (height : -3 ≤ signed b.pose.y) (l : 0 < d) (u : d ≤ 1)
+    (dist : Step d a z) (reach : 999999 ≤ a) (fall : fallStep w b d = some c) :
+    c.pose = b.pose.move 0 (-1) := by
+  obtain ⟨k,lo,_,pose,_⟩ := h.fall w height l u dist fall
+  have := h.lo
+  rwa [if_neg (by omega)] at pose
+
+-- Each boost admits a closed interval of rounding outcomes. Before
+-- the first wrap the lowest endpoint wins. At a wrap the residue
+-- wins unless an interval covers the integer itself.
+def shaftPhase (p g lo hi spread : Nat) :=
+  let first := (p+g+lo*50000)%1000000
+  max 1 (if first+(hi-lo)*50000+spread < 1000000 then first
+    else if first%50000+spread < 50000 then first%50000 else 0)
+
+theorem shaft_minimum (p g lo hi spread : Nat) (order : lo ≤ hi) :
+    let arrive := fun k d => max 1 ((p+g+k*50000+d)%1000000)
+    (∃ k d, lo ≤ k ∧ k ≤ hi ∧ d ≤ spread ∧ arrive k d = shaftPhase p g lo hi spread) ∧
+    ∀ k d, lo ≤ k → k ≤ hi → d ≤ spread → shaftPhase p g lo hi spread ≤ arrive k d := by
+  let first := (p+g+lo*50000)%1000000
+  dsimp only [shaftPhase]
+  split
+  · refine ⟨⟨lo,0,Nat.le_refl _,order,Nat.zero_le _,rfl⟩,?_⟩
+    intro k d _ _ _
+    omega
+  split
+  · constructor
+    · refine ⟨lo+(20-first/50000),0,?_,?_,Nat.zero_le _,?_⟩ <;> dsimp only [first] <;> omega
+    · intro k d _ _ _
+      omega
+  · let n := min (hi-lo) (19-first/50000)
+    refine ⟨⟨lo+n,1000000-(first+n*50000),?_,?_,?_,?_⟩,?_⟩
+    all_goals dsimp only [n,first]; omega
+
 theorem Phase.turn {b : Body} {i : Int} (h : Phase b i wide) (w : World) (r : Rotation)
     (q : Pose) (n : Nat) (ok : FirstLock.turn w.board b.pose r = some (q,n)) :
     Phase (b.turn w q n) (if n > 1 && b.total.val ≤ 30 then 100000 else i) wide := by

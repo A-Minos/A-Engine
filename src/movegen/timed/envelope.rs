@@ -170,11 +170,36 @@ impl Envelope {
         // With infinite soft drop one segment already reaches support.
         // Try the chosen chain first; alternate entries and charges are
         // explored together by the physical search for unsettled goals.
-        let keys =
-            self.menu
-                .candidate(&self.input, goal, &mut self.failed, self.input.sdf == 41)?;
+        let trial = if self.input.sdf == 41 {
+            route::Trial::Greedy
+        } else {
+            route::Trial::Search
+        };
+        let keys = self
+            .menu
+            .candidate(&self.input, goal, &mut self.failed, trial)?;
         let charges = append_events(self.input.clock.now, releases, &keys, inputs);
         Some((goal.rest, charges))
+    }
+
+    // The original entry failed at its projected cut. With another
+    // beat before the two climb drops that failure no longer applies.
+    pub(crate) fn climb(
+        &self,
+        key: OutputKey,
+        beat: u64,
+        releases: &[InputEvent],
+        inputs: &mut Vec<InputEvent>,
+    ) -> Option<Charges> {
+        let i = self.menu.goals.binary_search_by_key(&key, |g| g.key).ok()?;
+        let goal = &self.menu.goals[i];
+        if goal.beat < 3 || beat != u64::from(goal.beat) + 1 {
+            return None;
+        }
+        let keys = self
+            .menu
+            .candidate(&self.input, goal, &mut Vec::new(), route::Trial::Climb)?;
+        Some(append_events(self.input.clock.now, releases, &keys, inputs))
     }
 }
 
