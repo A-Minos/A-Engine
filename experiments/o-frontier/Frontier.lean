@@ -90,4 +90,30 @@ theorem seventeen_suffices : Reach 4 1 17 344 := by
   apply Reach.side (x := 4)
   apply Reach.birth
   all_goals decide
+
+/- Constructive sweep. At an airborne decision with price 1650*t+d,
+   fractional height p (millionths) is at least 900000-1000*d. The O can
+   rotate in place: 30+n turns add 50000*n millionths in one beat. Gravity
+   up to 0.080025G plus rounding the fractional step contributes 0..8004.
+   A new low resets the counter. We only use these transitions when the
+   destination is still airborne, so the fractional step has room to run. -/
+def charge (p : Nat) := min 33 ((1980000 - p) / 50000)
+
+theorem one_row {d p g : Nat} (hd : d < 900)
+    (hp : 900000 ≤ p + 1000*d) (hi : p < 1000000) (hg : g ≤ 8004) :
+    let q := p + charge p * 50000 + g
+    19 ≤ charge p ∧ charge p ≤ 33 ∧
+    1900000 ≤ q + 1000*(d - 650) ∧ 1000000 < q ∧ q < 2000000 := by
+  unfold charge
+  simp only [Nat.min_def]
+  split <;> omega
+
+-- Bypassing the intermediate row is permitted only if the new deficit
+-- d+350 fits. Otherwise the sweep must commit to a one-row decision.
+theorem two_rows {d p g : Nat} (hd : d + 350 < 900)
+    (hp : 900000 ≤ p + 1000*d) (hi : p < 1000000) (hg : g ≤ 8004) :
+    let q := p + 1650000 + g
+    2900000 ≤ q + 1000*(d + 350) ∧ 2000000 < q ∧ q < 3000000 := by
+  omega
+
 end OFrontier

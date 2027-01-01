@@ -91,10 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Handling::default()
     };
     let mut runtime = RealtimeGame::new(42, handling)?;
-    let inputs = runtime.game().timed_moves(handling.may_20g)
+    let candidates = runtime.game().timed_moves(handling.may_20g)
         .into_iter()
         .filter(|m| m.lower_bound == Duration::ZERO)
-        .find_map(|m| runtime.timed_input_path(m.action))
+        .map(|m| m.action);
+    let inputs = runtime.timed_input_paths(candidates)
+        .flatten()
+        .next()
         .expect("空场可当拍锁定");
     for event in inputs {
         runtime.input(event)?;
@@ -104,7 +107,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-时间模型采用 SDF ∞（41）、关闭安全锁、重力 ≤ 0.080025G，同一回放子帧内允许任意有限次有序输入。搜索按旋转加速上限估算可跨行数。`timed_input_path` 从当前实时状态试跑按键，确认首锁时间、四格、Hold 和 Spin 后返回绝对时间戳事件。请在子帧边界调用，按原顺序执行。返回 `None` 表示这次未找到通过验证的路径；可继续尝试其他候选。普通几何搜索与离散最短路径独立于这套计时假设。
+时间模型采用 SDF ∞（41）、关闭安全锁、重力 ≤ 0.080025G，同一回放子帧内允许任意有限次有序输入。搜索按旋转加速上限估算可跨行数。普通几何搜索与离散最短路径独立于这套计时假设。
+
+`timed_input_path` 从当前实时状态恢复按键，沿用该块的历史最低点、旋转加速和锁定重置计数。遇到无限软降会提前锁定的落差时，它会尝试用自然重力落到支撑上，留出下一次操作的机会。引擎试跑按键，确认首锁时间、四格、Hold 和 Spin 后返回绝对时间戳事件。请在子帧边界调用，按原顺序执行。返回 `None` 表示这次未找到通过验证的路径；可继续尝试其他候选。
+
+同一实时状态下要试多个目标时，把 `LegalMove` 序列传给 `runtime.timed_input_paths(moves)`。迭代器按输入顺序逐个返回 `Option<Vec<InputEvent>>`，保留重复目标，失效的动作返回 `None`。当前块和 Hold 分支各自在首次需要时搜索一次。可以像上例那样找到可用路径就停止，也可以用 `.collect::<Vec<_>>()` 保留所有结果。每条路径都从同一状态出发，执行时选其中一条。
 
 `RealtimeGame::receive_ige` 按来包顺序记录垃圾，每包从自身确认时刻起独立等待 20 帧。抵消按当前队列顺序进行，包含尚未确认的来包。未消行落锁时，已激活的包按顺序进场，最多 8 行；剩余已激活的包排在本次跳过的包之前。读取快照时以队列顺序为准，包编号用于跟踪身份。
 

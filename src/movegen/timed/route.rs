@@ -99,7 +99,7 @@ struct Cycle {
     at: usize,
     pair: [InputKey; 2],
     phase: f64,
-    total: u32,
+    total: u64,
 }
 
 fn compile(
@@ -112,7 +112,9 @@ fn compile(
     let board = &input.board;
     let mut pose = root.pose;
     let mut keys = Vec::with_capacity(steps.len() + 4);
+    let mut fall = input.fall;
     if input.hold {
+        fall = FallState::fresh(pose.y, 0.96);
         if matches!(root.parent, Parent::HoldSlam) {
             keys.extend([(0, SoftDown), (0, Tap(Hold)), (0, SoftUp)]);
         } else {
@@ -120,10 +122,6 @@ fn compile(
         }
     }
     let mut t = 0;
-    let mut frac = input.phase;
-    let mut total = 0u32;
-    let mut turns = 0u8;
-    let mut low = pose.y;
     let mut cycles = Vec::new();
     let mut iter = steps.iter().rev().copied().peekable();
     while let Some((mut next, mut end)) = iter.next() {
@@ -158,15 +156,14 @@ fn compile(
                 // This counter survives a new low, unlike the speed boost.
                 if prime {
                     keys.extend(pair.into_iter().cycle().take(32).map(|key| (t, Tap(key))));
-                    turns = (turns + 32).min(63);
-                    total += 32;
+                    fall.rotate(32);
                     prime = false;
                 }
                 cycles.push(Cycle {
                     at: keys.len(),
                     pair,
-                    phase: frac,
-                    total,
+                    phase: fall.phase,
+                    total: fall.total,
                 });
             }
             if pose.rot != next.rot {
@@ -176,17 +173,18 @@ fn compile(
                     _ => RotateCcw,
                 };
                 keys.push((t, Tap(key)));
-                if total <= 30 && (pose.x, pose.y) != (next.x, next.y) {
-                    frac = 0.1;
+                if fall.total <= 30 && (pose.x, pose.y) != (next.x, next.y) {
+                    fall.phase = 0.1;
                 }
-                total += 1;
-                turns = (turns + 1).min(63);
+                fall.rotate(1);
                 pose = next;
                 break;
             }
             let old_y = pose.y;
             let waiting = end > t;
+            let landing = waiting && board.collides_active(&next.offset(0, -1));
             if pose.x != next.x {
+                fall.resets = (fall.resets + 1).min(31);
                 let key = if pose.x < next.x { MoveRight } else { MoveLeft };
                 if pose.y != next.y {
                     keys.extend([(t, SoftDown), (t, Tap(key)), (t, SoftUp)]);
@@ -194,7 +192,9 @@ fn compile(
                     keys.push((t, Tap(key)));
                 }
                 pose = next;
-            } else if board.collides_active(&next.offset(0, -1)) {
+            } else if landing
+                && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
+            {
                 keys.extend([(t, SoftDown), (end, SoftUp)]);
                 t = end;
                 pose = next;
@@ -206,14 +206,20 @@ fn compile(
                 // cut take the fewest turns that still cross the target row.
                 let (reps, cycle, rows, phase) = (0..=64u8).step_by(2).find_map(|n| {
                     let reps = if last { n } else { 64 - n };
-                    let charge = (turns + reps).min(63);
+                    let charge = (fall.turns + reps).min(63);
                     let distance = (input.gravity + f64::from(charge.saturating_sub(30)) * 0.5)
                         * f64::from(dt)
                         / 10.0;
+                    // With no resets left, infinity would lock on contact.
+                    // Natural gravity must cross the row without attempting
+                    // another step into support, even a fractional one.
+                    if landing && distance > f64::from(remaining) {
+                        return None;
+                    }
                     let try_phase = |cycle: Option<&Cycle>| {
                         let start = match cycle {
-                            Some(c) if c.total + u32::from(reps) > 30 => c.phase,
-                            _ => frac,
+                            Some(c) if c.total + u64::from(reps) > 30 => c.phase,
+                            _ => fall.phase,
                         };
                         let pos = ((start + distance) * 1e6).round() / 1e6;
                         let rows = pos.floor() as i8;
@@ -245,16 +251,16 @@ fn compile(
                             .map(|key| (t, Tap(key))),
                     );
                 }
-                turns = (turns + reps).min(63);
-                total += u32::from(reps);
-                frac = phase;
+                fall.rotate(reps);
+                fall.phase = phase;
                 pose.y -= rows;
                 t += dt;
             }
-            let new_low = pose.y != old_y && pose.y < low;
+            let new_low = pose.y != old_y && pose.y < fall.low;
             if new_low {
-                low = pose.y;
-                turns = 0;
+                fall.low = pose.y;
+                fall.turns = 0;
+                fall.resets = 0;
             }
             if waiting || new_low {
                 cycles.clear();

@@ -62,12 +62,9 @@ fn grants_full_override(test: u8) -> bool {
     test == FULL_OVERRIDE_TEST
 }
 
-/// TL's shared successful-movement reset ceiling. Rotations increment
-/// both `lockresets` and the separate rotation-only `rotresets` (asset
-/// 28191), while shifts increment only `lockresets` (29709). Therefore
-/// translations and rotations share this counter; `rotresets` merely
-/// accelerates later gravity (28130-28132, 28214) and does not change
-/// placement reachability, so it is not part of the BFS state.
+/// Discrete BFS allows one-row falls on demand. Timed route recovery
+/// tracks movement and rotation resets separately: accelerated gravity
+/// can force a lock before the next input on a geometric path.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Visit {
     steps: u32,

@@ -14,7 +14,7 @@ use crate::time::Time;
 
 pub const REALTIME_RULES_VERSION: u8 = 2;
 const LOCK_DELAY_FRAMES: f64 = 30.0;
-const MAX_LOCK_RESETS: u8 = 15;
+pub(crate) const MAX_LOCK_RESETS: u8 = 15;
 
 fn legacy_rules_version() -> u8 {
     1
@@ -1046,31 +1046,59 @@ impl RealtimeGame {
     /// Assumes SDF ∞ and low gravity. Consume in order without intervening
     /// inputs or garbage events. A missing witness does not rule out a move.
     pub fn timed_input_path(&self, mv: crate::LegalMove) -> Option<Vec<InputEvent>> {
-        if self.timing.sdf != 41 || self.gravity > 0.080025 || !self.now.ticks().is_multiple_of(5) {
-            return None;
-        }
-        let mut events = Vec::new();
+        self.timed_input_paths([mv]).next()?
+    }
+
+    /// Lazily recover one [`Self::timed_input_path`] result per move, in order.
+    /// Invalid or unreachable targets yield `None` without ending the iterator.
+    /// The current piece and Hold each get at most one search per iterator.
+    /// Each path starts from this same state, not the previous path's end.
+    pub fn timed_input_paths(
+        &self,
+        moves: impl IntoIterator<Item = crate::LegalMove>,
+    ) -> impl Iterator<Item = Option<Vec<InputEvent>>> {
+        let supported =
+            self.timing.sdf == 41 && self.gravity <= 0.080025 && self.now.ticks().is_multiple_of(5);
+        let mut releases = smallvec::SmallVec::<[InputEvent; 3]>::new();
         for (key, held) in [
             (InputKey::SoftDrop, self.soft_drop_held),
             (InputKey::MoveLeft, self.left.held),
             (InputKey::MoveRight, self.right.held),
         ] {
             if held {
-                events.push(InputEvent {
+                releases.push(InputEvent {
                     at: self.now,
                     edge: KeyEdge::Up,
                     key,
                 });
             }
         }
-        events.extend(crate::movegen::timed::plan(
+        let mut plan = crate::movegen::timed::planner(
             &self.game,
-            mv,
             self.now,
             self.gravity,
-            self.falling_y,
+            crate::movegen::timed::FallState {
+                phase: self.falling_y.fract(),
+                low: self.lowest_y,
+                total: self.total_rotations,
+                turns: self.rotation_resets,
+                resets: self.lock_resets,
+            },
             self.handling.may_20g,
-        )?);
+        );
+        moves.into_iter().map(move |mv| {
+            if !supported {
+                return None;
+            }
+            self.verify_path(mv, plan(mv, &releases)?)
+        })
+    }
+
+    fn verify_path(
+        &self,
+        mv: crate::LegalMove,
+        events: Vec<InputEvent>,
+    ) -> Option<Vec<InputEvent>> {
         let deadline = events.last()?.at;
         let mut runtime = self.clone();
         let mut locked = false;
@@ -1160,6 +1188,78 @@ mod tests {
         );
         assert_eq!(runtime.game().pieces_placed(), 1);
         assert_eq!(runtime.game().time(), at);
+    }
+
+    #[test]
+    fn timed_input_paths_preserve_branch_order_and_validate_each_token() {
+        use InputKey::*;
+        let mut runtime = RealtimeGame::new(
+            42,
+            Handling {
+                sdf: 41.0,
+                may_20g: true,
+                safelock: false,
+                ..Handling::default()
+            },
+        )
+        .unwrap();
+        // Identical piece and target cells: only the Hold branch differs.
+        *runtime.game.test_state().hold = Some(runtime.game.current());
+        let at = Time::from_frame_subframe(1, 3);
+        for key in [MoveLeft, MoveRight, SoftDrop] {
+            runtime
+                .input(InputEvent {
+                    at,
+                    key,
+                    edge: KeyEdge::Down,
+                })
+                .unwrap();
+        }
+        let target = Placement {
+            state: runtime.ghost(),
+            spin: Spin::None,
+            steps: 1,
+        };
+        let current = runtime.game.resolve_move(target, false).unwrap();
+        let hold = runtime.game.resolve_move(target, true).unwrap();
+        let left = Placement {
+            state: target.state.offset(-1, 0),
+            ..target
+        };
+        let shifted = runtime.game.resolve_move(left, false).unwrap();
+        let other = RealtimeGame::restore(runtime.snapshot()).unwrap();
+        let foreign = other.game.resolve_move(target, false).unwrap();
+        let paths: Vec<_> = runtime
+            .timed_input_paths([hold, current, foreign, shifted, hold])
+            .collect();
+        assert_eq!(paths[2], None);
+        assert_eq!(paths[0], paths[4]);
+        let releases = [SoftDrop, MoveLeft, MoveRight].map(|key| InputEvent {
+            at,
+            key,
+            edge: KeyEdge::Up,
+        });
+        for (index, expected) in [(0, hold), (1, current), (3, shifted)] {
+            let path = paths[index].as_ref().unwrap();
+            assert!(path.starts_with(&releases));
+            let mut replay = runtime.clone();
+            let mut locks = Vec::new();
+            for &input in path {
+                for event in replay.input(input).unwrap() {
+                    if let RuntimeEvent::Locked {
+                        at,
+                        placement,
+                        used_hold,
+                        ..
+                    } = event
+                    {
+                        locks.push((at, placement.state, placement.spin, used_hold));
+                    }
+                }
+            }
+            let p = expected.placement();
+            assert_eq!(locks, [(at, p.state, p.spin, expected.uses_hold())]);
+        }
     }
 
     #[test]

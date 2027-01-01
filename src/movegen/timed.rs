@@ -1,7 +1,9 @@
 //! Lower bounds and candidate paths. One beat = 0.1 frame. SDF ∞,
-//! safelock off, low gravity (up to 0.080025G), fresh input control.
+//! safelock off, low gravity (up to 0.080025G).
 //! The relaxation grants maximum rotation boost even when no key sequence
 //! can build it. A positive lower bound still needs an executable witness.
+use crate::realtime::InputEvent;
+
 use super::*;
 #[cfg(test)]
 use serde::Serialize;
@@ -213,41 +215,57 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
     }
 }
 
-pub(crate) fn plan(
+// Only the predecessor graph is shared. Each target still needs its own
+// executable witness, including the fallback edges tried by `route`.
+pub(crate) fn planner(
     game: &Game,
-    mv: LegalMove,
     now: crate::Time,
     gravity: f64,
-    falling_y: f64,
+    fall: FallState,
     may20g: bool,
-) -> Option<Vec<crate::realtime::InputEvent>> {
-    use crate::realtime::{InputEvent, KeyEdge};
-    use route::Command;
-    game.validate_move(mv, now).ok()?;
-    let hold = mv.uses_hold();
-    let spawn = game.branch_start(hold)?;
-    let p = mv.placement();
-    if spawn.piece != p.state.piece {
-        return None;
+) -> impl FnMut(LegalMove, &[InputEvent]) -> Option<Vec<InputEvent>> {
+    let mut branches = [None, None];
+    move |mv, releases| {
+        game.validate_move(mv, now).ok()?;
+        let hold = mv.uses_hold();
+        let spawn = game.branch_start(hold)?;
+        let p = mv.placement();
+        if spawn.piece != p.state.piece {
+            return None;
+        }
+        let (input, menu) = branches[usize::from(hold)].get_or_insert_with(|| {
+            let input = Input {
+                board: Board {
+                    cols: game.board().cols,
+                    unknown_garbage_rows: game.board().unknown_garbage_rows,
+                    ..Board::default()
+                },
+                gravity,
+                fall,
+                subframe: ((now.ticks() / 5) % 10) as u16,
+                hold,
+                spawn,
+                may20g,
+            };
+            let menu = search(&input.board, input.spawn, input.hold, input.may20g);
+            (input, menu)
+        });
+        let target = output_key(&p.state, p.spin);
+        let goal = menu.goals.iter().find(|g| g.key == target)?;
+        let keys = menu.route(input, goal)?;
+        Some(input_events(now, releases, keys))
     }
-    let input = Input {
-        board: Board {
-            cols: game.board().cols,
-            unknown_garbage_rows: game.board().unknown_garbage_rows,
-            ..Board::default()
-        },
-        gravity,
-        phase: if hold { 0.96 } else { falling_y.fract() },
-        subframe: ((now.ticks() / 5) % 10) as u16,
-        hold,
-        spawn,
-        may20g,
-    };
-    let menu = search(&input.board, input.spawn, input.hold, input.may20g);
-    let target = output_key(&p.state, p.spin);
-    let goal = menu.goals.iter().find(|g| g.key == target)?;
-    let keys = menu.route(&input, goal)?;
-    let mut events = Vec::with_capacity(keys.len() * 2);
+}
+
+fn input_events(
+    now: crate::Time,
+    releases: &[InputEvent],
+    keys: Vec<(u16, route::Command)>,
+) -> Vec<InputEvent> {
+    use crate::realtime::KeyEdge;
+    use route::Command;
+    let mut events = Vec::with_capacity(releases.len() + keys.len() * 2);
+    events.extend_from_slice(releases);
     for (beat, command) in keys {
         let at = now + crate::Duration::from_subframes(beat.into());
         let (key, edge) = match command {
@@ -264,7 +282,108 @@ pub(crate) fn plan(
         };
         events.push(InputEvent { at, key, edge });
     }
-    Some(events)
+    events
+}
+
+#[cfg(test)]
+fn check_hold_lock(
+    mut game: crate::realtime::RealtimeGame,
+    swap: bool,
+    target: OutputKey,
+    delay: crate::Duration,
+) {
+    let candidate = game
+        .game()
+        .timed_moves(true)
+        .into_iter()
+        .find(|m| {
+            let p = m.action.placement();
+            m.action.uses_hold() == swap && output_key(&p.state, p.spin) == target
+        })
+        .unwrap();
+    assert_eq!(candidate.lower_bound, delay);
+    let deadline = game.now() + delay;
+    let events = game.timed_input_path(candidate.action).unwrap_or_else(|| {
+        panic!(
+            "missing route from {:?} to {target:?}",
+            game.game().active()
+        )
+    });
+    let mut locks = Vec::new();
+    for input in events {
+        for event in game.input(input).unwrap() {
+            if let crate::realtime::RuntimeEvent::Locked {
+                at,
+                placement,
+                used_hold,
+                ..
+            } = event
+            {
+                locks.push((at, output_key(&placement.state, placement.spin), used_hold));
+            }
+        }
+    }
+    assert_eq!(locks, [(deadline, target, true)]);
+    assert!(game.timed_input_path(candidate.action).is_none());
+}
+
+#[test]
+fn cross_the_last_gap_before_the_mini() {
+    use crate::realtime::{Handling, RealtimeGame};
+    use crate::{Duration, Time};
+
+    // Seed 29781 in lock-frontier: the held S can cross the last gap
+    // and rotate once more. Resume the same replay at the lip as well.
+    let board = Board {
+        cols: [
+            137438953471,
+            252188033023,
+            49512447,
+            44040191,
+            45366640639,
+            135560953855,
+            94403264767,
+            6710886144,
+            209715199,
+            942735359,
+        ],
+        ..Board::default()
+    };
+    let target = ([(7, 29), (7, 30), (8, 28), (8, 29)], Spin::Mini);
+    let gate = Piece::S.spawn().offset(4, 9);
+    for (active, turns, falling_y) in [(Piece::Z.spawn(), 0, 17.96), (gate, 48, 8.1)] {
+        let hold = active.piece == Piece::Z;
+        let mut snapshot = RealtimeGame::new(
+            29_781,
+            Handling {
+                sdf: 41.,
+                may_20g: true,
+                safelock: false,
+                ..Handling::default()
+            },
+        )
+        .unwrap()
+        .snapshot();
+        let state = &mut snapshot.game.observable;
+        state.board = board.cols;
+        state.active = active;
+        state.queue[0] = active.piece;
+        state.hold = Some(if hold { Piece::S } else { Piece::Z });
+        state.hold_used = !hold;
+        snapshot.now = Time::from_ticks(4290);
+        snapshot.falling_y = Some(falling_y);
+        snapshot.lowest_y = 20;
+        snapshot.grounded = board.collides_active(&active.offset(0, -1));
+        snapshot.rotation_resets = turns;
+        snapshot.total_rotations = turns.into();
+        snapshot.lock_resets = turns.min(31);
+        check_hold_lock(
+            RealtimeGame::restore(snapshot).unwrap(),
+            hold,
+            target,
+            Duration::from_subframes(1),
+        );
+    }
 }
 
 #[test]
@@ -282,15 +401,14 @@ fn clutch_well_needs_seventeen_beats() {
         spawn: Piece::O.spawn().offset(0, 8),
         hold: true,
         may20g: true,
-        phase: 0.96,
+        fall: FallState::fresh(20, 0.96),
         gravity: 0.02,
         subframe: 0,
     };
     let menu = search(&input.board, input.spawn, input.hold, input.may20g);
     let goal = menu.goals.iter().find(|g| g.key == target).unwrap();
     assert_eq!(goal.beat, 17);
-    use crate::Time;
-    use crate::realtime::{Handling, RealtimeGame, RuntimeEvent};
+    use crate::realtime::{Handling, RealtimeGame};
     let mut snapshot = RealtimeGame::new(
         67972583,
         Handling {
@@ -311,34 +429,12 @@ fn clutch_well_needs_seventeen_beats() {
     snapshot.lowest_y = state.active.y;
     snapshot.falling_y = Some(9.96);
     snapshot.grounded = true;
-    let mut game = RealtimeGame::restore(snapshot).unwrap();
-    let candidate = game
-        .game()
-        .timed_moves(true)
-        .into_iter()
-        .find(|m| {
-            let p = m.action.placement();
-            m.action.uses_hold() && output_key(&p.state, p.spin) == target
-        })
-        .unwrap();
-    assert_eq!(candidate.lower_bound, crate::Duration::from_subframes(17));
-    let events = game.timed_input_path(candidate.action).unwrap();
-    let mut locks = Vec::new();
-    for input in events {
-        for event in game.input(input).unwrap() {
-            if let RuntimeEvent::Locked {
-                at,
-                placement,
-                used_hold,
-                ..
-            } = event
-            {
-                locks.push((at, output_key(&placement.state, placement.spin), used_hold));
-            }
-        }
-    }
-    assert_eq!(locks, [(Time::from_frame_subframe(1, 7), target, true)]);
-    assert!(game.timed_input_path(candidate.action).is_none());
+    check_hold_lock(
+        RealtimeGame::restore(snapshot).unwrap(),
+        true,
+        target,
+        crate::Duration::from_subframes(17),
+    );
     if let Some(dir) = std::env::var_os("TIMING_OUTPUT") {
         let path = menu.route(&input, goal).unwrap();
         let file = std::fs::File::create(std::path::PathBuf::from(dir).join("well.json")).unwrap();
@@ -387,12 +483,39 @@ struct Menu<T> {
     targets: Option<Vec<T>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FallState {
+    pub(crate) phase: f64,
+    pub(crate) low: i8,
+    pub(crate) total: u64,
+    pub(crate) turns: u8,
+    pub(crate) resets: u8,
+}
+
+impl FallState {
+    fn fresh(low: i8, phase: f64) -> Self {
+        Self {
+            low,
+            phase,
+            total: 0,
+            turns: 0,
+            resets: 0,
+        }
+    }
+
+    fn rotate(&mut self, count: u8) {
+        self.total += u64::from(count);
+        self.turns = (self.turns + count).min(63);
+        self.resets = (self.resets + count).min(31);
+    }
+}
+
 struct Input {
     board: Board,
     spawn: PieceState,
     hold: bool,
     may20g: bool,
-    phase: f64,
+    fall: FallState,
     gravity: f64,
     subframe: u16,
 }
@@ -694,7 +817,7 @@ fn compare_menus() {
             hold: b.hold,
             may20g: b.may20g,
             gravity: b.g,
-            phase: if b.hold { 0.96 } else { b.fy.fract() },
+            fall: FallState::fresh(active.y, b.fy.fract()),
             subframe: ((b.clock * 10.0).round() as u64 % 10) as u16,
         };
         compare_public(&input.board, spawn);

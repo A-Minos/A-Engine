@@ -9,6 +9,18 @@ description = "TETR.IO Season 2 Tetra League rules and realtime input simulation
 test-utils = []
 slow-movegen-regression = []
 
+[[example]]
+name = "o-frontier"
+path = "experiments/o-frontier/search.rs"
+
+[[example]]
+name = "kick-frontier"
+path = "experiments/kick-frontier.rs"
+
+[[example]]
+name = "lock-frontier"
+path = "experiments/lock-frontier.rs"
+
 [[test]]
 name = "movegen_regression"
 required-features = ["slow-movegen-regression"]
