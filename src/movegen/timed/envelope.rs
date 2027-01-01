@@ -116,7 +116,8 @@ impl Envelope {
                 .map(move |g| {
                     let start = inputs.len();
                     inputs.extend_from_slice(releases);
-                    self.menu.opening(&self.input, g.node, inputs);
+                    self.menu
+                        .append_taps(self.input.hold, g.node, self.input.clock.now, inputs);
                     finish(inputs, start);
                     (g.key.1, g.rest, start..inputs.len())
                 }),
@@ -145,13 +146,16 @@ impl Envelope {
                 return None;
             }
         }
-        let mut keys = Vec::new();
-        let from = self.menu.taps(self.input.hold, goal.node, &mut keys);
+        let mut tapped = false;
+        let from = self
+            .menu
+            .walk_taps(self.input.hold, goal.node, |_, _| tapped = true);
         let at = self.input.clock.now + Duration::from_subframes(goal.beat.into());
-        if keys.is_empty() || !fly(from, at, inputs) {
+        if !tapped || !fly(from, at, inputs) {
             return None;
         }
-        append_events(self.input.clock.now, &[], &keys, inputs);
+        self.menu
+            .append_taps(self.input.hold, goal.node, at, inputs);
         Some((at, goal.rest))
     }
 
@@ -160,7 +164,7 @@ impl Envelope {
         key: OutputKey,
         releases: &[InputEvent],
         inputs: &mut Vec<InputEvent>,
-    ) -> Option<PieceState> {
+    ) -> Option<(PieceState, Charges)> {
         let i = self.menu.goals.binary_search_by_key(&key, |g| g.key).ok()?;
         let goal = &self.menu.goals[i];
         // With infinite soft drop one segment already reaches support.
@@ -169,8 +173,8 @@ impl Envelope {
         let keys =
             self.menu
                 .candidate(&self.input, goal, &mut self.failed, self.input.sdf == 41)?;
-        append_events(self.input.clock.now, releases, &keys, inputs);
-        Some(goal.rest)
+        let charges = append_events(self.input.clock.now, releases, &keys, inputs);
+        Some((goal.rest, charges))
     }
 }
 

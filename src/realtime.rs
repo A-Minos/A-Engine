@@ -1258,14 +1258,9 @@ impl RealtimeGame {
             }
             let p = mv.placement();
             let key = crate::movegen::output_key(&p.state, p.spin);
-            let lock = self
-                .verify_path(
-                    key,
-                    self.game.hold_used() || mv.uses_hold(),
-                    plan(mv, &releases)?,
-                    None,
-                )?
-                .lock;
+            let (events, charges) = plan(mv, &releases)?;
+            let held = self.game.hold_used() || mv.uses_hold();
+            let lock = self.verify_path(key, held, events, None, &charges)?.lock;
             (lock.state.piece == p.state.piece).then_some(lock.inputs)
         })
     }
@@ -1276,6 +1271,7 @@ impl RealtimeGame {
         held: bool,
         events: I,
         columns: Option<&CollisionMap>,
+        charges: &[(usize, u8)],
     ) -> Option<Verified<I>> {
         let mut arrival = None;
         let mut remaining = events.as_ref();
@@ -1283,10 +1279,6 @@ impl RealtimeGame {
         let mut runtime = self.clone();
         let mut result = None;
         while let Some((&event, tail)) = remaining.split_first() {
-            let touchdown = event.at == deadline
-                && event.at > runtime.now
-                && event.key == InputKey::SoftDrop
-                && event.edge == KeyEdge::Up;
             let mut map = columns.filter(|_| result.is_none() && runtime.game.hold_used() == held);
             if runtime.now != event.at {
                 let rays = map.filter(|_| !runtime.left.held && !runtime.right.held);
@@ -1304,6 +1296,20 @@ impl RealtimeGame {
                         result = Some(placement);
                         map = None;
                     }
+                }
+                // An unheld fall reaches the cut before its first tap.
+                // A held fall also needs the release in the shared prefix.
+                let release = event.key == InputKey::SoftDrop && event.edge == KeyEdge::Up;
+                if event.at == deadline
+                    && result.is_none()
+                    && runtime.safe_lock_steps == 0
+                    && runtime.game.hold_used() == held
+                    && (release || !runtime.soft_drop_held)
+                {
+                    arrival = Some((
+                        runtime.game.active(),
+                        events.as_ref().len() - remaining.len() + usize::from(release),
+                    ));
                 }
             }
             // A flight may use a different inverse pair from the one
@@ -1331,11 +1337,17 @@ impl RealtimeGame {
                     && runtime.game.active() == from
                     && (from.x == via.x || kick == from.y && runtime.total_rotations > 30)
                 {
-                    let n = rest
-                        .chunks_exact(4)
-                        .take(31)
-                        .take_while(|keys| *keys == pair)
-                        .count();
+                    // The compiler knows the length of each charge it
+                    // expanded. Scan only unmarked runs, e.g. copied flights.
+                    let start = events.as_ref().len() - rest.len() - pair.len();
+                    let n = match charges.binary_search_by_key(&start, |c| c.0) {
+                        Ok(i) => usize::from(charges[i].1 - 1),
+                        Err(_) => rest
+                            .chunks_exact(4)
+                            .take(31)
+                            .take_while(|keys| *keys == pair)
+                            .count(),
+                    };
                     if n != 0 {
                         runtime.count_turns(2 * n as u8);
                         remaining = &rest[4 * n..];
@@ -1352,16 +1364,6 @@ impl RealtimeGame {
                 }
                 result = Some(runtime.lock_placement().ok()?);
                 break;
-            }
-            if touchdown
-                && result.is_none()
-                && runtime.safe_lock_steps == 0
-                && runtime.game.hold_used() == held
-            {
-                arrival = Some((
-                    runtime.game.active(),
-                    events.as_ref().len() - remaining.len(),
-                ));
             }
         }
         let p = result?;

@@ -111,7 +111,12 @@ impl Step {
 impl MenuSearch {
     // Recover just the taps on the final cut and the pose they start
     // from. On cut zero this is the entire approach, including Hold.
-    fn walk_taps(&self, hold: bool, i: usize, mut emit: impl FnMut(InputKey, bool)) -> PieceState {
+    pub(super) fn walk_taps(
+        &self,
+        hold: bool,
+        i: usize,
+        mut emit: impl FnMut(InputKey, bool),
+    ) -> PieceState {
         let mut node = &self.nodes[i];
         while let Parent::From(parent) = node.parent {
             let from = &self.nodes[parent];
@@ -138,29 +143,14 @@ impl MenuSearch {
         node.pose
     }
 
-    pub(super) fn taps(&self, hold: bool, i: usize, keys: &mut Keys) -> PieceState {
-        keys.clear();
-        let beat = self.nodes[i].beat;
-        let pose = self.walk_taps(hold, i, |key, slam| {
-            if slam {
-                keys.extend([(beat, SoftUp), (beat, Tap(key)), (beat, SoftDown)]);
-            } else {
-                keys.push((beat, Tap(key)));
-            }
-        });
-        keys.reverse();
-        pose
-    }
-
-    // Each tap shares the opening timestamp. Append its edges backwards
-    // while following the parents; leave any initial releases in place.
+    // Append edges backwards while following the parents on this cut.
+    // Leave any initial releases and the preceding flight in place.
     #[inline]
-    pub(super) fn opening(&self, input: &Input, i: usize, inputs: &mut Vec<InputEvent>) {
+    pub(super) fn append_taps(&self, hold: bool, i: usize, at: Time, inputs: &mut Vec<InputEvent>) {
         use crate::realtime::KeyEdge::*;
         let start = inputs.len();
-        let at = input.clock.now;
         let event = |key, edge| InputEvent { at, key, edge };
-        self.walk_taps(input.hold, i, |key, slam| {
+        self.walk_taps(hold, i, |key, slam| {
             let up = event(key, Up);
             let down = event(key, Down);
             if slam {
@@ -193,11 +183,19 @@ impl MenuSearch {
     ) -> Option<Keys> {
         if goal.beat == 0 {
             let mut keys = Vec::with_capacity(10);
-            self.taps(input.hold, goal.node, &mut keys);
+            self.walk_taps(input.hold, goal.node, |key, slam| {
+                if slam {
+                    keys.extend([(0, SoftUp), (0, Tap(key)), (0, SoftDown)]);
+                } else {
+                    keys.push((0, Tap(key)));
+                }
+            });
+            keys.reverse();
             keys.push((0, Tap(HardDrop)));
             return Some(keys);
         }
         let board = &input.board;
+        let map = &self.map;
         // Taps after the final descent cost no time or phase. If this
         // particular prefix cannot reach the cut, changing those taps
         // cannot repair it. Other entries into the same pose remain live.
@@ -227,14 +225,14 @@ impl MenuSearch {
                 }
                 match node.parent {
                     Parent::Spawn | Parent::HoldSlam => {
-                        let mut keys = compile(input, goal, node, &steps, false, greedy);
+                        let mut keys = compile(input, map, goal, node, &steps, false, greedy);
                         if keys.is_none() && prime {
-                            keys = compile(input, goal, node, &steps, true, greedy);
+                            keys = compile(input, map, goal, node, &steps, true, greedy);
                         }
                         if keys.is_none()
                             && let Some(k) = air_exit
                         {
-                            keys = slide_in(input, goal, node, &mut steps, k, greedy);
+                            keys = slide_in(input, map, goal, node, &mut steps, k, greedy);
                         }
                         if keys.is_none() {
                             failed.resize(self.nodes.len(), false);
@@ -292,7 +290,7 @@ impl MenuSearch {
                         && from.y == node.pose.y
                         && from.x.abs_diff(node.pose.x) == 1
                         && input.clock.gravity < 20.
-                        && !board.collides_active(&via)
+                        && !map.collides(&via)
                     {
                         steps.push(Step {
                             pose: via,
@@ -312,7 +310,6 @@ impl MenuSearch {
         }
         // Later arrivals on the same layer can carry more phase than the
         // first chain. Try those before revisiting the earliest entries.
-        let map = CollisionMap::new(board, input.spawn.piece);
         for (i, node) in self
             .nodes
             .iter()
@@ -368,18 +365,19 @@ struct Cycle {
 // rotation collides. Callers must account for the first phase reset
 // or know that the piece has already spent its kick privilege.
 pub(crate) fn charge_pair(
-    board: &Board,
+    blocked: impl Fn(&PieceState) -> bool,
     pose: PieceState,
     allow_kick: bool,
 ) -> Option<(u8, [InputKey; 2])> {
     [2, 1, 3].into_iter().find_map(|d| {
         let rot = (pose.rot + d) % 4;
-        if board.collides_active(&PieceState { rot, ..pose }) {
+        if blocked(&PieceState { rot, ..pose }) {
             if !allow_kick {
                 return None;
             }
-            let via = rotate(board, pose, rot)?.state;
-            if via.y != pose.y || rotate(board, via, pose.rot)?.state != pose {
+            let turn = |state, target| crate::movement::turn_pose(state, target, pose.y, &blocked);
+            let (via, _) = turn(pose, rot)?;
+            if via.y != pose.y || turn(via, pose.rot)?.0 != pose {
                 return None;
             }
         }
@@ -393,16 +391,16 @@ pub(crate) fn charge_pair(
 // A charge can be built one column away if the piece returns before
 // the clock advances. The two lateral taps consume resets, not turns.
 pub(crate) fn charge_site(
-    board: &Board,
+    blocked: impl Fn(&PieceState) -> bool,
     pose: PieceState,
     allow_kick: bool,
 ) -> Option<(i8, [InputKey; 2])> {
     [0, -1, 1].into_iter().find_map(|dx| {
         let site = pose.offset(dx, 0);
-        if dx != 0 && board.collides_active(&site) {
+        if dx != 0 && blocked(&site) {
             return None;
         }
-        charge_pair(board, site, allow_kick).map(|(_, pair)| (dx, pair))
+        charge_pair(&blocked, site, allow_kick).map(|(_, pair)| (dx, pair))
     })
 }
 
@@ -454,7 +452,7 @@ struct Cut {
 }
 
 struct Route<'a> {
-    board: &'a Board,
+    map: &'a CollisionMap,
     sdf: u8,
     deadline: u16,
     keys: Keys,
@@ -533,8 +531,6 @@ impl Route<'_> {
         'cuts: for dt in (1..=limit).rev() {
             let frames = f64::from(sub + dt) / 10.0 - f64::from(sub) / 10.0;
             let later = end - t - dt;
-            let mut after = clock;
-            after.advance(dt);
             let earliest =
                 required + f64::from(dt) * envelope::max_distance(clock.gravity, self.sdf);
             // A single long cut loses the finite SDF minimum of the
@@ -554,6 +550,8 @@ impl Route<'_> {
             if fast + 0.5 * frames * 33.0 < need {
                 continue;
             }
+            let mut after = clock;
+            after.advance(dt);
             // Before the deadline prefer fast cuts. At the deadline try
             // the shortest charge first. Beyond turn 30 each extra turn
             // contributes half a row per frame. Truncate the inverse to
@@ -715,7 +713,7 @@ impl Route<'_> {
             self.follow(flight.tail, flight.exit.pose, t, clock, fall, flight.prime)
         } else {
             let local = charge_site(
-                self.board,
+                |p| self.map.collides(p),
                 PieceState {
                     y,
                     ..flight.exit.pose
@@ -759,7 +757,8 @@ impl Route<'_> {
                 ..
             } = exit;
             if self.deadline > t
-                && let Some((_, pair)) = charge_pair(self.board, pose, fall.total > 30)
+                && let Some((_, pair)) =
+                    charge_pair(|p| self.map.collides(p), pose, fall.total > 30)
             {
                 if prime {
                     self.keys.push((t, Pairs(pair, 16)));
@@ -772,8 +771,7 @@ impl Route<'_> {
                     rotation_targets(pose.rot)
                         .into_iter()
                         .find(|&rot| {
-                            rot != next.rot
-                                && !self.board.collides_active(&PieceState { rot, ..pose })
+                            rot != next.rot && !self.map.collides(&PieceState { rot, ..pose })
                         })
                         .map(|rot| [rotation_key(pose.rot, rot), rotation_key(rot, next.rot)])
                 } else {
@@ -805,7 +803,30 @@ impl Route<'_> {
                     self.keys.push((t, Tap(key)));
                 }
             } else {
-                let landing = self.board.collides_active(&next.offset(0, -1));
+                // At 51 turns even one beat travels more than a row.
+                // Until a new low, no choice of cuts on this flight
+                // can prevent a forced lock one row into the next.
+                if self.sdf != 41
+                    && fall.turns > 50
+                    && fall.resets >= crate::realtime::MAX_LOCK_RESETS
+                    && next.y >= fall.low
+                {
+                    let mut from = next;
+                    for step in steps.iter().rev() {
+                        let to = step.pose;
+                        if to.y < fall.low {
+                            break;
+                        }
+                        if step.beat != end {
+                            if to == from.offset(0, -1) && self.map.collides(&to.offset(0, -1)) {
+                                return false;
+                            }
+                            break;
+                        }
+                        from = to;
+                    }
+                }
+                let landing = self.map.collides(&next.offset(0, -1));
                 let flight = Descent {
                     exit,
                     landing,
@@ -840,6 +861,7 @@ impl Route<'_> {
 // band, fall beside the support instead and slide back on the same cut.
 fn slide_in(
     input: &Input,
+    map: &CollisionMap,
     goal: &Landing,
     root: Node,
     steps: &mut Vec<Step>,
@@ -847,10 +869,9 @@ fn slide_in(
     greedy: bool,
 ) -> Option<Keys> {
     let exit = steps[k];
-    if !input.board.collides_active(&exit.pose.offset(0, -1)) {
+    if !map.collides(&exit.pose.offset(0, -1)) {
         return None;
     }
-    let map = CollisionMap::new(&input.board, input.spawn.piece);
     for dx in [-1, 1] {
         let side = exit.pose.offset(dx, 0);
         let top = PieceState {
@@ -869,7 +890,7 @@ fn slide_in(
                 min_phase: 0.,
             },
         );
-        if let Some(keys) = compile(input, goal, root, steps, false, greedy) {
+        if let Some(keys) = compile(input, map, goal, root, steps, false, greedy) {
             return Some(keys);
         }
         steps.drain(k + 1..k + 3);
@@ -879,6 +900,7 @@ fn slide_in(
 
 fn compile(
     input: &Input,
+    map: &CollisionMap,
     goal: &Landing,
     root: Node,
     steps: &[Step],
@@ -886,7 +908,7 @@ fn compile(
     greedy: bool,
 ) -> Option<Keys> {
     let mut route = Route {
-        board: &input.board,
+        map,
         sdf: input.sdf,
         deadline: goal.beat,
         keys: Vec::with_capacity(steps.len() + 3 * usize::from(goal.beat) + 2),

@@ -243,10 +243,10 @@ struct Landing {
     node: usize,
 }
 
-#[derive(Default)]
 struct MenuSearch {
     goals: Vec<Landing>,
     nodes: Vec<Node>,
+    map: CollisionMap,
 }
 
 // Only legal poses reach the queue. A 4×4 origin can extend three cells
@@ -322,9 +322,6 @@ impl<const CHECK_LOCK: bool, const N: usize> Layer<CHECK_LOCK, N> {
 }
 
 fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool, start: Start) -> MenuSearch {
-    if board.collides_active(&spawn) {
-        return MenuSearch::default();
-    }
     search_layers::<false>(board, spawn, hold, may20g, start.branch(hold), None)
 }
 
@@ -337,6 +334,13 @@ fn search_layers<const CHECK_LOCK: bool>(
     envelope: Option<envelope::Limits>,
 ) -> MenuSearch {
     let map = CollisionMap::new(board, spawn.piece);
+    if envelope.is_none() && map.collides(&spawn) {
+        return MenuSearch {
+            goals: Vec::new(),
+            nodes: Vec::new(),
+            map,
+        };
+    }
     // A non-T turn yields Mini exactly when all four neighbours collide.
     // A shift or descent always leaves a legal neighbour behind. Thus Spin
     // is a function of pose if the branch starts mobile with no saved Spin.
@@ -348,9 +352,9 @@ fn search_layers<const CHECK_LOCK: bool>(
             .into_iter()
             .any(|(dx, dy)| !map.collides(&spawn.offset(dx, dy)))
     {
-        run_layers::<false, POSE_SLOTS>(board, spawn, hold, may20g, start, envelope, &map)
+        run_layers::<false, POSE_SLOTS>(board, spawn, hold, may20g, start, envelope, map)
     } else {
-        run_layers::<CHECK_LOCK, PHASE_SLOTS>(board, spawn, hold, may20g, start, envelope, &map)
+        run_layers::<CHECK_LOCK, PHASE_SLOTS>(board, spawn, hold, may20g, start, envelope, map)
     }
 }
 
@@ -361,7 +365,7 @@ fn run_layers<const CHECK_LOCK: bool, const N: usize>(
     may20g: bool,
     start: Start,
     envelope: Option<envelope::Limits>,
-    map: &CollisionMap,
+    map: CollisionMap,
 ) -> MenuSearch {
     let mut clock = start.clock;
     // A trapped piece must kick before it can fall, shift, or build up
@@ -521,27 +525,30 @@ fn run_layers<const CHECK_LOCK: bool, const N: usize>(
         {
             entry = None;
             let phase_limit = start.phase_limit(beat, clock.gravity, sdf);
-            for rot in 0..4 {
-                for x in -NODE_X_OFF..NODE_X_N as i8 - NODE_X_OFF {
-                    let mut pose = PieceState {
-                        x,
-                        y: top,
-                        rot,
-                        ..spawn
-                    };
-                    // The compressed band can end at a buried opening.
-                    // A flight through the sky must still enter from above.
-                    if map.collides(&pose.offset(0, 1)) {
+            // A flight through the sky must enter from above and stay
+            // inside the first contiguous run of legal origins.
+            let first = 1u64 << (top + NODE_Y_OFF);
+            for (rot, columns) in map.legal.iter().enumerate() {
+                for (column, &legal) in columns.iter().enumerate() {
+                    if legal & (first << 1) == 0 {
                         continue;
                     }
+                    let mut pose = PieceState {
+                        x: column as i8 - MAP_X_OFF,
+                        y: top,
+                        rot: rot as u8,
+                        ..spawn
+                    };
+                    let mut bit = first;
                     let mut remaining = phase;
-                    while !map.collides(&pose) {
+                    while legal & bit != 0 {
                         layer.push(pose, Spin::None, remaining.min(phase_limit), Parent::Air, 0);
                         if remaining <= ROW {
                             break;
                         }
                         remaining -= ROW;
                         pose.y -= 1;
+                        bit >>= 1;
                     }
                 }
             }
@@ -792,6 +799,7 @@ fn run_layers<const CHECK_LOCK: bool, const N: usize>(
     MenuSearch {
         goals,
         nodes: layer.queue,
+        map,
     }
 }
 
@@ -802,7 +810,7 @@ pub(crate) fn planner(
     clock: Clock,
     fall: FallState,
     may20g: bool,
-) -> impl FnMut(LegalMove, &[InputEvent]) -> Option<Vec<InputEvent>> {
+) -> impl FnMut(LegalMove, &[InputEvent]) -> Option<(Vec<InputEvent>, Charges)> {
     let mut branches = [None, None];
     move |mv, releases| {
         game.validate_move(mv, clock.now).ok()?;
@@ -833,19 +841,25 @@ pub(crate) fn planner(
         let goal = menu.goals.iter().find(|g| g.key == target)?;
         let keys = menu.route(input, goal, routes)?;
         let mut inputs = Vec::new();
-        append_events(clock.now, releases, &keys, &mut inputs);
-        Some(inputs)
+        let charges = append_events(clock.now, releases, &keys, &mut inputs);
+        Some((inputs, charges))
     }
 }
+
+// Edge offset and inverse pairs in each repeated run. Keep the common
+// case of one charge per subframe within one frame inline.
+type Charges = smallvec::SmallVec<[(usize, u8); 10]>;
 
 fn append_events(
     now: crate::Time,
     releases: &[InputEvent],
     keys: &[(u16, route::Command)],
     events: &mut Vec<InputEvent>,
-) {
+) -> Charges {
     use crate::realtime::KeyEdge;
     use route::Command;
+    let mut charges = Charges::new();
+    let start = events.len();
     events.reserve(releases.len() + keys.len() * 2);
     events.extend_from_slice(releases);
     for &(beat, command) in keys {
@@ -860,6 +874,9 @@ fn append_events(
                 (key, KeyEdge::Up)
             }
             Command::Pairs(pair, n) => {
+                if n > 1 {
+                    charges.push((events.len() - start, n));
+                }
                 crate::realtime::turn_pairs(events, at, pair, usize::from(n));
                 continue;
             }
@@ -868,6 +885,7 @@ fn append_events(
         };
         events.push(InputEvent { at, key, edge });
     }
+    charges
 }
 
 #[cfg(test)]

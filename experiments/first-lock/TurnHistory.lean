@@ -244,17 +244,25 @@ theorem selected (b : Body) : (select b).fits b := by
     · assumption
     · trivial
 
--- The final segment in Slice::allows has one beat left. Enumerate the
--- ten possible subframe origins with the model's two rounded endpoints.
-private theorem elapsed (s : State) (aligned : s.now.val%5 = 0) :
-    minimum.units ≤ (duration s 0).units := by
-  have check : ∀ i : Fin 10,
-      minimum.units ≤ (frac (i.val*5+5) 50 - frac (i.val*5) 50).units := by decide
-  let i : Fin 10 := ⟨s.now.val%50/5,by omega⟩
-  have pos : s.now.val%50 = i.val*5 := by dsimp only [i];omega
-  have step : endTick s 0 - s.now.val = 5 := by
-    simp only [endTick,show (0:Fin 10).val = 0 from rfl];omega
-  rw [duration];dsimp only;rw [step,pos,Nat.add_comm 5];exact check i
+-- Both the final turn mask and the pressure table use the shortest
+-- possible interval between two independently rounded endpoints.
+theorem expires (s : State) (d : Fin 10) (aligned : s.now.val%5 = 0)
+    (late : s.body.locking + minimum > 30) : s.body.locking + duration s d > 30 := by
+  have grid : ∀ i j : Fin 10, minimum.units ≤
+      (frac (i.val*5+(j.val+1)*5) 50 - frac (i.val*5) 50).units := by decide
+  have elapsed : minimum.units ≤ (duration s d).units := by
+    let i : Fin 10 := ⟨s.now.val%50/5,by omega⟩
+    have stamp : s.now.val%50 = i.val*5 := by dsimp only [i];omega
+    have diff : endTick s d-s.now.val+s.now.val%50 = i.val*5+(d.val+1)*5 := by
+      dsimp only [endTick,i];omega
+    rw [duration];dsimp only;rw [diff,stamp];exact grid i d
+  have pos : 0 ≤ s.body.locking.units+minimum.units := by
+    apply Int.not_lt.mp;intro neg
+    change (30:Scalar).units < (round (s.body.locking.units+minimum.units) 1).units at late
+    rw [round_value,if_pos neg] at late
+    have : 0 < (30:Scalar).units := by decide
+    omega
+  exact Int.lt_of_lt_of_le late (round_le pos (Int.add_le_add_left elapsed _) (by decide))
 
 -- A positive blocked probe is different from exhausting distance on
 -- support. Save the body at the blocked probe, before lock() and its slam.
@@ -330,16 +338,8 @@ theorem live_contact (s : State) (h : Good s.body) (aligned : s.now.val%5 = 0)
   obtain ⟨path,ok,_,low⟩ := impact_history (w:=w) next h 41 d hit _ _ alive
   constructor
   · rintro ⟨_,late⟩
-    have pos : 0 ≤ s.body.locking.units+minimum.units := by
-      apply Int.not_lt.mp;intro neg
-      change (30:Scalar).units < (round (s.body.locking.units+minimum.units) 1).units at late
-      rw [round_value,if_pos neg] at late
-      have : 0 < (30:Scalar).units := by decide
-      omega
-    have le : (s.body.locking+minimum).units ≤ (s.body.locking+duration s 0).units :=
-      round_le pos (Int.add_le_add_left (elapsed s aligned) _) (by decide)
     rw [path.timer] at ok
-    exact ok (Int.lt_of_lt_of_le late le)
+    exact ok (expires s 0 aligned late)
   · intro spent
     rcases path.counters with ⟨_,same,_⟩|⟨_,lower⟩
     · rw [same] at low

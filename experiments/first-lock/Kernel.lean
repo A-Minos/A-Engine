@@ -1,4 +1,5 @@
 import Replay
+import Lifetime
 open Lean FirstLock
 
 namespace Concrete
@@ -29,8 +30,9 @@ def variants (soft : Bool) :=
   let s := {p.1.square with soft}
   [s,{s with body := {s.body with spin := .mini}}]
 
-def cert : Cover := ⟨⟨(variants false ++ variants true).toArray,fun s =>
-  (if s.soft then 2 else 0) + if s.body.spin == .plain then 0 else 1⟩,2^64-1⟩
+def cert : Cover :=
+  ⟨⟨(variants false ++ variants true).toArray,fun s =>
+    (if s.soft then 2 else 0) + if s.body.spin == .plain then 0 else 1⟩,Lifetime.cutoff p.1⟩
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 4000 in
@@ -38,7 +40,10 @@ theorem accepted : checkMenu w p cert cs := by decide
 
 theorem exact_menu (z : Target) (t : Nat) :
     (∃ c ∈ cs, c.z.key = z.key ∧ c.time = t) ↔ ∃ l, search w p z = some (t,l) := by
-  exact (Verified.of_menu accepted).unbounded z t
+  have src : Lifetime.Source w p.1 := by
+    apply Lifetime.snapshot <;> try decide
+    exact ⟨w.handling.sdf.floor.toNat,by decide,by decide,by decide⟩
+  exact (Lifetime.full src (Verified.of_menu accepted)).unbounded z t
 
 #print axioms Concrete.exact_menu
 end Concrete

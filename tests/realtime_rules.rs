@@ -538,6 +538,48 @@ fn a_new_low_clears_pressure_but_can_still_expire_the_timer() {
 }
 
 #[test]
+fn a_natural_lock_needs_excess_after_rounding_the_cut_endpoints() {
+    // At full charge the O can travel exactly three rows from 0 to .1.
+    // From .3 to .4 the rounded interval is slightly longer: the same
+    // drop now probes support and expires the inherited timer.
+    for start in [0, 15] {
+        let mut s = pocket_start(Piece::O);
+        s.now = Time::from_ticks(start);
+        s.game.observable.hold_used = true;
+        s.game.observable.board[3] = (1 << 23) - 1;
+        s.game.observable.board[4] = 1 << 17;
+        s.game.observable.board[6] = (1 << 23) - 1;
+        s.handling.sdf = 10.;
+        s.handling.safelock = true;
+        s.safe_lock_steps = 2;
+        s.gravity = 1.35;
+        s.lock_resets = 15;
+        s.rotation_resets = 63;
+        s.total_rotations = 63;
+        s.locking = Some(30.);
+        let mut g = RealtimeGame::restore(s).unwrap();
+        let end = Time::from_ticks(start + 5);
+        let locks = g.first_locks_until(end);
+        if start == 0 {
+            assert!(locks.is_empty());
+            continue;
+        }
+        assert_eq!(locks.len(), 1);
+        let lock = &locks[0];
+        assert_eq!((lock.at, lock.state.y), (end, 17));
+        let events = lock
+            .inputs
+            .iter()
+            .flat_map(|&e| g.input(e).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(&events[..], [RuntimeEvent::Locked { at, placement, used_hold: true, .. }]
+            if *at == lock.at && placement.state == lock.state && placement.spin == Spin::None)
+        );
+    }
+}
+
+#[test]
 fn hold_clears_the_timer_but_keeps_the_hard_drop_embargo() {
     // Turning into this slot gives Mini. A plain T has to descend,
     // setting a new low and losing its resets. Only the original T can

@@ -1,7 +1,7 @@
 //! The last positive segment has exactly one possible duration. Work back
 //! from its exits with one bit per local rotation count. A forced contact
 //! must itself score, even if the pose could turn into the target later.
-use super::{Body, Edge, Graph, LOCK_DELAY_FRAMES, MAX_LOCK_RESETS, Need, RealtimeGame, VecDeque};
+use super::{Body, Edge, Graph, MAX_LOCK_RESETS, Need, RealtimeGame, VecDeque, expiring};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Turns {
@@ -18,9 +18,7 @@ impl Turns {
     };
 
     fn allows(self, b: Body) -> bool {
-        let mask = if b.resets + 1 >= MAX_LOCK_RESETS
-            && f64::from_bits(b.locking) + (0.1 - f64::EPSILON) > LOCK_DELAY_FRAMES
-        {
+        let mask = if expiring(b.resets, f64::from_bits(b.locking)) {
             self.expiring
         } else if b.resets >= MAX_LOCK_RESETS {
             self.spent

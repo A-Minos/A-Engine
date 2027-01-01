@@ -132,34 +132,57 @@ def saturate (m : Motion S) : Nat → Table S → Table S
     | [] => xs
     | w :: _ => saturate m n (w :: xs)
 
-private theorem saturate_correct (m : Motion S) (s : S) (u : List S) (hu : ∀ x, x ∈ u)
+-- It suffices to cover the destinations of transitions which actually
+-- change a reachable state. No live source or key outside that cover
+-- needs a slot for a second visit.
+def Destinations (m : Motion S) (s : S) (u : List S) :=
+  ∀ (l : List Action) (a : Action), a ∈ actions →
+    let x := l.foldl m.step s
+    m.step x a ≠ x → m.step x a ∈ u
+
+private theorem progress (m : Motion S) (s : S) (u : List S) (hu : Destinations m s u)
+    (xs : Table S) (valid : witnessed m s xs) (w : Trail S) (hw : w ∈ missing m xs) :
+    leftCount (w::xs) u < leftCount xs u ∧ witnessed m s (w::xs) := by
+  obtain ⟨edge,fresh⟩ := List.mem_filter.mp hw
+  obtain ⟨z,hz,a,mem,rfl⟩ := (mem_fringe ..).mp edge
+  have new : m.step z.1 a ∉ xs.map Prod.fst := of_decide_eq_true fresh
+  have hit := hu z.2 a mem
+  rw [valid z hz] at hit
+  have changed : m.step z.1 a ≠ z.1 := fun eq =>
+    new (eq.symm ▸ List.mem_map_of_mem Prod.fst hz)
+  refine ⟨(decreases xs (next m z a) u new).2 (hit changed),?_⟩
+  intro v hv
+  rcases List.mem_cons.mp hv with rfl|rest
+  · simp only [next,List.foldl_append,valid z hz,List.foldl_cons,List.foldl_nil]
+  · exact valid v rest
+
+private theorem saturate_correct (m : Motion S) (s : S) (u : List S) (hu : Destinations m s u)
     (n : Nat) (xs : Table S) (enough : leftCount xs u ≤ n)
-    (start : reached xs s) (valid : witnessed m s xs) : Certificate m s (saturate m n xs) := by
+    (start : reached xs s) (valid : witnessed m s xs) :
+    Certificate m s (saturate m n xs) ∧
+    ∀ k, saturate m (n+k) xs = saturate m n xs := by
   induction n generalizing xs with
   | zero =>
-    rw [saturate]
-    refine ⟨start, valid, closed_of_done m xs ?_⟩
-    cases h : missing m xs with
-    | nil => rfl
-    | cons w ws =>
-      have hw : w ∈ missing m xs := h ▸ List.mem_cons_self ..
-      have lt := (decreases xs w u (of_decide_eq_true (List.mem_filter.mp hw).2)).2 (hu _)
-      omega
+    have done : missing m xs = [] := by
+      cases h : missing m xs with
+      | nil => rfl
+      | cons w ws =>
+        have lt := (progress m s u hu xs valid w (h ▸ List.mem_cons_self ..)).1
+        omega
+    refine ⟨⟨start,valid,closed_of_done m xs done⟩,?_⟩
+    intro k;cases k <;> simp only [Nat.zero_add,saturate,done]
   | succ n ih =>
-    rw [saturate]
     cases h : missing m xs with
-    | nil => exact ⟨start, valid, closed_of_done m xs h⟩
+    | nil =>
+      rw [saturate,h]
+      refine ⟨⟨start,valid,closed_of_done m xs h⟩,?_⟩
+      intro k;rw [Nat.succ_add,saturate,h]
     | cons w ws =>
-      have hw : w ∈ missing m xs := h ▸ List.mem_cons_self ..
-      obtain ⟨edge, fresh⟩ := List.mem_filter.mp hw
-      have lt := (decreases xs w u (of_decide_eq_true fresh)).2 (hu _)
-      apply ih (w::xs) (by omega)
-      · obtain ⟨l,hl⟩ := start; exact ⟨l,List.mem_cons.mpr (.inr hl)⟩
-      · intro v hv
-        rcases List.mem_cons.mp hv with rfl | hv
-        · obtain ⟨z,hz,a,_,rfl⟩ := (mem_fringe ..).mp edge
-          simp only [next, List.foldl_append, valid z hz, List.foldl_cons, List.foldl_nil]
-        · exact valid v hv
+      obtain ⟨lt,more⟩ := progress m s u hu xs valid w (h ▸ List.mem_cons_self ..)
+      obtain ⟨l,hl⟩ := start
+      have res := ih (w::xs) (by omega) ⟨l,List.mem_cons.mpr (.inr hl)⟩ more
+      rw [saturate,h]
+      exact ⟨res.1,fun k => by rw [Nat.succ_add,saturate,h];exact res.2 k⟩
 
 def explore (space : Space S) (m : Motion S) (root : S) : Table S :=
   saturate m space.count [(root,[])]
@@ -167,11 +190,17 @@ def explore (space : Space S) (m : Motion S) (root : S) : Table S :=
 theorem explore_correct (space : Space S) (m : Motion S) (s : S) :
     Certificate m s (explore space m s) := by
   obtain ⟨u,hu,h⟩ := space.cover
-  apply saturate_correct m s u h _ _ (Nat.le_trans (left_le ..) hu)
-  · exact ⟨[],List.mem_cons_self ..⟩
-  · intro z hz; rcases List.mem_cons.mp hz with rfl|hn
-    · rfl
-    · exact False.elim (List.not_mem_nil _ hn)
+  exact (saturate_correct m s u (fun _ _ _ _ => h _) _ _
+    (Nat.le_trans (left_le ..) hu) ⟨[],List.mem_cons_self ..⟩
+    (by intro z hz;simp at hz;subst z;rfl)).1
+
+theorem explore_bound (space : Space S) (m : Motion S) (s : S) (n : Nat)
+    (fits : n ≤ space.count) (cover : ∃ u, List.length u ≤ n ∧ Destinations m s u) :
+    explore space m s = saturate m n [(s,[])] := by
+  obtain ⟨u,room,all⟩ := cover
+  have fixed := (saturate_correct m s u all n [(s,[])] (Nat.le_trans (left_le ..) room)
+    ⟨[],List.mem_cons_self ..⟩ (by intro z hz;simp at hz;subst z;rfl)).2 (space.count-n)
+  rwa [Nat.add_sub_of_le fits] at fixed
 
 -- An observation returns the absolute tick for one requested lock signature
 -- (piece, sorted cells, spin, Hold), or none for other and nonterminal states.

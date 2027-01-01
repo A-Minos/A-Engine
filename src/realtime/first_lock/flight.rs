@@ -61,9 +61,7 @@ impl RealtimeGame {
         // If even the shortest soft segment overshoots every column,
         // an expiring lock delay makes it a terminal edge. A new low
         // clears the counters, but only a subsequent tap clears the timer.
-        let stale = !hold
-            && self.locking + (0.1 - f64::EPSILON) > LOCK_DELAY_FRAMES
-            && self.lock_resets + 1 >= MAX_LOCK_RESETS;
+        let stale = !hold && super::expiring(self.lock_resets, self.locking);
         if stale
             && (self.timing.sdf == 41
                 || self.gravity / 10. * f64::from(self.handling.sdf)
@@ -500,9 +498,11 @@ impl RealtimeGame {
             } else {
                 // In a narrow shaft an adjacent column may have room for
                 // the same in-place pair. Return before time advances.
-                let Some((dx, pair)) =
-                    crate::movegen::timed::charge_site(branch.board, pose, g.total_rotations > 30)
-                else {
+                let Some((dx, pair)) = crate::movegen::timed::charge_site(
+                    |p| branch.board.collides_active(p),
+                    pose,
+                    g.total_rotations > 30,
+                ) else {
                     return false;
                 };
                 if dx != 0 {

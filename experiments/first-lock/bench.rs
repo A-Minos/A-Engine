@@ -175,9 +175,9 @@ pub(super) fn run() {
         times[12] as f64 / (500 * straight.len()) as f64
     );
 
-    for (piece, cols) in frontier_cases::GATES {
-        let game = RealtimeGame::restore(position(piece.spawn(), cols, infinite())).unwrap();
-        let keys = validate(&game, &game.first_locks());
+    let mut tail = |label: &str, s: RealtimeSnapshotV2, deadline: Time| {
+        let game = RealtimeGame::restore(s).unwrap();
+        let keys = validate(&game, &game.first_locks_until(deadline));
         let mut times = [0u128; 11];
         for ns in &mut times {
             let start = Instant::now();
@@ -187,12 +187,103 @@ pub(super) fn run() {
         }
         times.sort_unstable();
         println!(
-            "climb-{piece:?}: {} locks through {} ticks, median {} ns",
+            "{label}: {} locks through {} ticks, median {} ns",
             keys.len(),
-            keys.last().unwrap().0.ticks(),
+            (keys.last().unwrap().0 - game.now()).ticks(),
             times[5]
         );
+    };
+    for (piece, cols) in frontier_cases::GATES {
+        tail(
+            &format!("climb-{piece:?}"),
+            position(piece.spawn(), cols, infinite()),
+            deadline,
+        );
     }
+
+    // Restored clocks exercise very different tails from normal births.
+    let mut well = position(
+        Piece::S.spawn(),
+        [32767, 4095, 16383, 0, 0, 0, 16383, 131071, 131071, 8191],
+        Handling::default(),
+    );
+    well.now = Time::from_frame_subframe(7200, 9);
+    well.handling.sdf = 14.;
+    well.soft_drop_held = true;
+    well.safe_lock_steps = 5;
+    well.falling_y = Some(17.99999999);
+    well.lowest_y = 18;
+    well.lock_resets = 31;
+    well.rotation_resets = 47;
+    well.locking = Some(30.);
+    tail("restore-well", well, deadline);
+
+    let mut swap = position(
+        Piece::J.spawn(),
+        [3, 3, 64, 123, 31, 15, 15, 31, 31, 3],
+        Handling::default(),
+    );
+    swap.now = Time::from_frame_subframe(7200, 4);
+    swap.game.observable.hold_used = false;
+    swap.game.observable.hold = Some(Piece::T);
+    swap.handling.sdf = 5.;
+    swap.safe_lock_steps = 6;
+    swap.gravity = 0.8;
+    swap.falling_y = Some(18.);
+    swap.lowest_y = 0;
+    swap.rotation_resets = 14;
+    swap.total_rotations = 60;
+    swap.locking = Some(29.9);
+    tail("restore-hold", swap, deadline);
+
+    let pocket = [511, 319, 48, 5, 7, 7, 15, 79, 127, 1023];
+    // Zero gravity can leave the raw height unchanged over several cuts.
+    let mut idle = position(Piece::J.spawn(), pocket, Handling::default());
+    idle.now = Time::from_ticks(135034);
+    idle.handling.sdf = 14.;
+    idle.safe_lock_steps = 6;
+    idle.gravity = 0.;
+    idle.falling_y = Some(18.0_f64.next_down());
+    idle.lowest_y = 0;
+    idle.total_rotations = 63;
+    idle.locking = Some(29.9);
+    tail("restore-zero-g", idle, Time::from_ticks(135065));
+
+    // The first tap spends reset 15. A new low during a fast descent
+    // can clear the counter, but the old timer still expires on excess.
+    let mut forced = position(Piece::L.spawn(), pocket, Handling::default());
+    forced.now = Time::from_frame_subframe(7200, 5);
+    forced.handling.sdf = 27.;
+    forced.soft_drop_held = true;
+    forced.safe_lock_steps = 7;
+    forced.gravity = 10.;
+    forced.falling_y = Some(17.99999999);
+    forced.lowest_y = 1;
+    forced.lock_resets = 14;
+    forced.locking = Some(30.);
+    tail("restore-10g", forced, Time::from_frame_subframe(7201, 1));
+
+    // A soft step just short of nine rows is rounded onto the next row.
+    let mut edge = position(
+        Piece::O.spawn(),
+        [1, 1, 3, 3, 1542, 1024, 2016, 1017, 399, 1],
+        Handling::default(),
+    );
+    edge.now = Time::from_logic_frame(7202);
+    edge.handling.sdf = 38.;
+    edge.safe_lock_steps = 7;
+    edge.gravity = (90.0_f64 / 38.).next_down();
+    edge.falling_y = Some(18.);
+    edge.lowest_y = 0;
+    edge.rotation_resets = 30;
+    edge.total_rotations = 32;
+    edge.locking = Some(29.9_f64.next_down());
+    tail(
+        "restore-nine-rows",
+        edge,
+        Time::from_frame_subframe(7202, 7),
+    );
+
     // Keep the boards and phases fixed. Compare finite rates in the
     // opening, then at the last cut before gravity increases in frame 7201.
     for (sdf, may_20g, late) in [

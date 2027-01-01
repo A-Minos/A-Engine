@@ -709,7 +709,7 @@ theorem tight_dated (p : Builder) (n : Nat) : Dated p (p.tight n) n :=
 theorem loose_dated (p : Builder) (n : Nat) : Dated p p.stable n :=
   ⟨stable_compatible p n,fun _ => Nat.min_le_right ..⟩
 
-private theorem single (ctx : Context u d) (ok : Local u d r clock inside)
+theorem single (ctx : Context u d) (ok : Local u d r clock inside)
     (dated : Dated d.build clock (u.last-here u.root.1))
     (mem : inside x) (live : x.done = false) (gate : x.safe.val = 0 → d.hard u)
     (act : Action) (left : Nat)

@@ -28,6 +28,15 @@ proofs() {
             -c "$out/$module.c" "$src/$module.lean"
         sources+=("$out/$module.c")
     done
+    # These modules bound search work; the replay executable needs no
+    # runtime code for proof-only encodings or accounting traces.
+    for module in Blocks CounterRange PoseRange RawPose HeightRange TimerPrecision ResetClock \
+                  TimerRange Ramp Impact Lifetime Inherited Altitude ContactHistory VisitCost \
+                  MaskedVisit JointRange SpinRange Capacity PassVisits ConeCost ApproachCost \
+                  QueryCost ReverseCost WorstCase StageCost SpanSpeed Overrun BoundaryFlight \
+                  AirFloor AirStart OpeningPressure Coast Buried; do
+        "$lean" -DwarningAsError=true --root="$src" -o "$out/$module.olean" "$src/$module.lean"
+    done
     audit Audit
     "$("$lean" --print-prefix)/bin/leanc" -O2 -o "$out/validate" "${sources[@]}"
 }

@@ -388,7 +388,8 @@ impl<'a> Exits<'a> {
                         b.last_entry(above, Spin::None, None)
                     };
                     if let Some(entry) = entry
-                        && let Some((_, pair)) = charge_pair(b.board, entry.from, true)
+                        && let Some((_, pair)) =
+                            charge_pair(|p| b.map().collides(p), entry.from, true)
                     {
                         let counts = if dy == 1 { [16, 32] } else { [32, 16] };
                         for count in counts {

@@ -61,4 +61,46 @@ def prod (a : Space A) (b : Space B) : Space (A × B) := by
   exact ⟨pairs ys xs, by rw [pairs_length]; exact Nat.mul_le_mul lx ly,
     fun ⟨x,y⟩ => mem_pairs xs ys (hx x) (hy y)⟩
 
+-- Mixed-radix counts for the reachable subset. A code is required to be
+-- injective only among the states admitted by the current query.
+theorem pair_lt {i j m n : Nat} (x : i < m) (y : j < n) : i*n+j < m*n := by
+  have := Nat.mul_le_mul_right n x
+  rw [Nat.succ_mul] at this;omega
+
+theorem pair_inj {i j k l n : Nat} (a : k < n) (b : l < n)
+    (eq : i*n+k = j*n+l) : i = j ∧ k = l := by
+  rcases Nat.lt_trichotomy i j with lt|same|gt
+  · have := pair_lt lt a;omega
+  · subst i;omega
+  · have := pair_lt gt b;omega
+
+-- Delete the image of 0, shifting each larger code down one slot.
+private theorem le_of_injection {m n : Nat} (f : Fin m → Nat)
+    (bound : ∀ i, f i < n) (inj : ∀ i j, f i = f j → i = j) : m ≤ n := by
+  induction m generalizing n with
+  | zero => exact Nat.zero_le _
+  | succ m ih =>
+    have head := bound 0
+    have diff (i : Fin m) : f i.succ ≠ f 0 := fun eq => Fin.succ_ne_zero i (inj _ _ eq)
+    let g (i : Fin m) := if f i.succ < f 0 then f i.succ else f i.succ-1
+    have smaller (i : Fin m) : g i < n-1 := by
+      have := bound i.succ
+      have := diff i
+      dsimp only [g];split <;> omega
+    have injective (i j : Fin m) (eq : g i = g j) : i = j := by
+      apply Fin.succ_inj.mp
+      apply inj
+      have := diff i
+      have := diff j
+      dsimp only [g] at eq
+      split at eq <;> split at eq <;> omega
+    have := ih g smaller injective
+    omega
+
+theorem length_of_injection {N : Nat} (xs : List A) (code : A → Nat)
+    (bound : ∀ x ∈ xs, code x < N)
+    (inj : ∀ i j : Fin xs.length, code (xs.get i) = code (xs.get j) → i = j) :
+    xs.length ≤ N :=
+  le_of_injection (fun i => code (xs.get i)) (fun i => bound _ (List.get_mem xs i.val i.isLt)) inj
+
 end FirstLock.Space

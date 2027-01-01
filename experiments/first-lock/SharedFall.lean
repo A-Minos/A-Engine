@@ -1,30 +1,35 @@
 import Natural
 
-/- FreeFlight::advance stores the two height fields only. The source and
-   destination columns, counters, Hold and safety countdown can all differ.
-   Stop before touching the floor: on contact, neither the final probe nor
-   the decision to lock would be independent of those fields. -/
+/- FreeFlight::advance shares the two height fields at equal launch speed.
+   The columns, records, Hold and safety countdown can all differ. Stop
+   before contact: the blocked probe and lock decision are not shared. -/
 namespace FirstLock.SharedFall
 open Scalar Dominance TurnTravel Timed
 
 variable {w : World} {a b : Body}
 
+-- Every row crossing clears Spin. Only crossing the receiver's record
+-- clears its local counters; neither event changes total or locking.
 def reuse (b : Body) (r : Coord) (y : Scalar) : Body :=
-  if r = b.pose.y then {b with y}
-  else {b with pose:={b.pose with y:=r}, y, low:=r, turns:=0, resets:=0, spin:=.plain}
+  let c := {b with pose:={b.pose with y:=r}, y, spin:=if r = b.pose.y then b.spin else .plain}
+  if signed r < signed b.low then {c with low:=r,turns:=0,resets:=0} else c
+
+private theorem coord_eq {r t : Coord} (eq : signed r = signed t) : r = t :=
+  (restore_coord r).symm.trans ((congrArg coord eq).trans (restore_coord _))
 
 private theorem join (b : Body) (r t : Coord) (y z : Scalar)
     (first : signed r ≤ signed b.pose.y) (later : signed t ≤ signed r) :
     reuse (reuse b r y) t z = reuse b t z := by
-  by_cases same : r = b.pose.y
-  · simp only [reuse,same,if_true]
-  have diff : t ≠ b.pose.y := by
-    intro eq;rw [eq] at later
-    apply same
-    exact (restore_coord r).symm.trans ((congrArg coord (Int.le_antisymm first later)).trans (restore_coord _))
-  simp only [reuse,same,diff,if_false];split
-  · subst t;rfl
-  · rfl
+  by_cases same : t = r
+  · subst t;by_cases record : signed r < signed b.low <;> simp [reuse,record]
+  have lower : signed t < signed r := by
+    have ne : signed t ≠ signed r := fun eq => same (coord_eq eq)
+    omega
+  have diff : t ≠ b.pose.y := by intro eq;rw [eq] at lower;omega
+  by_cases record : signed r < signed b.low
+  · have final := Int.lt_trans lower record
+    simp only [reuse,record,lower,final,same,diff,if_true,if_false]
+  · simp only [reuse,record,same,diff,if_false]
 
 -- A regular height identifies its row within the piece's coordinate system.
 private theorem same_row (ha : Active w a) (hb : Active w b)
@@ -33,14 +38,14 @@ private theorem same_row (ha : Active w a) (hb : Active w b)
   rw [y,(Window.cell hb.good).2.1] at r
   simp only [Pose.row,k] at r
   have eq : signed a.pose.y = signed b.pose.y := by omega
-  exact (restore_coord _).symm.trans ((congrArg coord eq).trans (restore_coord _))
+  exact coord_eq eq
 
 private theorem probe (h : Active w b) (air : grounded w.board b.pose = false)
     (d : Scalar) (pos : 0 < d) (small : d ≤ 1) :
     ∃ c, fallStep w b d = some c ∧ Active w (erased b c) ∧
       c.y = advanceY b.y d ∧ c.pose = b.pose.project c.y ∧
       (c.pose = b.pose ∨ (c.pose = b.pose.move 0 (-1) ∧ signed c.pose.y = signed b.pose.y-1)) ∧
-      (b.low = b.pose.y → erased b c = reuse b c.pose.y c.y) := by
+      (signed b.low ≤ signed b.pose.y → erased b c = reuse b c.pose.y c.y) := by
   obtain ⟨c,hit,ok,spin,whereTo⟩ := clear_step h air d pos small
   have shape : c.y = advanceY b.y d ∧ c.pose = b.pose.project c.y ∧ c.total = b.total := by
     have compute (p : Pose) (y : Scalar) (ok : Bool)
@@ -67,17 +72,19 @@ private theorem probe (h : Active w b) (air : grounded w.board b.pose = false)
   obtain ⟨timer,decision⟩ := Natural.Power.record ok hit
   have total := shape.2.2
   rcases loc with same|⟨below,drop⟩
-  · have stay := decision.resolve_left (by rw [same,lowest];omega)
+  · have stay := decision.resolve_left (by rw [same];omega)
     obtain ⟨_,low,turns,resets⟩ := stay
-    rw [erased,if_pos (by simp [same]),reuse,if_pos (by rw [same])]
+    simp only [erased,reuse,same,beq_self_eq_true,if_true,if_neg (Int.not_lt.mpr lowest)]
     exact Body.mk.injEq .. |>.mpr ⟨same,rfl,low,spin,resets,turns,total,timer⟩
   · have changed : c.pose.y ≠ b.pose.y := by intro eq;rw [eq] at drop;omega
-    have crossed := decision.resolve_right (by rw [lowest];omega)
-    obtain ⟨_,low,turns,resets⟩ := crossed
-    rw [erased,if_neg (by simp [changed]),reuse,if_neg changed]
     have coord : c.pose = {b.pose with y:=c.pose.y} := by
       rw [below];simp only [Pose.move,Pose.make,Int.add_zero,restore_coord]
-    exact Body.mk.injEq .. |>.mpr ⟨coord,rfl,low,rfl,resets,turns,total,timer⟩
+    simp only [erased,reuse,if_neg (by simp [changed] : ¬(c.pose.y == b.pose.y) = true),if_neg changed]
+    rcases decision with ⟨lt,low,turns,resets⟩|⟨ge,low,turns,resets⟩
+    · rw [if_pos lt]
+      exact Body.mk.injEq .. |>.mpr ⟨coord,rfl,low,rfl,resets,turns,total,timer⟩
+    · rw [if_neg (Int.not_lt.mpr ge)]
+      exact Body.mk.injEq .. |>.mpr ⟨coord,rfl,low,rfl,resets,turns,total,timer⟩
 
 private theorem more (w : World) (p : Pose) (n : Nat) : clearance w n p ≤ clearance w (n+1) p := by
   induction n generalizing p with
@@ -125,26 +132,26 @@ private theorem stay (s : State) (h : Active w s.body) (g : grounded w.board s.b
     · rfl
 
 -- Run a second column against the first column's actual airborne result.
--- A fractional last step can stay in its original row. In that case
--- its local counters, Spin and safety state must come from the receiver.
+-- Distance is fixed at launch, even if a probe then clears the boost.
 private theorem transfer (s : State) (valid : Active w s.body) (dt : Scalar)
     (fuel : Nat) (d : Scalar) :
     let q := descend w dt false fuel d s
     grounded w.board q.body.pose = false →
     signed q.body.pose.y ≤ signed s.body.pose.y ∧
-    ∀ u, Active w u.body → u.body.low = u.body.pose.y →
+    ∀ u, Active w u.body → signed u.body.low ≤ signed u.body.pose.y →
       u.body.pose.piece = s.body.pose.piece → u.body.y = s.body.y →
       Fits w u.body q.body.pose.y →
       descend w dt false fuel d u = {u with body:=reuse u.body q.body.pose.y q.body.y} := by
   have endHere (x : State) (active : Active w x.body) :
       signed x.body.pose.y ≤ signed x.body.pose.y ∧
-      ∀ u : State, Active w u.body → u.body.low = u.body.pose.y →
+      ∀ u : State, Active w u.body → signed u.body.low ≤ signed u.body.pose.y →
         u.body.pose.piece = x.body.pose.piece → u.body.y = x.body.y →
         Fits w u.body x.body.pose.y →
         u = {u with body:=reuse u.body x.body.pose.y x.body.y} := by
     refine ⟨Int.le_refl _,?_⟩
-    intro u hu _ piece raw _
-    rw [← same_row hu active piece raw,←raw,reuse,if_pos rfl]
+    intro u hu low piece raw _
+    rw [← same_row hu active piece raw,←raw,reuse,if_neg (Int.not_lt.mpr low)]
+    simp
   induction fuel generalizing s d with
   | zero => exact fun _ => endHere s valid
   | succ n ih =>
@@ -189,11 +196,12 @@ private theorem transfer (s : State) (valid : Active w s.body) (dt : Scalar)
       have equal : b.y = c.y := by rw [by',raw,cy]
       have same : v.body.pose.piece = next.body.pose.piece := by
         rw [ids.1,key.1,bp,cp];exact piece
-      have base : v.body.low = v.body.pose.y := by
-        rw [ids.1];change (erased u.body b).low = _
-        rw [stored low,reuse];split
-        · rename_i eq;exact low.trans eq.symm
-        · rfl
+      have base : signed v.body.low ≤ signed v.body.pose.y := by
+        rw [ids.1];change signed (erased u.body b).low ≤ _
+        rw [stored low,reuse]
+        by_cases record : signed b.pose.y < signed u.body.low
+        · rw [if_pos record];exact Int.le_refl _
+        · rw [if_neg record];exact Int.not_lt.mp record
       have raw' : v.body.y = next.body.y := by rw [ids.2,key.2,equal]
       have x := rest v active base same raw' (spare fit free whereTo)
       have crossed : signed b.pose.y ≤ signed u.body.pose.y := by
@@ -223,15 +231,15 @@ private theorem unforced (s : State) (cut : Fin 10) (on : s.done = false)
   simp only [gravity,on,legal,Bool.not_true,Bool.or_self,Bool.false_eq_true,if_false,
     air,Bool.and_false,finish,launch]
 
--- The free-flight key omits the hold flag, pose orientation, last verdict,
--- timers, and counters. The frame increment still belongs to the cut.
+-- The turn bucket is exact above 30. The source record is irrelevant;
+-- only the receiver needs the low guard. Gravity increments after travel.
 theorem advance {s u : State} (cut : Fin 10)
     (first : s.done = false) (second : u.done = false) (legal : legalCut s cut)
     (active : Active w s.body) (live : Active w u.body)
     (clock : u.now = s.now) (rate : u.gravity = s.gravity) (soft : u.soft = s.soft)
     (piece : u.body.pose.piece = s.body.pose.piece) (raw : u.body.y = s.body.y)
-    (slow : s.body.turns.val ≤ 30) (slow' : u.body.turns.val ≤ 30)
-    (low : u.body.low = u.body.pose.y) (air : grounded w.board s.body.pose = false)
+    (charge : max u.body.turns.val 30 = max s.body.turns.val 30)
+    (low : signed u.body.low ≤ signed u.body.pose.y) (air : grounded w.board s.body.pose = false)
     (off : grounded w.board (gravity w s cut).body.pose = false)
     (gap : signed u.body.pose.y - signed (gravity w s cut).body.pose.y <
       (clearance w 41 u.body.pose : Int)) :
@@ -251,7 +259,8 @@ theorem advance {s u : State} (cut : Fin 10)
   have next : legalCut u cut := by simpa only [legalCut,endTick,clock] using legal
   have span : duration u cut = dt := by simp only [dt,duration,endTick,clock]
   have distance : fallDistance w u dt false = d := by
-    simp only [d,fallDistance,rate,soft,Nat.sub_eq_zero_of_le slow,Nat.sub_eq_zero_of_le slow']
+    have boost : u.body.turns.val-30 = s.body.turns.val-30 := by omega
+    simp only [d,fallDistance,rate,soft,boost]
   rw [unforced _ _ second next (headroom fit down),span,distance,
     le.2 (launch u cut) live low piece raw fit]
   unfold finish;split <;> rfl
