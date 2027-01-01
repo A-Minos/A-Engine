@@ -72,13 +72,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 一个逻辑帧为 1/60 秒（50 tick），一个回放子帧为 5 tick。同一时间戳的输入按调用顺序处理。空闲帧也要调用 `advance_to` 推进重力和锁定计时，并处理它返回的事件。
 
+天梯基础重力从 `0.02G` 开始。第 7201 个逻辑帧起，每帧结算完下落、锁定和出块后，重力增加 `0.0035 / 60`，到第 14400 帧约为 `0.44G`。Hold 和出块沿用本局重力。`RealtimeGame::restore` 从快照的 `now` 和 `gravity` 继续累加。`ReplayInput` 将 `ReplayHandling::gravity` 作为开局值，按同一时间表递增。
+
 `Handling` 可配置 DAS、ARR、DCD、SDF 和 `may_20g`。开启 May20G 并按住无限软降时，成功横移或换入新块会在同一时间戳落到支撑。初始输入设置支持 `irs = Off`、`ihs = Off`。浏览器接入时，由应用提供 WASM 绑定、键盘映射和棋盘渲染。
 
 ### 批量搜索与计时
 
 只关心落点集合时，用 `geometry(board, spawn)` 获取去重后的四格位置，或用 `landings(board, spawn)` 区分 Spin。两种结果都支持 `len()` 和 `iter()`。传入 `game.active()` 可保留 Clutch 抬升或移动后的起点。引擎根据出生净空自动选择 32 位或 64 位列位图。相同四格的等价朝向在位图中统一表示；若需要最短操作对应的朝向、步数和稳定顺序，用 `Game::legal_moves()`。
 
-`Game::timed_moves(may_20g)` 为每个合法动作附上首锁耗时下界 `lower_bound`。分析单个分支时可以直接用 `timed_landings(board, spawn, hold, may_20g)`，按四格、Spin 和耗时下界遍历。以下示例选择一个当拍就能执行的动作：
+`RealtimeGame::timed_moves()` 用当前时钟和实际重力计算每个动作的首锁耗时下界 `lower_bound`。树内搜索可用 `Game::timed_moves(may_20g)`，它按最近一次锁定的时间估算天梯重力。单独分析开局低重力下的一个分支，可用 `timed_landings(board, spawn, hold, may_20g)`，按四格、Spin 和耗时下界遍历。以下示例选择一个当拍就能执行的动作：
 
 ```rust
 use a_engine::{Duration, realtime::{Handling, RealtimeGame}};
@@ -91,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Handling::default()
     };
     let mut runtime = RealtimeGame::new(42, handling)?;
-    let candidates = runtime.game().timed_moves(handling.may_20g)
+    let candidates = runtime.timed_moves()
         .into_iter()
         .filter(|m| m.lower_bound == Duration::ZERO)
         .map(|m| m.action);
@@ -107,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-时间模型采用 SDF ∞（41）、关闭安全锁、重力 ≤ 0.080025G，同一回放子帧内允许任意有限次有序输入。搜索按旋转加速上限估算可跨行数。普通几何搜索与离散最短路径独立于这套计时假设。
+时间模型采用 SDF ∞（41）、关闭安全锁，同一回放子帧内允许任意有限次有序输入。搜索根据每拍的基础重力和旋转加速上限估算可跨行数。普通几何搜索与离散最短路径独立于这套计时假设。
 
 `timed_input_path` 从当前实时状态恢复按键，沿用该块的历史最低点、旋转加速和锁定重置计数。遇到无限软降会提前锁定的落差时，它会尝试用自然重力落到支撑上，留出下一次操作的机会。引擎试跑按键，确认首锁时间、四格、Hold 和 Spin 后返回绝对时间戳事件。请在子帧边界调用，按原顺序执行。返回 `None` 表示这次未找到通过验证的路径；可继续尝试其他候选。
 
@@ -131,7 +133,7 @@ cargo test --locked --release --features slow-movegen-regression
 cargo build --locked --target wasm32-unknown-unknown
 ```
 
-常规测试包含 [31 个实时规则场景](tests/realtime_rules.rs)，逐一核对官方客户端记录的 374 个子帧检查点。可选的[落点回归测试](tests/movegen_regression.rs)覆盖 3,000 个地形和全部 7 种方块，比较优化前后的落点集合。
+[实时规则测试](tests/realtime_rules.rs)核对官方客户端 31 个场景的 374 个子帧检查点，并覆盖重力增长起点、长局软降和跨帧首锁。可选的[落点回归测试](tests/movegen_regression.rs)覆盖 3,000 个地形和全部 7 种方块，比较优化前后的落点集合。
 
 ## 来源与许可
 

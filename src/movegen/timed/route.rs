@@ -122,6 +122,7 @@ fn compile(
         }
     }
     let mut t = 0;
+    let mut clock = input.clock;
     let mut cycles = Vec::new();
     let mut iter = steps.iter().rev().copied().peekable();
     while let Some((mut next, mut end)) = iter.next() {
@@ -196,10 +197,13 @@ fn compile(
                 && (next.y < fall.low || fall.resets < crate::realtime::MAX_LOCK_RESETS)
             {
                 keys.extend([(t, SoftDown), (end, SoftUp)]);
+                clock.advance(end - t);
                 t = end;
                 pose = next;
             } else {
-                let dt = (end - t).min(10 - (input.subframe + t) % 10);
+                let subframe = ((clock.now.ticks() % 50) / 5) as u16;
+                let dt = (end - t).min(10 - subframe);
+                let frames = f64::from(subframe + dt) / 10.0 - f64::from(subframe) / 10.0;
                 let remaining = pose.y - next.y;
                 let last = t + dt == goal.beat;
                 // Preserve vertical progress on intermediate cuts; on the last
@@ -207,9 +211,8 @@ fn compile(
                 let (reps, cycle, rows, phase) = (0..=64u8).step_by(2).find_map(|n| {
                     let reps = if last { n } else { 64 - n };
                     let charge = (fall.turns + reps).min(63);
-                    let distance = (input.gravity + f64::from(charge.saturating_sub(30)) * 0.5)
-                        * f64::from(dt)
-                        / 10.0;
+                    let distance = clock.gravity * frames
+                        + 0.5 * frames * f64::from(charge.saturating_sub(30));
                     // With no resets left, infinity would lock on contact.
                     // Natural gravity must cross the row without attempting
                     // another step into support, even a fractional one.
@@ -254,6 +257,7 @@ fn compile(
                 fall.rotate(reps);
                 fall.phase = phase;
                 pose.y -= rows;
+                clock.advance(dt);
                 t += dt;
             }
             let new_low = pose.y != old_y && pose.y < fall.low;

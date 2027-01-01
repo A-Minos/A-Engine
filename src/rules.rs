@@ -1,4 +1,4 @@
-//! Canonical damage and garbage transition rules.
+//! Canonical Tetra League timing, damage and garbage transition rules.
 //!
 //! Unobservable future information, including unrevealed garbage holes,
 //! remains unresolved in public snapshots until the canonical game reveals it.
@@ -60,6 +60,18 @@ impl Pending {
 /// non-clearing placement, so a clearing streak lets packets pile up
 /// without limit (see `pending_accumulates_without_bound_during_clear_streaks`).
 pub type PendingQueue = smallvec::SmallVec<[Pending; 8]>;
+
+pub(crate) const INITIAL_GRAVITY: f64 = 0.02;
+pub(crate) const GRAVITY_MARGIN: u64 = 7200;
+pub(crate) const GRAVITY_STEP: f64 = 0.0035 / 60.0;
+
+// The client increments g after processing the completed frame, including
+// any lock and spawn. Preserve its repeated floating-point additions.
+pub(crate) fn finish_gravity_frame(gravity: &mut f64, frame: u64) {
+    if frame > GRAVITY_MARGIN {
+        *gravity += GRAVITY_STEP;
+    }
+}
 
 /// TL opener phase: first 14 pieces cancel double while behind on damage.
 pub const OPENER_PIECES: u32 = 14;

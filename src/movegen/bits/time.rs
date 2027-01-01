@@ -131,13 +131,17 @@ impl Reverse<'_> {
 #[inline(never)]
 pub(super) fn time_extras(
     piece: Piece,
-    instant: bool,
+    timing: Timing<'_>,
     free: &Planes,
     direct: &Planes,
     goals: [&Planes; 3],
     board: &[u32; 16],
-    late: &mut Vec<(OutputKey, u16)>,
 ) {
+    let Timing {
+        instant,
+        clock,
+        late,
+    } = timing;
     let starts = std::array::from_fn(|x| direct[0][x] | direct[1][x] | direct[2][x] | direct[3][x]);
     let graph = Reverse {
         piece,
@@ -199,7 +203,7 @@ pub(super) fn time_extras(
                         };
                         // In open air a shift can already slam into every
                         // spawn column, including the Hold replacement.
-                        timed::slow_bounds(&b, piece.spawn(), false, instant, late);
+                        timed::slow_bounds(&b, piece.spawn(), false, instant, clock, late);
                         return;
                     };
                     if t != 0 {

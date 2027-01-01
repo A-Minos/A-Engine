@@ -839,15 +839,23 @@ impl Game {
         moves
     }
 
-    /// Same actions and shortest input counts as `legal_moves`, with the
-    /// low-gravity SDF ∞ bounds described by [`crate::movegen::timed_landings`].
+    /// SDF ∞ lower bounds at the last lock time under the league schedule.
+    /// Use `RealtimeGame::timed_moves` for a live or restored active piece.
     pub fn timed_moves(&self, may_20g: bool) -> Vec<TimedMove> {
+        self.timed_moves_at(may_20g, crate::movegen::timed::Clock::league(self.time))
+    }
+
+    pub(crate) fn timed_moves_at(
+        &self,
+        may_20g: bool,
+        clock: crate::movegen::timed::Clock,
+    ) -> Vec<TimedMove> {
         let mut moves = Vec::new();
         for hold in [false, true] {
             let Some(spawn) = self.branch_start(hold) else {
                 continue;
             };
-            let menu = crate::movegen::timed_landings(&self.board, spawn, hold, may_20g);
+            let menu = crate::movegen::timed_landings_at(&self.board, spawn, hold, may_20g, clock);
             if menu.landings.is_empty() {
                 continue;
             }

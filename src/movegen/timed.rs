@@ -1,8 +1,9 @@
 //! Lower bounds and candidate paths. One beat = 0.1 frame. SDF ∞,
-//! safelock off, low gravity (up to 0.080025G).
+//! safelock off, Tetra League gravity.
 //! The relaxation grants maximum rotation boost even when no key sequence
 //! can build it. A positive lower bound still needs an executable witness.
 use crate::realtime::InputEvent;
+use crate::{Duration, Time, rules};
 
 use super::*;
 #[cfg(test)]
@@ -18,10 +19,44 @@ use {
     },
 };
 
-// Thousandths of a row. 63 resets add 1.65 rows per beat. Gravity contributes
-// at most 0.008003 in this corpus; round up to cover integration error.
-const ROW: u16 = 1000;
+// Thousandths of a row. The opening shortcut allows 1.65 from rotation
+// plus 0.01 for gravity and rounding, including the flight to the stack.
+pub(super) const ROW: u16 = 1000;
 const FALL: u16 = 1660;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Clock {
+    pub(crate) now: Time,
+    pub(crate) gravity: f64,
+}
+
+impl Clock {
+    // Board-only queries use the round clock for a speed bound. Realtime
+    // queries start with the actual accumulator, including restored games.
+    pub(crate) fn league(now: Time) -> Self {
+        let frames = now
+            .logic_frame_floor()
+            .saturating_sub(rules::GRAVITY_MARGIN);
+        Self {
+            now,
+            gravity: rules::INITIAL_GRAVITY + frames as f64 * rules::GRAVITY_STEP,
+        }
+    }
+
+    fn advance(&mut self, beats: u16) {
+        let end = self.now + Duration::from_subframes(beats.into());
+        for frame in self.now.logic_frame_floor() + 1..=end.logic_frame_floor() {
+            rules::finish_gravity_frame(&mut self.gravity, frame);
+        }
+        self.now = end;
+    }
+
+    pub(super) fn fall_bound(self) -> u16 {
+        // Round up and reserve one thousandth for the client's decimal
+        // rounding. No legal flight spans more than the whole playfield.
+        ((1650.0 + self.gravity * 100.0).ceil() + 1.0).clamp(FALL as f64, 40_000.) as u16
+    }
+}
 
 mod route;
 
@@ -78,7 +113,13 @@ impl Layer {
     }
 }
 
-fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSearch {
+fn search(
+    board: &Board,
+    spawn: PieceState,
+    hold: bool,
+    may20g: bool,
+    mut clock: Clock,
+) -> MenuSearch {
     if board.collides_active(&spawn) {
         return MenuSearch::default();
     }
@@ -95,13 +136,14 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
     let mut projected = NodeSet::new();
     let mut goals = Vec::<Landing>::with_capacity(48);
     layer.push(spawn, Spin::None, ROW, Parent::Spawn);
-    if hold && may20g {
+    if hold && (may20g || clock.gravity >= 20.0) {
         layer.push(land(spawn), Spin::None, ROW, Parent::HoldSlam);
     }
 
     // Above the stack all wall-legal poses at a given height communicate
     // by taps through the middle columns. The first layer already includes
-    // their hard drops and slams. Seed only the two possible entry rows.
+    // their hard drops and slams. Jump to the first beat that can reach
+    // the stack and seed every row that can be crossed on that beat.
     let terrain = board
         .cols
         .iter()
@@ -110,33 +152,46 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
     let gap = spawn.y - top;
     // Leave room for all four orientations below the active ceiling (row 39).
     let mut entry = if gap >= 3 && spawn.y <= 35 {
-        Some((gap as u16 - 1) * ROW / FALL + 1)
+        let mut flight = clock;
+        let mut deficit = (gap as u16 - 1) * ROW;
+        let mut beat = 1;
+        while flight.fall_bound() <= deficit {
+            deficit -= flight.fall_bound();
+            flight.advance(1);
+            beat += 1;
+        }
+        Some((beat, flight.fall_bound() - deficit))
     } else {
         None
     };
     let mut head = 0;
     while head < layer.queue.len() || entry.is_some() {
         if head == layer.queue.len() {
-            layer.beat = entry.unwrap();
+            let (arrival, _) = entry.unwrap();
+            clock.advance(arrival - layer.beat);
+            layer.beat = arrival;
         }
         let beat = layer.beat;
-        if entry == Some(beat) {
+        if let Some((arrival, phase)) = entry
+            && arrival == beat
+        {
             entry = None;
-            let phase = ROW + beat * FALL - gap as u16 * ROW;
             for rot in 0..4 {
                 for x in -NODE_X_OFF..NODE_X_N as i8 - NODE_X_OFF {
-                    let pose = PieceState {
+                    let mut pose = PieceState {
                         x,
                         y: top,
                         rot,
                         ..spawn
                     };
-                    if !map.collides(&pose) {
-                        layer.push(pose, Spin::None, phase.min(ROW), Parent::Air);
-                        let lower = pose.offset(0, -1);
-                        if phase > ROW && !map.collides(&lower) {
-                            layer.push(lower, Spin::None, phase - ROW, Parent::Air);
+                    let mut remaining = phase;
+                    while !map.collides(&pose) {
+                        layer.push(pose, Spin::None, remaining.min(ROW), Parent::Air);
+                        if remaining <= ROW {
+                            break;
                         }
+                        remaining -= ROW;
+                        pose.y -= 1;
                     }
                 }
             }
@@ -165,7 +220,7 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
                 let next = pose.offset(dx, 0);
                 if !map.collides(&next) {
                     layer.push(next, Spin::None, phase, parent);
-                    if may20g {
+                    if may20g || clock.gravity >= 20.0 {
                         layer.push(land(next), Spin::None, ROW, parent);
                     }
                 }
@@ -187,6 +242,8 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
             let s = n.pose;
             layer.best[node_index(s.rot, s.x, s.y, n.spin)] = u16::MAX;
         }
+        let fall = clock.fall_bound();
+        clock.advance(1);
         layer.beat += 1;
         for i in start..head {
             let Node { pose, phase, .. } = layer.queue[i];
@@ -199,12 +256,20 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
             if entry.is_some() && pose.y == spawn.y {
                 continue;
             }
-            // At most 1.66 rows per beat, including rounding. Retain phase
-            // across falls: allowing two rows every beat loses the deep well.
-            let remaining = phase + FALL - ROW;
-            layer.push(pose.offset(0, -1), Spin::None, remaining.min(ROW), parent);
-            if remaining > ROW && pose.y - rest.y >= 2 {
-                layer.push(pose.offset(0, -2), Spin::None, remaining - ROW, parent);
+            // At higher gravity a beat may cross more than two rows.
+            // Retain subrow progress across successive natural falls.
+            let mut remaining = phase + fall;
+            for rows in 1..=pose.y - rest.y {
+                if remaining <= ROW {
+                    break;
+                }
+                remaining -= ROW;
+                layer.push(
+                    pose.offset(0, -rows),
+                    Spin::None,
+                    remaining.min(ROW),
+                    parent,
+                );
             }
         }
     }
@@ -219,14 +284,13 @@ fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSea
 // executable witness, including the fallback edges tried by `route`.
 pub(crate) fn planner(
     game: &Game,
-    now: crate::Time,
-    gravity: f64,
+    clock: Clock,
     fall: FallState,
     may20g: bool,
 ) -> impl FnMut(LegalMove, &[InputEvent]) -> Option<Vec<InputEvent>> {
     let mut branches = [None, None];
     move |mv, releases| {
-        game.validate_move(mv, now).ok()?;
+        game.validate_move(mv, clock.now).ok()?;
         let hold = mv.uses_hold();
         let spawn = game.branch_start(hold)?;
         let p = mv.placement();
@@ -240,20 +304,25 @@ pub(crate) fn planner(
                     unknown_garbage_rows: game.board().unknown_garbage_rows,
                     ..Board::default()
                 },
-                gravity,
+                clock,
                 fall,
-                subframe: ((now.ticks() / 5) % 10) as u16,
                 hold,
                 spawn,
                 may20g,
             };
-            let menu = search(&input.board, input.spawn, input.hold, input.may20g);
+            let menu = search(
+                &input.board,
+                input.spawn,
+                input.hold,
+                input.may20g,
+                input.clock,
+            );
             (input, menu)
         });
         let target = output_key(&p.state, p.spin);
         let goal = menu.goals.iter().find(|g| g.key == target)?;
         let keys = menu.route(input, goal)?;
-        Some(input_events(now, releases, keys))
+        Some(input_events(clock.now, releases, keys))
     }
 }
 
@@ -293,8 +362,7 @@ fn check_hold_lock(
     delay: crate::Duration,
 ) {
     let candidate = game
-        .game()
-        .timed_moves(true)
+        .timed_moves()
         .into_iter()
         .find(|m| {
             let p = m.action.placement();
@@ -402,10 +470,15 @@ fn clutch_well_needs_seventeen_beats() {
         hold: true,
         may20g: true,
         fall: FallState::fresh(20, 0.96),
-        gravity: 0.02,
-        subframe: 0,
+        clock: Clock::league(Time::ZERO),
     };
-    let menu = search(&input.board, input.spawn, input.hold, input.may20g);
+    let menu = search(
+        &input.board,
+        input.spawn,
+        input.hold,
+        input.may20g,
+        input.clock,
+    );
     let goal = menu.goals.iter().find(|g| g.key == target).unwrap();
     assert_eq!(goal.beat, 17);
     use crate::realtime::{Handling, RealtimeGame};
@@ -516,8 +589,7 @@ struct Input {
     hold: bool,
     may20g: bool,
     fall: FallState,
-    gravity: f64,
-    subframe: u16,
+    clock: Clock,
 }
 
 pub(super) fn slow_bounds(
@@ -525,10 +597,11 @@ pub(super) fn slow_bounds(
     spawn: PieceState,
     hold: bool,
     instant: bool,
+    clock: Clock,
     late: &mut Vec<(OutputKey, u16)>,
 ) {
     late.clear();
-    for g in search(board, spawn, hold, instant).goals {
+    for g in search(board, spawn, hold, instant, clock).goals {
         if g.beat != 0 {
             late.push((g.key, g.beat));
         }
@@ -549,7 +622,7 @@ pub(super) fn check_masks(cols: [u32; 10], piece: Piece, hold: bool, may20g: boo
         .map(|(p, spin, delay)| (output_key(&p, spin), delay))
         .collect::<Vec<_>>();
     actual.sort_unstable();
-    let reference = search(&board, spawn, hold, may20g)
+    let reference = search(&board, spawn, hold, may20g, Clock::league(Time::ZERO))
         .goals
         .into_iter()
         .map(|g| (g.key, crate::Duration::from_subframes(g.beat.into())))
@@ -787,8 +860,7 @@ fn compare_menus() {
         snapshot.now = crate::Time::from_ticks((b.clock * 10.).round() as u64 * 5);
         let runtime = RealtimeGame::restore(snapshot).unwrap();
         let mut actions = runtime
-            .game()
-            .timed_moves(b.may20g)
+            .timed_moves()
             .into_iter()
             .filter(|m| m.action.uses_hold() == b.hold);
         let piece = b.piece;
@@ -816,12 +888,14 @@ fn compare_menus() {
             spawn,
             hold: b.hold,
             may20g: b.may20g,
-            gravity: b.g,
+            clock: Clock {
+                now: runtime.now(),
+                gravity: b.g,
+            },
             fall: FallState::fresh(active.y, b.fy.fract()),
-            subframe: ((b.clock * 10.0).round() as u64 % 10) as u16,
         };
         compare_public(&input.board, spawn);
-        let menu = search(&input.board, spawn, b.hold, b.may20g);
+        let menu = search(&input.board, spawn, b.hold, b.may20g, input.clock);
         let targets = m.targets.unwrap();
         assert_eq!(menu.goals.len(), targets.len());
         let mut results = Vec::new();
@@ -920,10 +994,10 @@ fn compare_menus() {
         black_box(placements_from(&c.board, c.spawn));
     };
     let timed = |c: &Input| {
-        black_box(search(&c.board, c.spawn, c.hold, c.may20g));
+        black_box(search(&c.board, c.spawn, c.hold, c.may20g, c.clock));
     };
     let all_routes = |c: &Input| {
-        let menu = search(&c.board, c.spawn, c.hold, c.may20g);
+        let menu = search(&c.board, c.spawn, c.hold, c.may20g, c.clock);
         for goal in &menu.goals {
             black_box(menu.route(c, goal).unwrap());
         }

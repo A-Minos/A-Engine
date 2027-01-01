@@ -11,6 +11,7 @@ pub struct ReplayHandling {
     pub das: f64,
     pub arr: f64,
     pub sdf: f64,
+    /// Starting gravity, before the Tetra League frame increases.
     pub gravity: f64,
 }
 
@@ -20,7 +21,7 @@ impl Default for ReplayHandling {
             das: 10.0,
             arr: 2.0,
             sdf: 6.0,
-            gravity: 0.02,
+            gravity: crate::rules::INITIAL_GRAVITY,
         }
     }
 }
@@ -111,6 +112,7 @@ impl ReplayInput {
         }
         while self.next_tick as f64 <= target {
             self.tick(self.next_tick as f64);
+            crate::rules::finish_gravity_frame(&mut self.handling.gravity, self.next_tick);
             self.next_tick += 1;
         }
         self.clock = target;
@@ -343,6 +345,16 @@ pub fn replay_bag_codes(seed: u64, no_szo: bool, count: usize) -> Vec<Piece> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_replay_uses_accumulated_gravity_for_the_next_piece() {
+        let mut replay = ReplayInput::new(7, false, [0; 40], ReplayHandling::default(), true);
+        replay.advance_to(14400.);
+        replay.key_down(ReplayKey::HardDrop, 14400).unwrap();
+        let y = replay.pose.y;
+        replay.advance_to(14403.);
+        assert_eq!(replay.pose.y, y - 1);
+    }
 
     #[test]
     fn hard_drop_preserves_rotation_verdict_and_translation_clears_it() {

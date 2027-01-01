@@ -80,6 +80,151 @@ fn assert_close(actual: f64, expected: f64, context: &str) {
     );
 }
 
+// Captured with the same official core as the fixture below, TL gmargin=7200,
+// gincrease=0.0035. The frame loop increments g *after* Fall and Next.
+#[test]
+fn league_gravity_advances_once_per_completed_frame() {
+    let mut snapshot = RealtimeGame::new(71, Handling::default())
+        .unwrap()
+        .snapshot();
+    snapshot.now = Time::from_logic_frame(7199);
+    let mut game = RealtimeGame::restore(snapshot).unwrap();
+    let mut split = game.clone();
+    let mut swap = game.clone();
+    for (frame, g, y) in [
+        (7200, 0.02, 17.98),
+        (7201, 0.020058333333333334, 18.000001),
+        (7202, 0.020116666666666668, 18.020059),
+        (7203, 0.020175000000000002, 18.040176),
+    ] {
+        let at = Time::from_logic_frame(frame);
+        game.advance_to(at).unwrap();
+        assert_eq!(game.snapshot().gravity, g);
+        assert_eq!(game.snapshot().falling_y, Some(y));
+        split.advance_to(at).unwrap();
+        split.advance_to(at).unwrap();
+        split
+            .advance_to(Time::from_frame_subframe(frame, 3))
+            .unwrap();
+        assert_eq!(split.snapshot().gravity, g);
+        split = RealtimeGame::restore(split.snapshot()).unwrap();
+    }
+    game.advance_to(Time::from_logic_frame(7207)).unwrap();
+    assert_eq!(game.snapshot().gravity, 0.020408333333333337);
+    assert_eq!(game.snapshot().falling_y, Some(18.121226));
+
+    // Hold resets the falling pose, but gravity belongs to the round.
+    swap.input(InputEvent {
+        at: Time::from_logic_frame(7201),
+        key: InputKey::Hold,
+        edge: KeyEdge::Down,
+    })
+    .unwrap();
+    assert!(swap.game().hold_used());
+    swap.advance_to(Time::from_logic_frame(7202)).unwrap();
+    assert_eq!(swap.snapshot().falling_y, Some(17.980058));
+    assert_eq!(swap.snapshot().gravity, 0.020116666666666668);
+}
+
+#[test]
+fn league_long_round_official_falls_and_hard_drop() {
+    for (soft, trace) in [
+        (
+            false,
+            &[
+                18.4, 18.840058, 19.280175, 19.72035, 20.160583, 20.600875, 21.041225, 21.481633,
+            ][..],
+        ),
+        (true, &[20.6, 23.24035, 25.88105, 28.5221][..]),
+    ] {
+        let mut snapshot = RealtimeGame::new(71, Handling::default())
+            .unwrap()
+            .snapshot();
+        snapshot.now = Time::from_logic_frame(14400);
+        snapshot.gravity = 0.4399999999999588;
+        let mut game = RealtimeGame::restore(snapshot).unwrap();
+        if soft {
+            game.input(InputEvent {
+                at: game.now(),
+                key: InputKey::SoftDrop,
+                edge: KeyEdge::Down,
+            })
+            .unwrap();
+        }
+        for (i, &expected) in trace.iter().enumerate() {
+            game.advance_to(Time::from_logic_frame(14401 + i as u64))
+                .unwrap();
+            assert_eq!(game.snapshot().falling_y, Some(expected));
+        }
+        let at = game.now();
+        let events = game
+            .input(InputEvent {
+                at,
+                key: InputKey::HardDrop,
+                edge: KeyEdge::Down,
+            })
+            .unwrap();
+        assert!(matches!(events.as_slice(),
+            [RuntimeEvent::Locked { at: t, placement, .. }]
+            if *t == at && placement.state == Piece::T.spawn().offset(0, -21)
+                && placement.spin == Spin::None
+        ));
+        assert_eq!(
+            game.snapshot().gravity,
+            if soft {
+                0.4402333333332921
+            } else {
+                0.44046666666662543
+            }
+        );
+        assert_eq!(game.snapshot().falling_y, Some(17.96));
+    }
+}
+
+#[test]
+fn timed_route_crosses_a_gravity_increase_into_the_side_pocket() {
+    // Official replay at frame 14400.8: the O must fall six rows in three
+    // beats. Freezing gravity at .44 misses the opening by .000003 rows.
+    let mut snapshot = RealtimeGame::new(
+        60,
+        Handling {
+            sdf: 41.,
+            may_20g: true,
+            safelock: false,
+            ..Handling::default()
+        },
+    )
+    .unwrap()
+    .snapshot();
+    let state = &mut snapshot.game.observable;
+    state.active = Piece::O.spawn();
+    state.queue[0] = Piece::O;
+    state.board[4..].fill(15 << 7);
+    state.board[4] |= 1 << 4;
+    snapshot.lowest_y = state.active.y;
+    snapshot.now = Time::from_frame_subframe(14400, 8);
+    snapshot.gravity = 0.4399999999999588;
+    snapshot.falling_y = Some(17.917997);
+    let mut game = RealtimeGame::restore(snapshot).unwrap();
+    let target = Piece::O.spawn().offset(-1, -16);
+    let candidate = game
+        .timed_moves()
+        .into_iter()
+        .find(|m| !m.action.uses_hold() && m.action.placement().state.cells() == target.cells())
+        .unwrap();
+    assert_eq!(candidate.lower_bound, a_engine::Duration::from_subframes(3));
+    let path = game.timed_input_path(candidate.action).unwrap();
+    let locks: Vec<_> = path
+        .into_iter()
+        .flat_map(|e| game.input(e).unwrap())
+        .collect();
+    assert!(matches!(locks.as_slice(),
+        [RuntimeEvent::Locked { at, placement, used_hold: false, .. }]
+        if *at == Time::from_frame_subframe(14401, 1)
+            && placement.state.cells() == target.cells() && placement.spin == Spin::None
+    ));
+}
+
 fn assert_charge(actual: KeyChargeSnapshotV2, expected: &ExpectedCharge, context: &str) {
     assert_eq!(actual.held, expected.held, "{context}");
     assert_close(actual.das.unwrap() * 50.0, expected.das_ticks, context);

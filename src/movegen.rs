@@ -865,6 +865,7 @@ fn rotation_targets(from: u8) -> [u8; 3] {
 mod bits;
 pub(crate) mod timed;
 
+pub(crate) use bits::timed_landings_at;
 pub use bits::{LandingSet, Positions, TimedLandings, geometry, landings, timed_landings};
 
 #[cfg(test)]

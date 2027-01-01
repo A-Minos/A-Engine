@@ -164,12 +164,17 @@ fn corners<T: Column>(board: &[T; 16], x: usize) -> (T, [T; 4]) {
     )
 }
 
+struct Timing<'a> {
+    instant: bool,
+    clock: timed::Clock,
+    late: &'a mut Vec<(OutputKey, u16)>,
+}
+
 #[inline(always)]
-fn generate<const N: usize, const SPIN: bool, const TIME: bool>(
+fn generate<const N: usize, const SPIN: bool>(
     board: &[u32; 10],
     piece: Piece,
-    may20g: bool,
-    late: &mut Vec<(OutputKey, u16)>,
+    timing: Option<Timing<'_>>,
 ) -> [Planes; 3] {
     let mut padded = [u32::MAX; 16];
     padded[2..12].copy_from_slice(board);
@@ -280,7 +285,7 @@ fn generate<const N: usize, const SPIN: bool, const TIME: bool>(
             }
         }
     }
-    if TIME {
+    if let Some(timing) = timing {
         let mut direct = seen;
         let mut extras = 0;
         for r in 0..N {
@@ -294,15 +299,7 @@ fn generate<const N: usize, const SPIN: bool, const TIME: bool>(
                 opposite(&mut free);
                 opposite(&mut direct);
             }
-            time_extras(
-                piece,
-                may20g,
-                &free,
-                &direct,
-                [&goals, &mini, &full],
-                board,
-                late,
-            );
+            time_extras(piece, timing, &free, &direct, [&goals, &mini, &full], board);
         }
     }
     [goals, mini, full]
@@ -354,20 +351,19 @@ fn t_spins<T: Column>(
 }
 
 #[inline(always)]
-fn masks<const SPIN: bool, const TIME: bool>(
+fn masks<const SPIN: bool>(
     cols: &[u32; 10],
     piece: Piece,
-    may20g: bool,
-    late: &mut Vec<(OutputKey, u16)>,
+    timing: Option<Timing<'_>>,
 ) -> [Planes; 3] {
     match piece {
-        Piece::I => generate::<2, SPIN, TIME>(cols, Piece::I, may20g, late),
-        Piece::O => generate::<1, SPIN, TIME>(cols, Piece::O, may20g, late),
-        Piece::S => generate::<2, SPIN, TIME>(cols, Piece::S, may20g, late),
-        Piece::Z => generate::<2, SPIN, TIME>(cols, Piece::Z, may20g, late),
-        Piece::J => generate::<4, SPIN, TIME>(cols, Piece::J, may20g, late),
-        Piece::L => generate::<4, SPIN, TIME>(cols, Piece::L, may20g, late),
-        Piece::T => generate::<4, SPIN, TIME>(cols, Piece::T, may20g, late),
+        Piece::I => generate::<2, SPIN>(cols, Piece::I, timing),
+        Piece::O => generate::<1, SPIN>(cols, Piece::O, timing),
+        Piece::S => generate::<2, SPIN>(cols, Piece::S, timing),
+        Piece::Z => generate::<2, SPIN>(cols, Piece::Z, timing),
+        Piece::J => generate::<4, SPIN>(cols, Piece::J, timing),
+        Piece::L => generate::<4, SPIN>(cols, Piece::L, timing),
+        Piece::T => generate::<4, SPIN>(cols, Piece::T, timing),
     }
 }
 
@@ -620,9 +616,7 @@ fn wide<const SPINS: bool>(board: &Board, spawn: PieceState) -> [Planes<u64>; 3]
 pub fn geometry(board: &Board, spawn: PieceState) -> Positions {
     let piece = spawn.piece;
     let masks = match low(board, spawn) {
-        Some(cols) => {
-            Storage::Narrow(masks::<false, false>(&cols, piece, false, &mut Vec::new())[0])
-        }
+        Some(cols) => Storage::Narrow(masks::<false>(&cols, piece, None)[0]),
         None => Storage::Wide(wide::<false>(board, spawn)[0]),
     };
     Positions { piece, masks }
@@ -633,12 +627,10 @@ pub fn geometry(board: &Board, spawn: PieceState) -> Positions {
 pub fn landings(board: &Board, spawn: PieceState) -> LandingSet {
     let piece = spawn.piece;
     let sets = match low(board, spawn) {
-        Some(cols) => {
-            masks::<true, false>(&cols, piece, false, &mut Vec::new()).map(|m| Positions {
-                piece,
-                masks: Storage::Narrow(m),
-            })
-        }
+        Some(cols) => masks::<true>(&cols, piece, None).map(|m| Positions {
+            piece,
+            masks: Storage::Narrow(m),
+        }),
         None => wide::<true>(board, spawn).map(|m| Positions {
             piece,
             masks: Storage::Wide(m),
@@ -647,7 +639,7 @@ pub fn landings(board: &Board, spawn: PieceState) -> LandingSet {
     LandingSet { sets }
 }
 
-/// Optimistic first-lock delays for low gravity, SDF ∞ and safelock off.
+/// Optimistic first-lock delays for SDF ∞ and safelock off.
 /// One search beat is one replay subframe. A delay is not a key sequence.
 #[derive(Clone, Debug)]
 pub struct TimedLandings {
@@ -686,10 +678,35 @@ pub fn timed_landings(
     hold: bool,
     may_20g: bool,
 ) -> TimedLandings {
+    timed_landings_at(
+        board,
+        spawn,
+        hold,
+        may_20g,
+        timed::Clock::league(crate::Time::ZERO),
+    )
+}
+
+pub(crate) fn timed_landings_at(
+    board: &Board,
+    spawn: PieceState,
+    hold: bool,
+    may_20g: bool,
+    clock: timed::Clock,
+) -> TimedLandings {
     let piece = spawn.piece;
-    if let Some(cols) = low(board, spawn) {
+    // The reverse fast path checks zero beats and one beat crossing up
+    // to two rows. Longer paths need the actual clock even in a low stack.
+    if clock.fall_bound() <= 2 * timed::ROW
+        && let Some(cols) = low(board, spawn)
+    {
         let mut late = Vec::new();
-        let planes = masks::<true, true>(&cols, piece, may_20g, &mut late);
+        let timing = Timing {
+            instant: may_20g,
+            clock,
+            late: &mut late,
+        };
+        let planes = masks::<true>(&cols, piece, Some(timing));
         let landings = LandingSet {
             sets: planes.map(|m| Positions {
                 piece,
@@ -700,6 +717,6 @@ pub fn timed_landings(
     }
     let landings = landings(board, spawn);
     let mut late = Vec::new();
-    timed::slow_bounds(board, spawn, hold, may_20g, &mut late);
+    timed::slow_bounds(board, spawn, hold, may_20g, clock, &mut late);
     TimedLandings { landings, late }
 }

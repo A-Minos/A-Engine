@@ -21,7 +21,7 @@ fn legacy_rules_version() -> u8 {
 }
 
 fn default_gravity() -> f64 {
-    0.02
+    crate::rules::INITIAL_GRAVITY
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +129,7 @@ pub struct RealtimeSnapshotV2 {
     #[serde(default = "legacy_rules_version")]
     pub rules_version: u8,
     pub falling_y: Option<f64>,
+    /// Current base gravity at `now`, including all completed frame increments.
     #[serde(default = "default_gravity")]
     pub gravity: f64,
     #[serde(default)]
@@ -416,6 +417,9 @@ impl RealtimeGame {
             let frame_end = (self.now.logic_frame_floor() + 1) * 50;
             let end = Time::from_ticks(frame_end.min(now.ticks()));
             events.extend(self.advance_segment(end)?);
+            if end.ticks() == frame_end {
+                crate::rules::finish_gravity_frame(&mut self.gravity, end.logic_frame_floor());
+            }
             if self.game.is_dead() {
                 self.now = now;
             }
@@ -1041,9 +1045,22 @@ impl RealtimeGame {
                 .sum::<u32>()
     }
 
+    fn clock(&self) -> crate::movegen::timed::Clock {
+        crate::movegen::timed::Clock {
+            now: self.now,
+            gravity: self.gravity,
+        }
+    }
+
+    /// SDF ∞ first-lock bounds at this exact clock and base gravity.
+    pub fn timed_moves(&self) -> Vec<crate::TimedMove> {
+        self.game
+            .timed_moves_at(self.handling.may_20g, self.clock())
+    }
+
     /// Return absolute input events only if replay from this exact state
     /// locks the requested cells, Hold branch and Spin at the planned time.
-    /// Assumes SDF ∞ and low gravity. Consume in order without intervening
+    /// Assumes SDF ∞. Consume in order without intervening
     /// inputs or garbage events. A missing witness does not rule out a move.
     pub fn timed_input_path(&self, mv: crate::LegalMove) -> Option<Vec<InputEvent>> {
         self.timed_input_paths([mv]).next()?
@@ -1057,8 +1074,7 @@ impl RealtimeGame {
         &self,
         moves: impl IntoIterator<Item = crate::LegalMove>,
     ) -> impl Iterator<Item = Option<Vec<InputEvent>>> {
-        let supported =
-            self.timing.sdf == 41 && self.gravity <= 0.080025 && self.now.ticks().is_multiple_of(5);
+        let supported = self.timing.sdf == 41 && self.now.ticks().is_multiple_of(5);
         let mut releases = smallvec::SmallVec::<[InputEvent; 3]>::new();
         for (key, held) in [
             (InputKey::SoftDrop, self.soft_drop_held),
@@ -1075,8 +1091,7 @@ impl RealtimeGame {
         }
         let mut plan = crate::movegen::timed::planner(
             &self.game,
-            self.now,
-            self.gravity,
+            self.clock(),
             crate::movegen::timed::FallState {
                 phase: self.falling_y.fract(),
                 low: self.lowest_y,
