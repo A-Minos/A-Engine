@@ -27,9 +27,12 @@ pub use attack::{LockClear, Meta, MetaSnapshotV1, Outcome, Spin};
 pub use board::Board;
 pub use game::{
     Game, GameSnapshotError, GameSnapshotV1, LegalMove, MoveError, ObservableGameError,
-    ObservableGameV2, PendingSnapshotV2, PlaceResult,
+    ObservableGameV2, PendingSnapshotV2, PlaceResult, TimedMove,
 };
-pub use movegen::{InputPath, MAX_PLACEMENTS_PER_PIECE, Placement, input_path, placements};
+pub use movegen::{
+    InputPath, LandingSet, MAX_PLACEMENTS_PER_PIECE, Placement, Positions, TimedLandings, geometry,
+    input_path, landings, placements, timed_landings,
+};
 pub use observation::{
     BagSlotRefV2, CandidateTransition, CellKindV2, OfflineBranchGameError, PUBLIC_BOARD_HEIGHT,
     PUBLIC_BOARD_WIDTH, PUBLIC_CELL_COUNT, PlacementCandidate, PreviewError, PublicBagV2,

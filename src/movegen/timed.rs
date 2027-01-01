@@ -1,0 +1,824 @@
+//! Lower bounds and candidate paths. One beat = 0.1 frame. SDF ∞,
+//! safelock off, low gravity (up to 0.080025G), fresh input control.
+//! The relaxation grants maximum rotation boost even when no key sequence
+//! can build it. A positive lower bound still needs an executable witness.
+use super::*;
+#[cfg(test)]
+use serde::Serialize;
+#[cfg(test)]
+use {
+    crate::rules::{Spawn, resolve_spawn},
+    serde::Deserialize,
+    std::{
+        hint::black_box,
+        io::{BufRead, BufReader, BufWriter, Write},
+        time::Instant,
+    },
+};
+
+// Thousandths of a row. 63 resets add 1.65 rows per beat. Gravity contributes
+// at most 0.008003 in this corpus; round up to cover integration error.
+const ROW: u16 = 1000;
+const FALL: u16 = 1660;
+
+mod route;
+
+#[derive(Clone, Copy)]
+enum Parent {
+    Spawn,
+    HoldSlam,
+    Air,
+    From(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    pose: PieceState,
+    spin: Spin,
+    phase: u16,
+    parent: Parent,
+    beat: u16,
+}
+
+struct Landing {
+    key: OutputKey,
+    beat: u16,
+    node: usize,
+}
+
+#[derive(Default)]
+struct MenuSearch {
+    goals: Vec<Landing>,
+    nodes: Vec<Node>,
+}
+
+// At equal time the largest subrow phase dominates in the relaxation. Earlier
+// layers are final: a single beat can recover any phase deficit (< 1 row).
+struct Layer {
+    best: [u16; NODE_COUNT],
+    queue: Vec<Node>,
+    beat: u16,
+}
+
+impl Layer {
+    fn push(&mut self, pose: PieceState, spin: Spin, phase: u16, parent: Parent) {
+        let slot = &mut self.best[node_index(pose.rot, pose.x, pose.y, spin)];
+        if *slot < phase {
+            *slot = phase;
+            self.queue.push(Node {
+                pose,
+                spin,
+                phase,
+                parent,
+                beat: self.beat,
+            });
+        }
+    }
+}
+
+fn search(board: &Board, spawn: PieceState, hold: bool, may20g: bool) -> MenuSearch {
+    if board.collides_active(&spawn) {
+        return MenuSearch::default();
+    }
+    let map = CollisionMap::new(board, spawn.piece);
+    let land = |s: PieceState| PieceState {
+        y: map.drop_y(&s),
+        ..s
+    };
+    let mut layer = Layer {
+        best: [0; NODE_COUNT],
+        queue: Vec::with_capacity(512),
+        beat: 0,
+    };
+    let mut projected = NodeSet::new();
+    let mut goals = Vec::<Landing>::with_capacity(48);
+    layer.push(spawn, Spin::None, ROW, Parent::Spawn);
+    if hold && may20g {
+        layer.push(land(spawn), Spin::None, ROW, Parent::HoldSlam);
+    }
+
+    // Above the stack all wall-legal poses at a given height communicate
+    // by taps through the middle columns. The first layer already includes
+    // their hard drops and slams. Seed only the two possible entry rows.
+    let terrain = board
+        .cols
+        .iter()
+        .fold(board.unknown_garbage_rows, |a, b| a | b);
+    let top = (64 - terrain.leading_zeros()) as i8;
+    let gap = spawn.y - top;
+    // Leave room for all four orientations below the active ceiling (row 39).
+    let mut entry = if gap >= 3 && spawn.y <= 35 {
+        Some((gap as u16 - 1) * ROW / FALL + 1)
+    } else {
+        None
+    };
+    let mut head = 0;
+    while head < layer.queue.len() || entry.is_some() {
+        if head == layer.queue.len() {
+            layer.beat = entry.unwrap();
+        }
+        let beat = layer.beat;
+        if entry == Some(beat) {
+            entry = None;
+            let phase = ROW + beat * FALL - gap as u16 * ROW;
+            for rot in 0..4 {
+                for x in -NODE_X_OFF..NODE_X_N as i8 - NODE_X_OFF {
+                    let pose = PieceState {
+                        x,
+                        y: top,
+                        rot,
+                        ..spawn
+                    };
+                    if !map.collides(&pose) {
+                        layer.push(pose, Spin::None, phase.min(ROW), Parent::Air);
+                        let lower = pose.offset(0, -1);
+                        if phase > ROW && !map.collides(&lower) {
+                            layer.push(lower, Spin::None, phase - ROW, Parent::Air);
+                        }
+                    }
+                }
+            }
+        }
+        let start = head;
+        // Close same-timestamp moves before committing a positive-time edge.
+        while head < layer.queue.len() {
+            let parent = head;
+            let Node {
+                pose, spin, phase, ..
+            } = layer.queue[head];
+            head += 1;
+            let rest = land(pose);
+            if projected.insert(node_index(rest.rot, rest.x, rest.y, spin)) {
+                let key = output_key(&rest, spin);
+                if !goals.iter().any(|g| g.key == key) {
+                    goals.push(Landing {
+                        key,
+                        beat,
+                        node: parent,
+                    });
+                }
+            }
+            let parent = Parent::From(parent);
+            for dx in [-1, 1] {
+                let next = pose.offset(dx, 0);
+                if !map.collides(&next) {
+                    layer.push(next, Spin::None, phase, parent);
+                    if may20g {
+                        layer.push(land(next), Spin::None, ROW, parent);
+                    }
+                }
+            }
+            for to in rotation_targets(pose.rot) {
+                if let Some((next, test)) = map.rotate(pose, to) {
+                    // A kick can reset the fraction to 0.1 or leave it unchanged.
+                    let p = if test > 1 { phase.max(100) } else { phase };
+                    let spin = if map.collides(&next.offset(0, -1)) {
+                        rotation_verdict(board, &next, test)
+                    } else {
+                        Spin::None
+                    };
+                    layer.push(next, spin, p, parent);
+                }
+            }
+        }
+        for n in &layer.queue[start..head] {
+            let s = n.pose;
+            layer.best[node_index(s.rot, s.x, s.y, n.spin)] = u16::MAX;
+        }
+        layer.beat += 1;
+        for i in start..head {
+            let Node { pose, phase, .. } = layer.queue[i];
+            let rest = land(pose);
+            if rest == pose {
+                continue;
+            }
+            let parent = Parent::From(i);
+            layer.push(rest, Spin::None, ROW, parent);
+            if entry.is_some() && pose.y == spawn.y {
+                continue;
+            }
+            // At most 1.66 rows per beat, including rounding. Retain phase
+            // across falls: allowing two rows every beat loses the deep well.
+            let remaining = phase + FALL - ROW;
+            layer.push(pose.offset(0, -1), Spin::None, remaining.min(ROW), parent);
+            if remaining > ROW && pose.y - rest.y >= 2 {
+                layer.push(pose.offset(0, -2), Spin::None, remaining - ROW, parent);
+            }
+        }
+    }
+    goals.sort_unstable_by_key(|g| g.key);
+    MenuSearch {
+        goals,
+        nodes: layer.queue,
+    }
+}
+
+pub(crate) fn plan(
+    game: &Game,
+    mv: LegalMove,
+    now: crate::Time,
+    gravity: f64,
+    falling_y: f64,
+    may20g: bool,
+) -> Option<Vec<crate::realtime::InputEvent>> {
+    use crate::realtime::{InputEvent, KeyEdge};
+    use route::Command;
+    game.validate_move(mv, now).ok()?;
+    let hold = mv.uses_hold();
+    let spawn = game.branch_start(hold)?;
+    let p = mv.placement();
+    if spawn.piece != p.state.piece {
+        return None;
+    }
+    let input = Input {
+        board: Board {
+            cols: game.board().cols,
+            unknown_garbage_rows: game.board().unknown_garbage_rows,
+            ..Board::default()
+        },
+        gravity,
+        phase: if hold { 0.96 } else { falling_y.fract() },
+        subframe: ((now.ticks() / 5) % 10) as u16,
+        hold,
+        spawn,
+        may20g,
+    };
+    let menu = search(&input.board, input.spawn, input.hold, input.may20g);
+    let target = output_key(&p.state, p.spin);
+    let goal = menu.goals.iter().find(|g| g.key == target)?;
+    let keys = menu.route(&input, goal)?;
+    let mut events = Vec::with_capacity(keys.len() * 2);
+    for (beat, command) in keys {
+        let at = now + crate::Duration::from_subframes(beat.into());
+        let (key, edge) = match command {
+            Command::Tap(key) => {
+                events.push(InputEvent {
+                    at,
+                    key,
+                    edge: KeyEdge::Down,
+                });
+                (key, KeyEdge::Up)
+            }
+            Command::SoftDown => (InputKey::SoftDrop, KeyEdge::Down),
+            Command::SoftUp => (InputKey::SoftDrop, KeyEdge::Up),
+        };
+        events.push(InputEvent { at, key, edge });
+    }
+    Some(events)
+}
+
+#[test]
+fn clutch_well_needs_seventeen_beats() {
+    // Independently certified by experiments/o-frontier/Frontier.lean and witness.mjs.
+    let b = Board {
+        cols: [
+            1964574, 2883571, 66978496, 248531455, 517996409, 0, 0, 2143022592, 3238002623, 1638391,
+        ],
+        ..Board::default()
+    };
+    let target = ([(4, 1), (4, 2), (5, 1), (5, 2)], Spin::None);
+    let input = Input {
+        board: b,
+        spawn: Piece::O.spawn().offset(0, 8),
+        hold: true,
+        may20g: true,
+        phase: 0.96,
+        gravity: 0.02,
+        subframe: 0,
+    };
+    let menu = search(&input.board, input.spawn, input.hold, input.may20g);
+    let goal = menu.goals.iter().find(|g| g.key == target).unwrap();
+    assert_eq!(goal.beat, 17);
+    use crate::Time;
+    use crate::realtime::{Handling, RealtimeGame, RuntimeEvent};
+    let mut snapshot = RealtimeGame::new(
+        67972583,
+        Handling {
+            sdf: 41.0,
+            safelock: false,
+            may_20g: true,
+            ..Handling::default()
+        },
+    )
+    .unwrap()
+    .snapshot();
+    let state = &mut snapshot.game.observable;
+    state.board = input.board.cols;
+    state.hold = Some(Piece::O);
+    state.last_was_clear = true;
+    state.active = Piece::S.spawn().offset(0, 8);
+    state.queue[0] = Piece::S;
+    snapshot.lowest_y = state.active.y;
+    snapshot.falling_y = Some(9.96);
+    snapshot.grounded = true;
+    let mut game = RealtimeGame::restore(snapshot).unwrap();
+    let candidate = game
+        .game()
+        .timed_moves(true)
+        .into_iter()
+        .find(|m| {
+            let p = m.action.placement();
+            m.action.uses_hold() && output_key(&p.state, p.spin) == target
+        })
+        .unwrap();
+    assert_eq!(candidate.lower_bound, crate::Duration::from_subframes(17));
+    let events = game.timed_input_path(candidate.action).unwrap();
+    let mut locks = Vec::new();
+    for input in events {
+        for event in game.input(input).unwrap() {
+            if let RuntimeEvent::Locked {
+                at,
+                placement,
+                used_hold,
+                ..
+            } = event
+            {
+                locks.push((at, output_key(&placement.state, placement.spin), used_hold));
+            }
+        }
+    }
+    assert_eq!(locks, [(Time::from_frame_subframe(1, 7), target, true)]);
+    assert!(game.timed_input_path(candidate.action).is_none());
+    if let Some(dir) = std::env::var_os("TIMING_OUTPUT") {
+        let path = menu.route(&input, goal).unwrap();
+        let file = std::fs::File::create(std::path::PathBuf::from(dir).join("well.json")).unwrap();
+        serde_json::to_writer(file, &path).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct Branch {
+    case: String,
+    player: u8,
+    n: u32,
+    cols: [u64; 10],
+    piece: Piece,
+    last_clear: bool,
+    fy: f64,
+    clock: f64,
+    g: f64,
+    hold: bool,
+    may20g: bool,
+    start: Pose,
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct Pose {
+    x: i8,
+    y: i8,
+    rot: u8,
+}
+
+#[cfg(test)]
+type Target = (i8, i8, u8, Spin, u16, Option<u16>);
+
+#[cfg(test)]
+#[derive(Deserialize, Serialize)]
+struct Menu<T> {
+    case: String,
+    player: u8,
+    n: u32,
+    hold: bool,
+    piece: Piece,
+    may20g: bool,
+    blocked: Option<bool>,
+    targets: Option<Vec<T>>,
+}
+
+struct Input {
+    board: Board,
+    spawn: PieceState,
+    hold: bool,
+    may20g: bool,
+    phase: f64,
+    gravity: f64,
+    subframe: u16,
+}
+
+pub(super) fn slow_bounds(
+    board: &Board,
+    spawn: PieceState,
+    hold: bool,
+    instant: bool,
+    late: &mut Vec<(OutputKey, u16)>,
+) {
+    late.clear();
+    for g in search(board, spawn, hold, instant).goals {
+        if g.beat != 0 {
+            late.push((g.key, g.beat));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_masks(cols: [u32; 10], piece: Piece, hold: bool, may20g: bool) -> usize {
+    let board = Board {
+        cols: cols.map(u64::from),
+        ..Board::default()
+    };
+    let spawn = piece.spawn();
+    let count = compare_public(&board, spawn);
+    let timed = timed_landings(&board, spawn, hold, may20g);
+    let mut actual = timed
+        .iter()
+        .map(|(p, spin, delay)| (output_key(&p, spin), delay))
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    let reference = search(&board, spawn, hold, may20g)
+        .goals
+        .into_iter()
+        .map(|g| (g.key, crate::Duration::from_subframes(g.beat.into())))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, reference, "{piece:?} {cols:?}, may20g={may20g}");
+    count
+}
+
+#[cfg(test)]
+pub(super) fn compare_public(board: &Board, spawn: PieceState) -> usize {
+    let expected = if board.collides_active(&spawn) {
+        Vec::new()
+    } else {
+        shortest_placements(board, spawn, &CollisionMap::new(board, spawn.piece), None)
+    };
+    let actual = landings(board, spawn);
+    let mut keys = actual
+        .iter()
+        .map(|(s, spin)| output_key(&s, spin))
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        expected
+            .iter()
+            .map(|p| output_key(&p.state, p.spin))
+            .collect::<Vec<_>>(),
+        "spin {spawn:?} {:?}",
+        board.cols
+    );
+    keys.dedup_by_key(|k| k.0);
+    let mut cells = geometry(board, spawn)
+        .iter()
+        .map(|s| output_key(&s, Spin::None).0)
+        .collect::<Vec<_>>();
+    cells.sort_unstable();
+    assert_eq!(
+        cells,
+        keys.into_iter().map(|p| p.0).collect::<Vec<_>>(),
+        "geometry {spawn:?} {:?}",
+        board.cols
+    );
+    assert_eq!(
+        placements_from(board, spawn),
+        expected,
+        "steps {spawn:?} {:?}",
+        board.cols
+    );
+    cells.len()
+}
+
+#[test]
+#[cfg(feature = "slow-movegen-regression")]
+fn compare_arbitrary_starts() {
+    let mut seed = 0x99bfe1fefd25cd78u64;
+    for i in 0..3000 {
+        let mut board = Board::default();
+        for col in &mut board.cols {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *col = if i % 2 == 0 {
+                seed & (seed >> 12)
+            } else {
+                seed
+            };
+            *col &= (1u64 << 40) - 1;
+        }
+        for piece in crate::PIECES {
+            let spawn = PieceState {
+                piece,
+                x: (seed % 7) as i8,
+                y: (i % 36) as i8,
+                rot: (i % 4) as u8,
+            };
+            let mut b = board.clone();
+            for (x, y) in spawn.cells() {
+                b.cols[x as usize] &= !(1 << y);
+            }
+            compare_public(&b, spawn);
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "slow-movegen-regression")]
+fn compare_overhangs() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..3000 {
+        let cols = std::array::from_fn(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let v = seed as u32;
+            (if i % 3 == 0 {
+                v & (v >> 16)
+            } else if i % 3 == 1 {
+                v | (v >> 16)
+            } else {
+                v
+            }) & 65535
+        });
+        for piece in crate::PIECES {
+            for instant in [false, true] {
+                check_masks(cols, piece, i % 2 == 0, instant);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "TIMING_CORPUS: same low-stack branches as the native C++ comparison"]
+fn bench_masks() {
+    let dir = std::path::PathBuf::from(std::env::var_os("TIMING_CORPUS").unwrap());
+    let mut cases = Vec::new();
+    let mut total = 0;
+    for line in BufReader::new(std::fs::File::open(dir.join("branches.jsonl")).unwrap()).lines() {
+        let b: Branch = serde_json::from_str(&line.unwrap()).unwrap();
+        let s = b.piece.spawn();
+        if b.cols.iter().any(|&m| m >= 65536)
+            || (!b.hold && (b.start.x, b.start.y, b.start.rot) != (s.x, s.y, s.rot))
+        {
+            continue;
+        }
+        let cols = b.cols.map(|v| v as u32);
+        total += check_masks(cols, b.piece, b.hold, b.may20g);
+        cases.push((
+            Board {
+                cols: b.cols,
+                ..Board::default()
+            },
+            s,
+            b.hold,
+            b.may20g,
+        ));
+    }
+    println!("{} cases, {} landings", cases.len(), total);
+    assert_eq!((cases.len(), total), (21294, 512913));
+    let mut packed = Vec::with_capacity(4 * 10 * 32);
+    let measure = |name: &str, run: &mut dyn FnMut(&Board, PieceState, bool, bool)| {
+        let start = Instant::now();
+        for _ in 0..25 {
+            for (board, spawn, hold, instant) in black_box(&cases) {
+                run(board, *spawn, *hold, *instant);
+            }
+        }
+        let ns = start.elapsed().as_nanos() as f64 / 25. / cases.len() as f64;
+        print!("{name}={ns:.2} ");
+    };
+    for _ in 0..7 {
+        measure("geometry", &mut |c, p, _, _| {
+            black_box(geometry(c, p));
+        });
+        measure("classified", &mut |c, p, _, _| {
+            black_box(landings(c, p));
+        });
+        measure("timed", &mut |c, p, hold, instant| {
+            black_box(timed_landings(c, p, hold, instant));
+        });
+        measure("geometry+emit", &mut |c, p, _, _| {
+            packed.clear();
+            for s in geometry(c, p).iter() {
+                packed.push(u16::from(s.rot) << 12 | ((s.x + 2) as u16) << 7 | (s.y + 2) as u16)
+            }
+            black_box(&packed);
+        });
+        println!("ns/branch");
+    }
+}
+
+// External files from Teronya experiments/sdf-timing/worst-menu. The fifth
+// column is the lower bound matched by the frozen client's first-lock check;
+// the sixth is only the time of the no-natural-fall route, if one exists.
+#[test]
+#[ignore = "set TIMING_CORPUS to the verified worst-menu output directory"]
+fn compare_menus() {
+    let dir = std::path::PathBuf::from(std::env::var_os("TIMING_CORPUS").unwrap());
+    let lines = |name| BufReader::new(std::fs::File::open(dir.join(name)).unwrap()).lines();
+    let mut menus = lines("menus.jsonl");
+    let mut cases = Vec::new();
+    let mut counts = [0; 3];
+    let mut blocked = 0;
+    let mut current = None;
+    let mut export = std::env::var_os("TIMING_OUTPUT").map(|dir| {
+        BufWriter::new(
+            std::fs::File::create(std::path::PathBuf::from(dir).join("witness-menus.jsonl"))
+                .unwrap(),
+        )
+    });
+    for row in lines("branches.jsonl") {
+        let b: Branch = serde_json::from_str(&row.unwrap()).unwrap();
+        let m: Menu<Target> = serde_json::from_str(&menus.next().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            (&b.case, b.player, b.n, b.hold, b.piece, b.may20g),
+            (&m.case, m.player, m.n, m.hold, m.piece, m.may20g)
+        );
+        let board = Board {
+            cols: b.cols,
+            ..Board::default()
+        };
+        use crate::realtime::{Handling, RealtimeGame};
+        let mut snapshot = RealtimeGame::new(
+            42,
+            Handling {
+                sdf: 41.0,
+                safelock: false,
+                may_20g: b.may20g,
+                ..Handling::default()
+            },
+        )
+        .unwrap()
+        .snapshot();
+        if !b.hold {
+            current = Some((
+                PieceState {
+                    piece: b.piece,
+                    x: b.start.x,
+                    y: b.start.y,
+                    rot: b.start.rot,
+                },
+                b.fy,
+            ));
+        }
+        let (active, fy) = current.unwrap();
+        let obs = &mut snapshot.game.observable;
+        obs.board = b.cols;
+        obs.active = active;
+        obs.queue[0] = active.piece;
+        obs.hold = b.hold.then_some(b.piece);
+        obs.last_was_clear = b.last_clear;
+        snapshot.gravity = b.g;
+        snapshot.falling_y = Some(fy);
+        snapshot.lowest_y = active.y;
+        snapshot.grounded = board.collides_active(&active.offset(0, -1));
+        snapshot.now = crate::Time::from_ticks((b.clock * 10.).round() as u64 * 5);
+        let runtime = RealtimeGame::restore(snapshot).unwrap();
+        let mut actions = runtime
+            .game()
+            .timed_moves(b.may20g)
+            .into_iter()
+            .filter(|m| m.action.uses_hold() == b.hold);
+        let piece = b.piece;
+        let spawn = if b.hold {
+            match resolve_spawn(&board, piece, b.last_clear, true) {
+                Spawn::Clear => piece.spawn(),
+                Spawn::Clutched(d) => piece.spawn().offset(0, d as i8),
+                Spawn::BlockedOut => {
+                    assert_eq!(m.blocked, Some(true));
+                    assert!(actions.next().is_none());
+                    blocked += 1;
+                    continue;
+                }
+            }
+        } else {
+            PieceState {
+                piece,
+                x: b.start.x,
+                y: b.start.y,
+                rot: b.start.rot,
+            }
+        };
+        let input = Input {
+            board,
+            spawn,
+            hold: b.hold,
+            may20g: b.may20g,
+            gravity: b.g,
+            phase: if b.hold { 0.96 } else { b.fy.fract() },
+            subframe: ((b.clock * 10.0).round() as u64 % 10) as u16,
+        };
+        compare_public(&input.board, spawn);
+        let menu = search(&input.board, spawn, b.hold, b.may20g);
+        let targets = m.targets.unwrap();
+        assert_eq!(menu.goals.len(), targets.len());
+        let mut results = Vec::new();
+        for (goal, (x, y, rot, spin, time, _)) in menu.goals.iter().zip(targets) {
+            counts[time as usize] += 1;
+            assert_eq!(
+                (goal.key, goal.beat),
+                (output_key(&PieceState { piece, x, y, rot }, spin), time),
+                "{} {} {} {}",
+                b.case,
+                b.player,
+                b.n,
+                b.hold
+            );
+            let candidate = actions.next().unwrap();
+            let placement = candidate.action.placement();
+            assert_eq!(output_key(&placement.state, placement.spin), goal.key);
+            assert_eq!(
+                candidate.lower_bound,
+                crate::Duration::from_subframes(time.into())
+            );
+            let path = runtime
+                .timed_input_path(candidate.action)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "unresolved {} {} {} {} {piece:?} {x} {y} {rot} {spin:?} {time}",
+                        b.case, b.player, b.n, b.hold
+                    )
+                });
+            assert_eq!(
+                path.last().unwrap().at,
+                runtime.now() + candidate.lower_bound
+            );
+            if export.is_some() {
+                let keys = menu.route(&input, goal).unwrap();
+                results.push((x, y, rot, spin, time, time, goal.key.0, keys));
+            }
+        }
+        if let Some(output) = &mut export {
+            serde_json::to_writer(
+                &mut *output,
+                &Menu {
+                    case: b.case,
+                    player: b.player,
+                    n: b.n,
+                    hold: b.hold,
+                    piece,
+                    may20g: b.may20g,
+                    blocked: None,
+                    targets: Some(results),
+                },
+            )
+            .unwrap();
+            writeln!(output).unwrap();
+        }
+        assert!(actions.next().is_none());
+        cases.push(input);
+    }
+    if let Some(mut out) = export {
+        out.flush().unwrap();
+    }
+    assert!(menus.next().is_none());
+    assert_eq!(
+        (cases.len(), blocked, counts),
+        (23150, 2, [559168, 1676, 46])
+    );
+    for high in [false, true] {
+        let group = cases
+            .iter()
+            .filter(|c| bits::low(&c.board, c.spawn).is_none() == high)
+            .collect::<Vec<_>>();
+        let measure = |f: fn(&Input)| {
+            let start = Instant::now();
+            for _ in 0..8 {
+                for c in &group {
+                    f(c);
+                }
+            }
+            start.elapsed().as_nanos() as f64 / 8. / group.len() as f64
+        };
+        let geom = measure(|c| {
+            black_box(geometry(&c.board, c.spawn));
+        });
+        let spin = measure(|c| {
+            black_box(landings(&c.board, c.spawn));
+        });
+        let timing = measure(|c| {
+            black_box(timed_landings(&c.board, c.spawn, c.hold, c.may20g));
+        });
+        println!(
+            "high={high} n={} geometry={geom:.1} spin={spin:.1} timing={timing:.1} ns",
+            group.len()
+        );
+    }
+    let base = |c: &Input| {
+        black_box(placements_from(&c.board, c.spawn));
+    };
+    let timed = |c: &Input| {
+        black_box(search(&c.board, c.spawn, c.hold, c.may20g));
+    };
+    let all_routes = |c: &Input| {
+        let menu = search(&c.board, c.spawn, c.hold, c.may20g);
+        for goal in &menu.goals {
+            black_box(menu.route(c, goal).unwrap());
+        }
+    };
+    type Run = fn(&Input);
+    let mut runs: [(&str, Run); 3] = [
+        ("base", base),
+        ("timed", timed),
+        ("timed+all_routes", all_routes),
+    ];
+    for _ in 0..6 {
+        for (name, run) in runs {
+            let start = Instant::now();
+            cases.iter().for_each(run);
+            let us = start.elapsed().as_secs_f64() * 1e6 / cases.len() as f64;
+            print!("{name}={us:.3} ");
+        }
+        println!("µs/branch");
+        runs.rotate_left(1);
+    }
+}

@@ -260,6 +260,13 @@ impl LegalMove {
     }
 }
 
+/// A legal move and the earliest possible delay in the relaxed input model.
+#[derive(Clone, Copy, Debug)]
+pub struct TimedMove {
+    pub action: LegalMove,
+    pub lower_bound: crate::Duration,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveError {
     Stale,
@@ -600,11 +607,19 @@ impl Game {
         let Some(piece) = self.current_opt() else {
             return;
         };
-        self.active = piece.spawn();
+        if let Some(active) = self.spawn_pose(piece) {
+            self.active = active;
+        } else {
+            self.active = piece.spawn();
+            self.dead = true;
+        }
+    }
+
+    fn spawn_pose(&self, piece: Piece) -> Option<PieceState> {
         match resolve_spawn(&self.board, piece, self.last_was_clear, true) {
-            Spawn::Clear => {}
-            Spawn::Clutched(lift) => self.active = self.active.offset(0, lift as i8),
-            Spawn::BlockedOut => self.dead = true,
+            Spawn::Clear => Some(piece.spawn()),
+            Spawn::Clutched(lift) => Some(piece.spawn().offset(0, lift as i8)),
+            Spawn::BlockedOut => None,
         }
     }
 
@@ -782,72 +797,75 @@ impl Game {
         }
     }
 
-    pub fn legal_moves(&self) -> Vec<LegalMove> {
+    // A Hold branch has the same terrain and last-clear flag. Only the
+    // entering piece changes; generating moves need not draw from the bag.
+    pub(crate) fn branch_start(&self, hold: bool) -> Option<PieceState> {
         if self.dead || self.current_opt().is_none() {
-            return Vec::new();
+            return None;
         }
+        if !hold {
+            return Some(self.active);
+        }
+        if self.hold_used {
+            return None;
+        }
+        self.spawn_pose(self.hold_piece_opt()?)
+    }
 
-        let mut moves = placements_from(&self.board, self.active)
-            .into_iter()
-            .map(|placement| LegalMove {
-                placement,
-                hold: false,
-                game_id: self.game_id,
-                generation: self.generation,
-            })
-            .collect::<Vec<_>>();
+    pub(crate) fn move_token(&self, placement: Placement, hold: bool) -> LegalMove {
+        LegalMove {
+            placement,
+            hold,
+            game_id: self.game_id,
+            generation: self.generation,
+        }
+    }
 
-        if !self.hold_used {
-            let mut held = self.clone();
-            held.swap_hold();
-            if !held.dead && held.current_opt().is_some() {
-                moves.extend(placements_from(&held.board, held.active).into_iter().map(
-                    |placement| LegalMove {
-                        placement,
-                        hold: true,
-                        game_id: self.game_id,
-                        generation: self.generation,
-                    },
-                ));
+    pub fn legal_moves(&self) -> Vec<LegalMove> {
+        self.moves_with(placements_from)
+    }
+
+    fn moves_with(&self, generate: fn(&Board, PieceState) -> Vec<Placement>) -> Vec<LegalMove> {
+        let mut moves = Vec::new();
+        for hold in [false, true] {
+            if let Some(spawn) = self.branch_start(hold) {
+                moves.extend(
+                    generate(&self.board, spawn)
+                        .into_iter()
+                        .map(|p| self.move_token(p, hold)),
+                );
             }
+        }
+        moves
+    }
+
+    /// Same actions and shortest input counts as `legal_moves`, with the
+    /// low-gravity SDF ∞ bounds described by [`crate::movegen::timed_landings`].
+    pub fn timed_moves(&self, may_20g: bool) -> Vec<TimedMove> {
+        let mut moves = Vec::new();
+        for hold in [false, true] {
+            let Some(spawn) = self.branch_start(hold) else {
+                continue;
+            };
+            let menu = crate::movegen::timed_landings(&self.board, spawn, hold, may_20g);
+            if menu.landings.is_empty() {
+                continue;
+            }
+            let placements = crate::movegen::with_steps(&self.board, spawn, menu.landings.len());
+            moves.extend(placements.into_iter().map(|p| TimedMove {
+                action: self.move_token(p, hold),
+                lower_bound: menu.delay(p.state, p.spin),
+            }));
         }
         moves
     }
 
     pub(crate) fn conservative_public_legal_moves(&self) -> Vec<LegalMove> {
         if self.board.unknown_garbage_rows == 0 {
-            return self.legal_moves();
+            self.legal_moves()
+        } else {
+            self.moves_with(conservative_placements_from)
         }
-        if self.dead || self.current_opt().is_none() {
-            return Vec::new();
-        }
-
-        let mut moves = conservative_placements_from(&self.board, self.active)
-            .into_iter()
-            .map(|placement| LegalMove {
-                placement,
-                hold: false,
-                game_id: self.game_id,
-                generation: self.generation,
-            })
-            .collect::<Vec<_>>();
-        if !self.hold_used {
-            let mut held = self.clone();
-            held.swap_hold();
-            if !held.dead && held.current_opt().is_some() {
-                moves.extend(
-                    conservative_placements_from(&held.board, held.active)
-                        .into_iter()
-                        .map(|placement| LegalMove {
-                            placement,
-                            hold: true,
-                            game_id: self.game_id,
-                            generation: self.generation,
-                        }),
-                );
-            }
-        }
-        moves
     }
 
     pub fn resolve_move(&self, placement: Placement, hold: bool) -> Option<LegalMove> {

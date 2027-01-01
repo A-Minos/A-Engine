@@ -72,7 +72,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 一个逻辑帧为 1/60 秒（50 tick），一个回放子帧为 5 tick。同一时间戳的输入按调用顺序处理。空闲帧也要调用 `advance_to` 推进重力和锁定计时，并处理它返回的事件。
 
-`Handling` 可配置 DAS、ARR、DCD 和 SDF。当前支持的初始输入设置为 `irs = Off`、`ihs = Off`，并要求 `may_20g = false`。浏览器接入时，由应用提供 WASM 绑定、键盘映射和棋盘渲染。
+`Handling` 可配置 DAS、ARR、DCD、SDF 和 `may_20g`。开启 May20G 并按住无限软降时，成功横移或换入新块会在同一时间戳落到支撑。初始输入设置支持 `irs = Off`、`ihs = Off`。浏览器接入时，由应用提供 WASM 绑定、键盘映射和棋盘渲染。
+
+### 批量搜索与计时
+
+只关心落点集合时，用 `geometry(board, spawn)` 获取去重后的四格位置，或用 `landings(board, spawn)` 区分 Spin。两种结果都支持 `len()` 和 `iter()`。传入 `game.active()` 可保留 Clutch 抬升或移动后的起点。引擎根据出生净空自动选择 32 位或 64 位列位图。相同四格的等价朝向在位图中统一表示；若需要最短操作对应的朝向、步数和稳定顺序，用 `Game::legal_moves()`。
+
+`Game::timed_moves(may_20g)` 为每个合法动作附上首锁耗时下界 `lower_bound`。分析单个分支时可以直接用 `timed_landings(board, spawn, hold, may_20g)`，按四格、Spin 和耗时下界遍历。以下示例选择一个当拍就能执行的动作：
+
+```rust
+use a_engine::{Duration, realtime::{Handling, RealtimeGame}};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let handling = Handling {
+        sdf: 41.0,
+        may_20g: true,
+        safelock: false,
+        ..Handling::default()
+    };
+    let mut runtime = RealtimeGame::new(42, handling)?;
+    let inputs = runtime.game().timed_moves(handling.may_20g)
+        .into_iter()
+        .filter(|m| m.lower_bound == Duration::ZERO)
+        .find_map(|m| runtime.timed_input_path(m.action))
+        .expect("空场可当拍锁定");
+    for event in inputs {
+        runtime.input(event)?;
+    }
+    assert_eq!(runtime.game().pieces_placed(), 1);
+    Ok(())
+}
+```
+
+时间模型采用 SDF ∞（41）、关闭安全锁、重力 ≤ 0.080025G，同一回放子帧内允许任意有限次有序输入。搜索按旋转加速上限估算可跨行数。`timed_input_path` 从当前实时状态试跑按键，确认首锁时间、四格、Hold 和 Spin 后返回绝对时间戳事件。请在子帧边界调用，按原顺序执行。返回 `None` 表示这次未找到通过验证的路径；可继续尝试其他候选。普通几何搜索与离散最短路径独立于这套计时假设。
 
 `RealtimeGame::receive_ige` 按来包顺序记录垃圾，每包从自身确认时刻起独立等待 20 帧。抵消按当前队列顺序进行，包含尚未确认的来包。未消行落锁时，已激活的包按顺序进场，最多 8 行；剩余已激活的包排在本次跳过的包之前。读取快照时以队列顺序为准，包编号用于跟踪身份。
 
@@ -88,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```sh
 cargo test --locked
-cargo test --locked --release --features slow-movegen-regression --test movegen_regression
+cargo test --locked --release --features slow-movegen-regression
 cargo build --locked --target wasm32-unknown-unknown
 ```
 

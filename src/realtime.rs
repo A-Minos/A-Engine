@@ -227,7 +227,7 @@ impl fmt::Display for HandlingError {
                 "ARR, DAS, and DCD require 0.1-frame increments; SDF must be an integer"
             }
             Self::UnsupportedInitialActions => {
-                "20G, IRS, and IHS are not supported by this realtime runtime"
+                "IRS and IHS are not supported by this realtime runtime"
             }
         })
     }
@@ -343,6 +343,7 @@ impl HandlingFrames {
     }
 }
 
+#[derive(Clone)]
 pub struct RealtimeGame {
     game: Game,
     handling: Handling,
@@ -644,6 +645,15 @@ impl RealtimeGame {
         }
     }
 
+    // TL enables natural 20G. With May20G, held soft drop can also
+    // trigger a same-timestamp slam on a successful shift or new piece.
+    fn is_20g(&self) -> bool {
+        self.gravity >= 20.0
+            || (self.soft_drop_held
+                && self.handling.may_20g
+                && (self.timing.sdf == 41 || self.gravity * self.handling.sdf as f64 >= 20.0))
+    }
+
     fn shift_once(&mut self, direction: HorizontalDirection) -> bool {
         let Some(active) = shift(self.game.board(), self.game.active(), direction.dx()) else {
             self.hit_wall = true;
@@ -653,7 +663,7 @@ impl RealtimeGame {
         self.spin = Spin::None;
         self.hit_wall = false;
         self.lock_resets = (self.lock_resets + 1).min(31);
-        if self.gravity >= 20.0 {
+        if self.is_20g() {
             while self.internal_fall(1.0) {}
         }
         if self.lock_resets < MAX_LOCK_RESETS {
@@ -756,10 +766,12 @@ impl RealtimeGame {
             spin: self.spin,
             steps: 1,
         };
-        let canonical = self
-            .game
-            .resolve_move(placement, false)
-            .ok_or(RealtimeError::NoCanonicalMove)?;
+        if self.game.board().collides_active(&state) {
+            return Err(RealtimeError::NoCanonicalMove);
+        }
+        // The inputs already reached this pose. Searching again from the
+        // endpoint loses the kick that established the spin, e.g. test 5.
+        let canonical = self.game.move_token(placement, false);
         let used_hold = self.game.hold_used();
         // The wire suffix starts at the first missing confirmation. Settle it
         // together with the confirmed prefix: all lines can cancel, and a later
@@ -841,7 +853,7 @@ impl RealtimeGame {
         self.rotation_resets = 0;
         self.hit_wall = false;
         self.lowest_y = self.game.active().y;
-        if !self.game.is_dead() && self.gravity >= 20.0 {
+        if !self.game.is_dead() && self.is_20g() {
             while self.internal_fall(1.0) {}
             self.grounded = self.is_grounded();
         }
@@ -1029,6 +1041,69 @@ impl RealtimeGame {
                 .sum::<u32>()
     }
 
+    /// Return absolute input events only if replay from this exact state
+    /// locks the requested cells, Hold branch and Spin at the planned time.
+    /// Assumes SDF ∞ and low gravity. Consume in order without intervening
+    /// inputs or garbage events. A missing witness does not rule out a move.
+    pub fn timed_input_path(&self, mv: crate::LegalMove) -> Option<Vec<InputEvent>> {
+        if self.timing.sdf != 41 || self.gravity > 0.080025 || !self.now.ticks().is_multiple_of(5) {
+            return None;
+        }
+        let mut events = Vec::new();
+        for (key, held) in [
+            (InputKey::SoftDrop, self.soft_drop_held),
+            (InputKey::MoveLeft, self.left.held),
+            (InputKey::MoveRight, self.right.held),
+        ] {
+            if held {
+                events.push(InputEvent {
+                    at: self.now,
+                    edge: KeyEdge::Up,
+                    key,
+                });
+            }
+        }
+        events.extend(crate::movegen::timed::plan(
+            &self.game,
+            mv,
+            self.now,
+            self.gravity,
+            self.falling_y,
+            self.handling.may_20g,
+        )?);
+        let deadline = events.last()?.at;
+        let mut runtime = self.clone();
+        let mut locked = false;
+        let expected = mv.placement();
+        let mut target = expected.state.cells();
+        target.sort_unstable();
+        for &event in &events {
+            for outcome in runtime.input(event).ok()? {
+                if let RuntimeEvent::Locked {
+                    at,
+                    placement,
+                    used_hold,
+                    ..
+                } = outcome
+                {
+                    let mut cells = placement.state.cells();
+                    cells.sort_unstable();
+                    if locked
+                        || at != deadline
+                        || cells != target
+                        || placement.state.piece != expected.state.piece
+                        || placement.spin != expected.spin
+                        || used_hold != (self.game.hold_used() || mv.uses_hold())
+                    {
+                        return None;
+                    }
+                    locked = true;
+                }
+            }
+        }
+        locked.then_some(events)
+    }
+
     pub fn handling(&self) -> Handling {
         self.handling
     }
@@ -1057,10 +1132,7 @@ fn validate_handling(handling: Handling) -> Result<(), HandlingError> {
     {
         return Err(HandlingError::NotQuantized);
     }
-    if handling.may_20g
-        || handling.irs != InitialActionMode::Off
-        || handling.ihs != InitialActionMode::Off
-    {
+    if handling.irs != InitialActionMode::Off || handling.ihs != InitialActionMode::Off {
         return Err(HandlingError::UnsupportedInitialActions);
     }
     Ok(())
@@ -1091,6 +1163,101 @@ mod tests {
     }
 
     #[test]
+    fn may20g_shift_into_fifth_kick_keeps_full_spin_at_lock() {
+        use InputKey::*;
+        let mut snapshot = RealtimeGame::new(
+            42,
+            Handling {
+                sdf: 41.0,
+                may_20g: true,
+                safelock: false,
+                ..Handling::default()
+            },
+        )
+        .unwrap()
+        .snapshot();
+        let state = &mut snapshot.game.observable;
+        state.board = [0, 0b10100, 0b1000010, 0b10000, 0b10000, 0b10000, 0, 0, 0, 0];
+        state.queue[0] = crate::Piece::T;
+        state.active = crate::Piece::T.spawn();
+        snapshot.lowest_y = state.active.y;
+        let mut runtime = RealtimeGame::restore(snapshot).unwrap();
+        let mut locked = Vec::new();
+        for key in [
+            MoveLeft, SoftDrop, MoveRight, SoftDrop, MoveLeft, RotateCw, HardDrop,
+        ] {
+            let edge = if key == SoftDrop && runtime.soft_drop_held {
+                KeyEdge::Up
+            } else {
+                KeyEdge::Down
+            };
+            locked.extend(
+                runtime
+                    .input(InputEvent {
+                        at: Time::ZERO,
+                        key,
+                        edge,
+                    })
+                    .unwrap(),
+            );
+            if key != SoftDrop {
+                runtime
+                    .input(InputEvent {
+                        at: Time::ZERO,
+                        key,
+                        edge: KeyEdge::Up,
+                    })
+                    .unwrap();
+            }
+            if key == RotateCw {
+                assert_eq!(runtime.spin, Spin::Full);
+                assert_eq!(runtime.game.active().y, 2);
+            }
+        }
+        assert!(
+            matches!(locked.as_slice(),[RuntimeEvent::Locked{placement,..}] if placement.spin==Spin::Full)
+        );
+    }
+
+    #[test]
+    fn held_soft_drop_slams_the_hold_replacement_only_with_effective_20g() {
+        for (sdf, may_20g, grounded) in [
+            (41.0, true, true),
+            (41.0, false, false),
+            (40.0, true, false),
+        ] {
+            let mut runtime = RealtimeGame::new(
+                42,
+                Handling {
+                    sdf,
+                    may_20g,
+                    ..Handling::default()
+                },
+            )
+            .unwrap();
+            for key in [InputKey::SoftDrop, InputKey::Hold] {
+                runtime
+                    .input(InputEvent {
+                        at: Time::ZERO,
+                        key,
+                        edge: KeyEdge::Down,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(runtime.game().active() == runtime.ghost(), grounded);
+            assert_eq!(runtime.game().pieces_placed(), 0);
+            let restored = RealtimeGame::restore(runtime.snapshot()).unwrap();
+            assert!(
+                restored
+                    .game()
+                    .timed_moves(may_20g)
+                    .iter()
+                    .all(|m| !m.action.uses_hold())
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_initial_action_settings_fail_closed() {
         for handling in [
             Handling {
@@ -1099,10 +1266,6 @@ mod tests {
             },
             Handling {
                 ihs: InitialActionMode::Hold,
-                ..Handling::default()
-            },
-            Handling {
-                may_20g: true,
                 ..Handling::default()
             },
         ] {

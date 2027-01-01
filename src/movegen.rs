@@ -156,6 +156,21 @@ impl CollisionMap {
         self.legal[state.rot as usize][xi as usize] & (1u64 << yi) == 0
     }
 
+    #[inline(always)]
+    fn rotate(&self, s: PieceState, to: u8) -> Option<(PieceState, u8)> {
+        let attempt = PieceState { rot: to, ..s };
+        if !self.collides(&attempt) {
+            return Some((attempt, 1));
+        }
+        for (i, (dx, dy)) in kick_offsets(s.piece, s.rot, to).enumerate() {
+            let kicked = attempt.offset(dx, dy);
+            if !self.collides(&kicked) {
+                return Some((kicked, i as u8 + 2));
+            }
+        }
+        None
+    }
+
     fn drop_y(&self, state: &PieceState) -> i8 {
         // The BFS only drops legal poses. The highest illegal origin
         // below this one is the obstacle immediately under its landing;
@@ -304,12 +319,62 @@ pub fn placements(board: &Board, piece: Piece) -> Vec<Placement> {
 pub fn placements_from(board: &Board, spawn: PieceState) -> Vec<Placement> {
     #[cfg(feature = "test-utils")]
     PLACEMENTS_FROM_CALLS.set(PLACEMENTS_FROM_CALLS.get() + 1);
-    let piece = spawn.piece;
     if board.collides_active(&spawn) {
         return Vec::new();
     }
 
-    let collisions = CollisionMap::new(board, piece);
+    with_steps(board, spawn, landings(board, spawn).len())
+}
+
+pub(crate) fn with_steps(board: &Board, spawn: PieceState, count: usize) -> Vec<Placement> {
+    let collisions = CollisionMap::new(board, spawn.piece);
+    // In open air, horizontal and rotation inputs see the same walls as
+    // on an empty board. If even the longest shortest input prefix stays
+    // above the terrain, all direct drops keep their exact costs and ties.
+    if spawn == spawn.piece.spawn() {
+        use std::sync::LazyLock;
+        static OPEN: LazyLock<[Vec<Placement>; 7]> = LazyLock::new(|| {
+            let empty = Board::default();
+            crate::PIECES.map(|piece| {
+                shortest_placements(
+                    &empty,
+                    piece.spawn(),
+                    &CollisionMap::new(&empty, piece),
+                    None,
+                )
+            })
+        });
+        let open = &OPEN[spawn.piece.index()];
+        if count == open.len() {
+            let occupied = board
+                .cols
+                .iter()
+                .fold(board.unknown_garbage_rows, |a, b| a | b);
+            let gap = i32::from(spawn.y) - (64 - occupied.leading_zeros()) as i32;
+            if open.iter().all(|p| p.steps as i32 <= gap) {
+                let mut out = open.clone();
+                for p in &mut out {
+                    p.state.y = collisions.drop_y(&PieceState {
+                        y: spawn.y,
+                        ..p.state
+                    });
+                }
+                out.sort_unstable_by_key(|p| output_key(&p.state, p.spin));
+                return out;
+            }
+        }
+    }
+    shortest_placements(board, spawn, &collisions, Some(count))
+}
+
+// Unit-cost search preserves the original canonical pose and input distance.
+// The bit-parallel set lets us stop as soon as all outcomes have a witness.
+fn shortest_placements(
+    board: &Board,
+    spawn: PieceState,
+    collisions: &CollisionMap,
+    count: Option<usize>,
+) -> Vec<Placement> {
     let mut seen = NodeSet::new();
     let mut projected = NodeSet::new();
     let mut queue: Vec<(PieceState, Visit)> = Vec::with_capacity(512);
@@ -350,6 +415,9 @@ pub fn placements_from(board: &Board, spawn: PieceState) -> Vec<Placement> {
             };
             if !out.iter().any(|(k, _)| *k == key) {
                 out.push((key, cand));
+                if count == Some(out.len()) {
+                    break;
+                }
             }
         }
 
@@ -375,21 +443,7 @@ pub fn placements_from(board: &Board, spawn: PieceState) -> Vec<Placement> {
         }
         // Rotations with kicks.
         for to in rotation_targets(s.rot) {
-            let attempt = PieceState { rot: to, ..s };
-            // Test 1 is the in-place attempt; offsets are tests 2..
-            let mut placed = None;
-            if !collisions.collides(&attempt) {
-                placed = Some((attempt, 1u8));
-            } else {
-                for (i, (dx, dy)) in kick_offsets(piece, s.rot, to).enumerate() {
-                    let ks = attempt.offset(dx, dy);
-                    if !collisions.collides(&ks) {
-                        placed = Some((ks, i as u8 + 2));
-                        break;
-                    }
-                }
-            }
-            if let Some((ns, test)) = placed {
+            if let Some((ns, test)) = collisions.rotate(s, to) {
                 push(ns, v.after_input(rotation_verdict(board, &ns, test)));
             }
         }
@@ -405,19 +459,14 @@ pub fn placements_from(board: &Board, spawn: PieceState) -> Vec<Placement> {
 /// emitter's responsibility.
 pub fn input_path(game: &Game, mv: LegalMove) -> Option<InputPath> {
     game.validate_move(mv, game.time()).ok()?;
-    let mut source = game.clone();
+    let board = game.board();
+    let spawn = game.branch_start(mv.uses_hold())?;
     let mut prefix = Vec::new();
     let mut prefix_states = Vec::new();
     if mv.uses_hold() {
-        if !source.hold_active() {
-            return None;
-        }
         prefix.push(InputKey::Hold);
-        prefix_states.push(source.active());
+        prefix_states.push(spawn);
     }
-
-    let board = source.board();
-    let spawn = source.active();
     if board.collides_active(&spawn) {
         return None;
     }
@@ -816,6 +865,11 @@ fn rotation_targets(from: u8) -> [u8; 3] {
     [(from + 1) % 4, (from + 3) % 4, (from + 2) % 4]
 }
 
+mod bits;
+pub(crate) mod timed;
+
+pub use bits::{LandingSet, Positions, TimedLandings, geometry, landings, timed_landings};
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
@@ -906,6 +960,9 @@ mod tests {
         assert_eq!(placements(&b, Piece::I).len(), 17);
         assert_eq!(placements(&b, Piece::S).len(), 17);
         assert_eq!(placements(&b, Piece::T).len(), 34);
+        for piece in crate::PIECES {
+            timed::check_masks([0; 10], piece, false, true);
+        }
     }
 
     #[test]
@@ -921,12 +978,14 @@ mod tests {
             }
         });
         assert!(spin_double.is_some(), "TSD not found: {places:?}");
+        timed::check_masks(b.cols.map(|v| v as u32), Piece::T, true, true);
     }
 
     #[test]
     fn sz_overhang_spin_is_mini() {
         // S-spin chamber: rotating into a covered slot, immobile at rest.
         let b = board_from_rows(&["##.....###", "###..#####", "##..######"]);
+        timed::check_masks(b.cols.map(|v| v as u32), Piece::S, false, false);
         let places = placements(&b, Piece::S);
         assert!(
             places.iter().any(|p| p.spin == Spin::Mini),
@@ -1056,6 +1115,7 @@ mod tests {
         // Ledge nook: a T reaches these cells by sliding along the
         // surface (None) and by rotating against the ledge (Mini).
         let b = board_from_rows(&[".#....#...", "..........", "##########"]);
+        timed::check_masks(b.cols.map(|v| v as u32), Piece::T, false, true);
         let variants: Vec<Spin> = placements(&b, Piece::T)
             .iter()
             .filter(|p| output_key(&p.state, p.spin).0 == [(0, 2), (0, 3), (0, 4), (1, 3)])
@@ -1103,6 +1163,8 @@ mod tests {
         };
 
         assert_eq!(forbidden.cells(), [(5, 39), (5, 38), (5, 37), (5, 36)]);
+        timed::compare_public(&board, lifted);
+        timed::compare_public(&board, forbidden);
         assert!(
             placements_from(&board, lifted)
                 .iter()
@@ -1113,6 +1175,30 @@ mod tests {
             placements_from(&board, forbidden).is_empty(),
             "an active I pose touching engine row 39 is outside the asset playfield"
         );
+    }
+
+    #[test]
+    fn sealed_starts_require_a_real_rotation_for_mini() {
+        let mut board = Board::default();
+        for piece in [Piece::O, Piece::T, Piece::I] {
+            board.cols = [(1 << 40) - 1; 10];
+            let start = PieceState {
+                piece,
+                x: 3,
+                y: 34,
+                rot: 3,
+            };
+            for (x, y) in start.cells() {
+                board.cols[x as usize] &= !(1 << y);
+            }
+            timed::compare_public(&board, start);
+            let set = landings(&board, start);
+            assert_eq!(set.positions(Spin::None).len(), 1);
+            assert_eq!(
+                set.positions(Spin::Mini).len(),
+                usize::from(piece != Piece::T)
+            );
+        }
     }
 
     #[test]
